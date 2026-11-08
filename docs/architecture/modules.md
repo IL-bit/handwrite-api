@@ -1,0 +1,99 @@
+# Границы модулей
+
+## Зависимости
+
+```text
+Bot ─┬─> Users
+     ├─> Orders ─> DocumentProcessing ─> Storage
+     ├─> Pricing ─> ProductionCapacity (read-only contract)
+     ├─> Invoices ─> Pricing
+     ├─> Payments ─> Invoices, Storage
+     └─> Delivery
+
+Orders ─> HandwritingCatalog, ToolCatalog, MediaCatalog
+Compiler ─> Orders (snapshot input), Storage
+Production ─> Compiler, PlotterGateway (future)
+Archive ─> Orders, Payments, Compiler, Storage
+
+Все модули -> Database
+Надёжные побочные эффекты -> Jobs/Outbox
+```
+
+Зависимость означает использование публичного контракта. Модуль не импортирует чужие Prisma-запросы, внутренние DTO или приватные сервисы.
+
+## Модули MVP
+
+| Модуль | Ответственность | Не отвечает за |
+|---|---|---|
+| `BotModule` | Telegram updates, команды, callback, FSM/сценарии, представление | цены, переходы статусов, права на ресурсы |
+| `UsersModule` | Telegram-профиль, роль, серверная проверка администратора | Telegram UI |
+| `OrdersModule` | заказ, выбранные опции, допустимые переходы, история | вычисление цены и проведение платежа |
+| `DocumentProcessingModule` | безопасная приёмка DOCX, извлечение метаданных, page count через renderer | генерация toolpath/G-code |
+| `PricingModule` | версии прайса, правила скидок, предварительный расчёт | неизменяемость выставленного счёта |
+| `InvoicesModule` | выпуск и срок действия счёта, price snapshot, доплаты | проверка банковского чека |
+| `PaymentsModule` | попытки оплаты, чек/TXID, ручная атомарная проверка, возврат | расчёт цены |
+| `CatalogModule` | тарифы, инструменты, носители, готовые почерки и их активность | персональные glyph-наборы |
+| `HandwritingModule` | индивидуальные наборы символов и их жизненный цикл | компоновка страницы |
+| `ProductionModule` | очередь, оценка времени, приоритет, статусы выполнения | геометрия и G-code |
+| `DeliveryModule` | предложения встречи, ответы, фактическая передача | производство |
+| `StorageModule` | безопасные object keys, upload/download/delete, metadata | бизнес-сроки хранения |
+| `ArchiveModule` | manifest/report/ZIP, версии архива, срок удаления | первичные данные заказа |
+| `NotificationsModule` | исходящие уведомления и шаблоны | принятие бизнес-решений |
+| `DatabaseModule` | Prisma lifecycle и транзакции | repository-слой «на будущее» |
+| `JobsModule` | PostgreSQL-backed отложенные и повторяемые задачи, outbox dispatcher | бизнес-правила задач |
+
+`CatalogModule` объединяет небольшие справочники, чтобы не создавать отдельный модуль на каждую таблицу. Если управление почерками станет сложным, `HandwritingModule` остаётся отдельным из-за файлов, владения и долгого срока хранения.
+
+## Модули последующих этапов
+
+| Модуль | Условие начала реализации |
+|---|---|
+| `CompilerModule` | утверждён формат промежуточной модели, получены тестовые DOCX и реальные параметры листа/почерка |
+| `PlotterGatewayModule` | сняты настройки GRBL, выбран и проверен транспорт ESP32, согласован протокол локального агента |
+
+## Предлагаемая структура исходников
+
+Создавать директории только при начале соответствующего этапа.
+
+```text
+src/
+  main.ts
+  app.module.ts
+  config/
+  common/                 # только реально переиспользуемые guard/filter/type
+  modules/
+    bot/
+    users/
+    orders/
+    document-processing/
+    pricing/
+    invoices/
+    payments/
+    catalog/
+    handwriting/
+    production/
+    delivery/
+    storage/
+    archive/
+    notifications/
+    jobs/
+    database/
+    compiler/             # позднее
+    plotter-gateway/       # позднее
+```
+
+Внутри модуля по умолчанию достаточно `module`, `controller/handler`, `service`, `dto` и тестов. Repository вводится только если он скрывает сложный запрос или даёт полезную границу тестирования; простые Prisma-запросы остаются в сервисе модуля.
+
+## Технологии: предварительный выбор
+
+| Технология | Решение | Причина / компромисс |
+|---|---|---|
+| `nestjs-telegraf` | оценить прототипом, вероятно использовать | удобная интеграция Nest; зависимость от Telegraf и его модели middleware |
+| `@nestjs/config` | использовать | стандартная интеграция; значения всё равно валидируются один раз при старте |
+| Joi | не добавлять автоматически | для env можно использовать уже установленный валидатор; окончательно после bootstrap проекта |
+| `class-validator` / `class-transformer` | использовать для внешних DTO | привычно для Nest; не применять к внутренним доменным объектам без нужды |
+| Pino | использовать | структурированные быстрые логи; нужно настроить redaction |
+| `@nestjs/event-emitter` | опционально | простой in-process dispatch, но нет долговечности |
+| PostgreSQL jobs | использовать | нет Redis в MVP; нужны locking, retries и cleanup |
+| BullMQ/Redis | не использовать в MVP | добавлять только при доказанной проблеме throughput/изоляции |
+| LibreOffice headless | прототипировать | наиболее реалистичный page count, но Railway runtime и совместимость шрифтов требуют проверки |

@@ -1,0 +1,87 @@
+# Предварительная модель данных
+
+Это концептуальная Prisma-схема, а не готовая миграция. Названия и типы уточняются после утверждения открытых бизнес-правил.
+
+Полный предварительный синтаксический набросок: [prisma-schema.md](prisma-schema.md).
+
+## Связи
+
+```text
+User 1---* Order 1---* OrderFile
+               | 1---* OrderEvent
+               | 1---* PriceQuote
+               | 1---* Invoice 1---* PaymentAttempt
+               | 1---* Compilation 1---* CompilationArtifact
+               | 1---* ProductionJob
+               | 1---* DeliveryProposal
+               | 1---* Archive
+               | *---1 TariffVersion
+               | *---1 HandwritingProfile
+               ` 1---* OrderToolSelection *---1 Tool
+
+User 1---* HandwritingProfile 1---* HandwritingAsset
+Tariff 1---* TariffVersion
+PricingConfiguration 1---* PricingConfigurationVersion
+```
+
+## Ключевые сущности
+
+### Identity и каталоги
+
+- `User`: `id`, уникальный `telegramId` (`BigInt`), профиль Telegram, `role`, timestamps. Роль в БД позволяет рост; первоначальный admin ID из env синхронизируется/проверяется на сервере.
+- `Tariff`: стабильная идентичность тарифа (`code`, `isActive`).
+- `TariffVersion`: неизменяемая версия с названием, ценой за страницу, включёнными рисунками, валютой, `validFrom`, `validTo`.
+- `Tool`: инструмент/цвет/тип, доступность. Цена не хранится здесь как единственный источник: она входит в версию прайса.
+- `MediaType`: вид носителя и его доступность.
+- `HandwritingProfile`: готовый или пользовательский почерк, владелец, статус, версия формата, коэффициент только как справочное текущее значение.
+- `HandwritingAsset`: storage key исходного шаблона, glyph-набора, preview и metadata.
+
+### Заказ и анализ документа
+
+- `Order`: `publicId`, `userId`, `status`, `tariffVersionId`, `handwritingProfileId`, желаемый срок, `urgency`, носитель, подтверждение риска A3, timestamps и optimistic `version`.
+- `OrderFile`: тип (`SOURCE_DOCX`, `PAYMENT_RECEIPT`, `PREVIEW`, ...), storage key, исходное безопасно отображаемое имя, MIME, размер, checksum, статус хранения, `deleteAfter`.
+- `DocumentAnalysis`: версия анализатора, page count, paper sizes, категории, рисунки, предупреждения, структурированный результат JSON и timestamps. Повторный анализ создаёт новую версию.
+- `OrderToolSelection`: категория контента -> выбранный tool. Unique `(orderId, category)`.
+- `OrderEvent`: append-only audit с типом, actor (`USER`, `ADMIN`, `SYSTEM`), `actorUserId`, correlation/idempotency key и безопасной JSON metadata.
+
+### Цена, счёт и платёж
+
+- `PricingConfigurationVersion`: неизменяемый JSON правил с номером версии, валютой и периодом действия. Управляемая администратором конфигурация публикуется новой версией.
+- `PriceQuote`: предварительный расчёт, входные факты, breakdown, итог, `pricingVersionId`, срок актуальности. Quote можно пересчитать.
+- `Invoice`: неизменяемые `amountKgs`, опциональные `amountUsdt`, курс/источник/округление, `priceSnapshot`, `kind` (`INITIAL`, `SURCHARGE`), `status`, `issuedAt`, `expiresAt`, `paidAt`. Unique public ID.
+- `PaymentAttempt`: одна попытка по конкретному счёту, метод, заявленная сумма, TXID, receipt file, status, reviewer, reason и timestamps. Несколько отклонённых попыток допустимы.
+
+### Компиляция, производство и выдача
+
+- `Compilation`: входной checksum, версии compiler/config, status, статистика до/после оптимизации, workspace validation, warnings/errors.
+- `CompilationArtifact`: page number, tool, kind (`SVG`, `NC`, `PREVIEW`, `MANIFEST`), storage key, checksum, size. Unique `(compilationId, pageNumber, toolId, kind)` там, где применимо.
+- `ProductionJob`: заказ, опциональная compilation, status, оценка, deadline, urgency class, `manualRank`, `queuedAt`, `startedAt`, `completedAt`, last error. Несколько jobs на заказ поддерживают перепечатку.
+- `DeliveryProposal`: место, интервал времени, status, ответ клиента, автор и timestamps. История предложений сохраняется.
+- `Delivery`: агрегат фактической выдачи: согласованное предложение, `handedOverAt`, подтверждения администратора/клиента, status.
+- `Archive`: версия, storage key, checksum, status, `downloadedAt`, `deleteAfter`, generation error. Перегенерация создаёт новую версию/запись.
+
+### Надёжность
+
+- `OutboxMessage`: event type, aggregate ID, payload, `availableAt`, attempts, processedAt, lastError.
+- `Job`: job type, payload, unique idempotency key, `runAt`, lock owner/expiry, attempts/maxAttempts, status, lastError.
+
+## Ограничения и индексы
+
+- Unique: `User.telegramId`, `Order.publicId`, `Invoice.publicId`, опубликованная версия конфигурации, idempotency keys.
+- Индексы: `Order(userId, createdAt)`, `Order(status, createdAt)`, `Invoice(status, expiresAt)`, `PaymentAttempt(status, createdAt)`, `ProductionJob(status, queuedAt)`, `Job(status, runAt)`, `Archive(status, deleteAfter)`.
+- Check constraints через SQL migration: суммы `>= 0`, page count `> 0` когда известен, `expiresAt > issuedAt`, USDT-поля заполнены совместно.
+- Удаление пользователя/заказа каскадом запрещено для финансовой и audit-истории. Личные данные анонимизируются отдельной политикой, когда она будет утверждена.
+- Состояния меняются только разрешёнными переходами в сервисах; прямые admin updates отсутствуют.
+
+## Почему исходная схема изменена
+
+- `Payment` разделён на неизменяемый `Invoice` и повторяемый `PaymentAttempt`.
+- `totalPrice` в `Order` не является источником истины: оплаченные суммы определяются счетами.
+- `Tariff` версионируется отдельной записью; старый заказ не меняется при редактировании каталога.
+- `Font` переименован в `HandwritingProfile`, потому что пользовательский набор не обязан быть font package.
+- `DeliveryProposal` отделён от факта `Delivery`, чтобы не терять историю согласований.
+- `Compilation` отделена от `ProductionJob`, чтобы повторная печать могла использовать проверенный артефакт, а повторная компиляция — создавать новую версию.
+
+## Транзакционные границы
+
+В одной транзакции выполняются: переход состояния агрегата, append `OrderEvent` и запись `OutboxMessage`/`Job`. Подтверждение платежа блокирует или условно обновляет invoice/payment rows и не допускает повторного зачисления. Внешний storage и Telegram вызываются после commit через jobs.

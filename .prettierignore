@@ -1,0 +1,7 @@
+node_modules
+dist
+coverage
+src/generated
+package-lock.json
+docs/architecture/modules.md
+docs/architecture/risks.md
