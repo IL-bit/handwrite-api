@@ -22,6 +22,8 @@ describe('logger redaction', () => {
     logger.info({
       password: 'top-secret-password',
       DATABASE_URL: 'postgresql://secret-database',
+      TELEGRAM_BOT_TOKEN: 'telegram-bot-secret',
+      TELEGRAM_WEBHOOK_SECRET: 'telegram-webhook-secret',
       req: {
         headers: {
           authorization: 'Bearer secret-token',
@@ -39,5 +41,7 @@ describe('logger redaction', () => {
     expect(output).not.toContain('secret-token');
     expect(output).not.toContain('secret-cookie');
     expect(output).not.toContain('secret-access-token');
+    expect(output).not.toContain('telegram-bot-secret');
+    expect(output).not.toContain('telegram-webhook-secret');
   });
 });

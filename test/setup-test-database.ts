@@ -12,6 +12,9 @@ if (!testDatabaseUrl) {
 process.env.DATABASE_URL = testDatabaseUrl;
 process.env.NODE_ENV = 'test';
 process.env.LOG_LEVEL = 'silent';
+process.env.TELEGRAM_ENABLED = 'false';
+process.env.TELEGRAM_ADMIN_ID = '900000001';
+process.env.TELEGRAM_TRANSPORT = 'polling';
 
 const require = createRequire(import.meta.url);
 const prismaCli = require.resolve('prisma/build/index.js');

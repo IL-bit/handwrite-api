@@ -8,9 +8,11 @@ export const LOG_LEVEL_VALUES = [
   'trace',
   'silent',
 ] as const;
+export const TELEGRAM_TRANSPORT_VALUES = ['polling', 'webhook'] as const;
 
 export type NodeEnvironment = (typeof NODE_ENV_VALUES)[number];
 export type LogLevel = (typeof LOG_LEVEL_VALUES)[number];
+export type TelegramTransport = (typeof TELEGRAM_TRANSPORT_VALUES)[number];
 
 export interface EnvironmentVariables {
   NODE_ENV: NodeEnvironment;
@@ -18,6 +20,12 @@ export interface EnvironmentVariables {
   PORT: number;
   DATABASE_URL: string;
   LOG_LEVEL: LogLevel;
+  TELEGRAM_ENABLED: boolean;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_ADMIN_ID?: string;
+  TELEGRAM_TRANSPORT: TelegramTransport;
+  TELEGRAM_WEBHOOK_URL?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
 }
 
 export const LOGGER_REDACT_PATHS = [
@@ -26,6 +34,9 @@ export const LOGGER_REDACT_PATHS = [
   'password',
   'token',
   'telegramToken',
+  'TELEGRAM_BOT_TOKEN',
+  'TELEGRAM_WEBHOOK_SECRET',
+  'telegramWebhookSecret',
   'accessToken',
   'refreshToken',
   'DATABASE_URL',

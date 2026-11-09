@@ -11,6 +11,7 @@ import { validateEnvironment } from './config/env.validation.js';
 import { GlobalExceptionFilter } from './common/errors/global-exception.filter.js';
 import { DatabaseModule } from './database/database.module.js';
 import { HealthModule } from './health/health.module.js';
+import { BotModule } from './modules/bot/bot.module.js';
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -48,6 +49,7 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
     }),
     DatabaseModule,
     HealthModule,
+    BotModule,
   ],
   providers: [
     {

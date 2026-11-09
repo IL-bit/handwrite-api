@@ -13,7 +13,55 @@ describe('validateEnvironment', () => {
     expect(validateEnvironment(VALID_ENVIRONMENT)).toEqual({
       ...VALID_ENVIRONMENT,
       PORT: 4000,
+      TELEGRAM_ENABLED: false,
+      TELEGRAM_BOT_TOKEN: undefined,
+      TELEGRAM_ADMIN_ID: undefined,
+      TELEGRAM_TRANSPORT: 'polling',
+      TELEGRAM_WEBHOOK_URL: undefined,
+      TELEGRAM_WEBHOOK_SECRET: undefined,
     });
+  });
+
+  it('validates enabled webhook configuration', () => {
+    expect(
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        NODE_ENV: 'production',
+        TELEGRAM_ENABLED: 'true',
+        TELEGRAM_BOT_TOKEN: 'placeholder',
+        TELEGRAM_ADMIN_ID: '9007199254740991',
+        TELEGRAM_TRANSPORT: 'webhook',
+        TELEGRAM_WEBHOOK_URL: 'https://example.com/telegram/webhook',
+        TELEGRAM_WEBHOOK_SECRET: 'a_secure_random_webhook_secret_1234',
+      }),
+    ).toEqual(
+      expect.objectContaining({
+        TELEGRAM_ENABLED: true,
+        TELEGRAM_ADMIN_ID: '9007199254740991',
+        TELEGRAM_TRANSPORT: 'webhook',
+      }),
+    );
+  });
+
+  it('rejects polling in production when Telegram is enabled', () => {
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        NODE_ENV: 'production',
+        TELEGRAM_ENABLED: 'true',
+        TELEGRAM_BOT_TOKEN: 'placeholder',
+        TELEGRAM_ADMIN_ID: '42',
+      }),
+    ).toThrow('Production Telegram transport must be webhook');
+  });
+
+  it('requires Telegram secrets only when the bot is enabled', () => {
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        TELEGRAM_ENABLED: 'true',
+      }),
+    ).toThrow('TELEGRAM_BOT_TOKEN is required');
   });
 
   it('rejects a missing database URL without exposing another value', () => {

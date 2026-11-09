@@ -12,7 +12,7 @@ async function bootstrap(): Promise<void> {
   });
 
   app.useLogger(app.get(Logger));
-  app.use(json({ limit: '1mb' }));
+  app.use(json({ limit: '256kb' }));
   app.use(urlencoded({ extended: false, limit: '100kb' }));
   app.enableShutdownHooks();
 

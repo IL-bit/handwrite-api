@@ -6,17 +6,23 @@
 - npm `11+`.
 - PostgreSQL и отдельная PostgreSQL database для integration/e2e тестов.
 
-Версии npm-зависимостей зафиксированы в `package-lock.json`. Docker для этапа 1 не требуется.
+Версии npm-зависимостей зафиксированы в `package-lock.json`. Docker не требуется.
 
 ## Переменные
 
-| Переменная     | Обязательна | Значение по умолчанию | Назначение                                                      |
-| -------------- | ----------: | --------------------- | --------------------------------------------------------------- |
-| `NODE_ENV`     |         нет | `development`         | `development`, `test` или `production`                          |
-| `HOST`         |         нет | `0.0.0.0`             | Адрес, на котором слушает HTTP server                           |
-| `PORT`         |         нет | `3000`                | Целое число от 1 до 65535                                       |
-| `DATABASE_URL` |          да | —                     | PostgreSQL connection URL                                       |
-| `LOG_LEVEL`    |         нет | `info`                | `fatal`, `error`, `warn`, `info`, `debug`, `trace` или `silent` |
+| Переменная                |         Обязательна | Значение по умолчанию | Назначение                                                        |
+| ------------------------- | ------------------: | --------------------- | ----------------------------------------------------------------- |
+| `NODE_ENV`                |                 нет | `development`         | `development`, `test` или `production`                            |
+| `HOST`                    |                 нет | `0.0.0.0`             | Адрес, на котором слушает HTTP server                             |
+| `PORT`                    |                 нет | `3000`                | Целое число от 1 до 65535                                         |
+| `DATABASE_URL`            |                  да | —                     | PostgreSQL connection URL                                         |
+| `LOG_LEVEL`               |                 нет | `info`                | `fatal`, `error`, `warn`, `info`, `debug`, `trace` или `silent`   |
+| `TELEGRAM_ENABLED`        |                 нет | `false`               | Явно включает Telegram transport                                  |
+| `TELEGRAM_BOT_TOKEN`      | при включённом боте | —                     | Token из BotFather; не логируется и не хранится в Git             |
+| `TELEGRAM_ADMIN_ID`       | при включённом боте | —                     | Положительный Telegram user ID первоначального администратора     |
+| `TELEGRAM_TRANSPORT`      |                 нет | `polling`             | `polling` для development или `webhook` для production            |
+| `TELEGRAM_WEBHOOK_URL`    |         для webhook | —                     | Полный публичный HTTPS URL `/telegram/webhook`                    |
+| `TELEGRAM_WEBHOOK_SECRET` |         для webhook | —                     | Случайная строка 32–256 символов из `A-Z`, `a-z`, `0-9`, `_`, `-` |
 
 Конфигурация валидируется до запуска приложения. Ошибочные значения останавливают запуск без вывода содержимого `DATABASE_URL`. `.env` игнорируется Git; `.env.example` содержит только placeholders.
 
@@ -30,7 +36,15 @@
 
 Существующие миграции применяются командой `npm run prisma:migrate:deploy`. `prisma db push` не используется как основной workflow.
 
-`GET /health` возвращает `200`, если PostgreSQL доступен, и `503` после потери соединения. Ответ не содержит connection URL, версий среды или stack trace. CORS не включён. Лимит JSON body — 1 MiB, URL-encoded body — 100 KiB.
+`GET /health` возвращает `200`, если PostgreSQL доступен, и `503` после потери соединения. Ответ не содержит connection URL, версий среды или stack trace. CORS не включён. Лимит JSON body — 256 KiB, URL-encoded body — 100 KiB.
+
+## Telegram transport
+
+Для локальной разработки задать `TELEGRAM_ENABLED=true`, token, admin ID и `TELEGRAM_TRANSPORT=polling`. Запускать только один polling process на один token. Nest lifecycle останавливает polling при штатном завершении.
+
+Production допускает только `webhook`. `TELEGRAM_WEBHOOK_URL` должен вести на `https://<host>/telegram/webhook`, а Railway secret `TELEGRAM_WEBHOOK_SECRET` — совпадать с `secret_token`, переданным Telegram API `setWebhook`. Приложение проверяет заголовок `X-Telegram-Bot-Api-Secret-Token`. Webhook регистрируется отдельным ручным или deployment step после deploy; приложение не вызывает `setWebhook` при старте, поэтому несколько instances не перезаписывают настройку. Token и secret следует передавать в этот step из secret manager, не сохранять в файле или shell history.
+
+`TELEGRAM_ENABLED=false` используется для migrations и тестов без внешнего Telegram API. В production включённый bot с polling, HTTP webhook URL или коротким/недопустимым secret останавливает запуск. JSON body ограничен 256 KiB; webhook дополнительно ограничен 600 принятыми запросами в минуту на instance, а команды пользователя — 10 updates за 10 секунд. Эти in-memory limits защищают от случайного спама, но не являются распределённой гарантией; при горизонтальном масштабировании лимит настраивается также на Railway proxy или переносится в общее хранилище.
 
 ## Логи
 
