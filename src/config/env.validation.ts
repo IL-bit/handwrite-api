@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   LOG_LEVEL_VALUES,
   NODE_ENV_VALUES,
@@ -199,6 +200,76 @@ function readWebhookSecret(value: unknown): string | undefined {
   return secret;
 }
 
+function readPaymentCardNumber(value: unknown): string | undefined {
+  const cardNumber = readOptionalString(value);
+  if (cardNumber === undefined) return undefined;
+  const normalized = cardNumber.replace(/[ -]/g, '');
+  const digits = [...normalized].map(Number);
+  const checksum = digits
+    .reverse()
+    .reduce(
+      (sum, digit, index) =>
+        sum +
+        (index % 2 === 0
+          ? digit
+          : Math.floor((digit * 2) / 10) + ((digit * 2) % 10)),
+      0,
+    );
+  if (!/^\d{12,19}$/.test(normalized) || checksum % 10 !== 0) {
+    throw new Error('PAYMENT_CARD_NUMBER has an invalid format');
+  }
+  return normalized;
+}
+
+function decodeBase58(value: string): Buffer | null {
+  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  let number = 0n;
+  for (const character of value) {
+    const index = alphabet.indexOf(character);
+    if (index < 0) return null;
+    number = number * 58n + BigInt(index);
+  }
+  let hex = number.toString(16);
+  if (hex.length % 2 !== 0) hex = `0${hex}`;
+  const decoded = hex === '00' ? Buffer.alloc(0) : Buffer.from(hex, 'hex');
+  const leadingZeroes = value.match(/^1*/)?.[0].length ?? 0;
+  return Buffer.concat([Buffer.alloc(leadingZeroes), decoded]);
+}
+
+function hasValidTronChecksum(wallet: string): boolean {
+  const decoded = decodeBase58(wallet);
+  if (decoded === null || decoded.length !== 25 || decoded[0] !== 0x41) {
+    return false;
+  }
+  const payload = decoded.subarray(0, 21);
+  const expected = decoded.subarray(21);
+  const first = createHash('sha256').update(payload).digest();
+  const actual = createHash('sha256').update(first).digest().subarray(0, 4);
+  return actual.equals(expected);
+}
+
+function readTrc20Wallet(value: unknown): string | undefined {
+  const wallet = readOptionalString(value);
+  if (wallet === undefined) return undefined;
+  if (
+    !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(wallet) ||
+    !hasValidTronChecksum(wallet)
+  ) {
+    throw new Error('USDT_TRC20_WALLET has an invalid format');
+  }
+  return wallet;
+}
+
+function readOptionalInteger(
+  name: string,
+  value: unknown,
+  minimum: number,
+  maximum: number,
+): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  return readInteger(name, value, minimum, minimum, maximum);
+}
+
 export function validateEnvironment(
   values: Record<string, unknown>,
 ): EnvironmentVariables {
@@ -238,6 +309,17 @@ export function validateEnvironment(
   const storageSecretAccessKey = readOptionalString(
     values.STORAGE_SECRET_ACCESS_KEY,
   );
+  const paymentCardNumber = readPaymentCardNumber(values.PAYMENT_CARD_NUMBER);
+  const paymentCardRecipient = readOptionalString(
+    values.PAYMENT_CARD_RECIPIENT,
+  );
+  const usdtTrc20Wallet = readTrc20Wallet(values.USDT_TRC20_WALLET);
+
+  if (paymentCardRecipient !== undefined && paymentCardNumber === undefined) {
+    throw new Error(
+      'PAYMENT_CARD_NUMBER is required when a card recipient is configured',
+    );
+  }
 
   if (telegramEnabled && telegramBotToken === undefined) {
     throw new Error('TELEGRAM_BOT_TOKEN is required when Telegram is enabled');
@@ -343,6 +425,29 @@ export function validateEnvironment(
       90_000,
       1_000,
       600_000,
+    ),
+    PAYMENT_CARD_NUMBER: paymentCardNumber,
+    PAYMENT_CARD_RECIPIENT: paymentCardRecipient,
+    USDT_TRC20_WALLET: usdtTrc20Wallet,
+    INVOICE_PAYMENT_WINDOW_SECONDS: readInteger(
+      'INVOICE_PAYMENT_WINDOW_SECONDS',
+      values.INVOICE_PAYMENT_WINDOW_SECONDS,
+      600,
+      60,
+      86_400,
+    ),
+    PAYMENT_RECEIPT_MAX_SIZE_BYTES: readInteger(
+      'PAYMENT_RECEIPT_MAX_SIZE_BYTES',
+      values.PAYMENT_RECEIPT_MAX_SIZE_BYTES,
+      0,
+      0,
+      20_000_000,
+    ),
+    PAYMENT_RECEIPT_RETENTION_DAYS: readOptionalInteger(
+      'PAYMENT_RECEIPT_RETENTION_DAYS',
+      values.PAYMENT_RECEIPT_RETENTION_DAYS,
+      1,
+      3650,
     ),
   };
 }

@@ -32,3 +32,7 @@ Worker выбирает задания через PostgreSQL locking (`FOR UPDAT
 ## Защита от потерь
 
 Удаление storage object выполняется идемпотентно. Если object уже отсутствует, metadata всё равно переводится в `DELETED`. Ошибку внешнего провайдера нельзя маскировать успешным статусом. Для каждой задачи сохраняются attempts, last error без чувствительных данных и время следующего запуска.
+
+## Платежи этапа 5
+
+Выпуск создаёт `EXPIRE_INVOICE`, `SEND_INVOICE_MESSAGE` и `invoice.issued.v1`. Submission создаёт notification job и `payment.submitted.v1`; review создаёт result notification и `payment.confirmed.v1` либо `payment.rejected.v1`. Payload содержит только внутренние ID, method/status и timestamps — без реквизитов, TXID и receipt content. Реализованный worker забирает только expiry jobs с lease/retry; Telegram dispatcher остаётся следующим transport integration step.

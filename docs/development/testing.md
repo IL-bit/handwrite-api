@@ -52,4 +52,10 @@ git diff --check
 
 Перед merge также проверяются отсутствие `.env`, `dist`, `coverage`, `.jest-cache` и generated Prisma Client в Git.
 
-Fake transport вызывает тот же `BotService`, который используется Telegraf-адаптером, и сохраняет ответы в памяти. Настоящий bot token и production bucket в automated tests не используются. Pricing admin-команды используют draft/checksum confirmation; payment, compiler и archive тесты появятся только вместе с соответствующими модулями. Hardware acceptance остаётся отдельным набором для будущего plotter/GRBL этапа.
+Fake transport вызывает тот же `BotService`, который используется Telegraf-адаптером, и сохраняет ответы в памяти. Настоящий bot token и production bucket в automated tests не используются. Pricing admin-команды используют draft/checksum confirmation. Hardware acceptance остаётся отдельным набором для будущего plotter/GRBL этапа.
+
+## Payments
+
+Unit suite покрывает invoice/payment transitions, TRON hash format, Decimal rounding/freshness и PDF signature/structure/active-content limits. `payments.integration-spec.ts` на PostgreSQL запускает concurrent confirm двух attempts и проверяет ровно один `PAID`/outbox event.
+
+Полные `confirm/expire` и `reject/confirm`, Telegram payment e2e и clean-database migration остаются обязательными до production и не считаются пройденными без `TEST_DATABASE_URL`. Настоящие реквизиты, provider API, Telegram и production bucket в тестах не используются.

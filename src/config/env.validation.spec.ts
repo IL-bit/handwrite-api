@@ -31,6 +31,12 @@ describe('validateEnvironment', () => {
       STORAGE_SECRET_ACCESS_KEY: undefined,
       LIBREOFFICE_PATH: 'soffice',
       LIBREOFFICE_TIMEOUT_MS: 90_000,
+      PAYMENT_CARD_NUMBER: undefined,
+      PAYMENT_CARD_RECIPIENT: undefined,
+      USDT_TRC20_WALLET: undefined,
+      INVOICE_PAYMENT_WINDOW_SECONDS: 600,
+      PAYMENT_RECEIPT_MAX_SIZE_BYTES: 0,
+      PAYMENT_RECEIPT_RETENTION_DAYS: undefined,
     });
   });
 
@@ -107,5 +113,31 @@ describe('validateEnvironment', () => {
         LOG_LEVEL: 'verbose',
       }),
     ).toThrow('LOG_LEVEL must be one of');
+  });
+
+  it('validates payment details without exposing them in errors', () => {
+    expect(
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        PAYMENT_CARD_NUMBER: '4111 1111 1111 1111',
+        PAYMENT_CARD_RECIPIENT: 'TEST RECIPIENT',
+      }),
+    ).toEqual(
+      expect.objectContaining({ PAYMENT_CARD_NUMBER: '4111111111111111' }),
+    );
+
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        PAYMENT_CARD_NUMBER: 'not-a-card',
+      }),
+    ).toThrow('PAYMENT_CARD_NUMBER has an invalid format');
+
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        USDT_TRC20_WALLET: 'invalid',
+      }),
+    ).toThrow('USDT_TRC20_WALLET has an invalid format');
   });
 });

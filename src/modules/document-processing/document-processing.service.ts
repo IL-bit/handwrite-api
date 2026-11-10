@@ -111,6 +111,14 @@ export class DocumentProcessingService {
     ) {
       throw new ConflictException('Order cannot be changed');
     }
+    if (
+      order.status === OrderStatus.AWAITING_PAYMENT &&
+      (await this.prisma.invoice.count({
+        where: { orderId: order.id, status: 'ISSUED' },
+      })) > 0
+    ) {
+      throw new ConflictException('Issued invoice must be replaced or expire');
+    }
 
     const directory = await mkdtemp(join(tmpdir(), 'handwrite-upload-'));
     const path = join(directory, 'source.docx');
@@ -166,6 +174,16 @@ export class DocumentProcessingService {
             currentOrder.status !== OrderStatus.AWAITING_PAYMENT
           ) {
             throw new ConflictException('Order cannot be changed');
+          }
+          if (
+            currentOrder.status === OrderStatus.AWAITING_PAYMENT &&
+            (await transaction.invoice.count({
+              where: { orderId: order.id, status: 'ISSUED' },
+            })) > 0
+          ) {
+            throw new ConflictException(
+              'Issued invoice must be replaced or expire',
+            );
           }
           const now = new Date();
           await transaction.orderFile.updateMany({

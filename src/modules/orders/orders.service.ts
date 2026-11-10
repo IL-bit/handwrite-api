@@ -103,6 +103,7 @@ export class OrdersService {
       });
       this.assertOwned(order, user.id);
       assertOrderMutable(order.status);
+      await this.assertNoIssuedInvoice(transaction, order.id);
       if (
         input.requestedDeadline !== undefined &&
         input.requestedDeadline.getTime() <= Date.now()
@@ -147,6 +148,7 @@ export class OrdersService {
       this.assertOwned(order, user.id);
       if (order.status === OrderStatus.CANCELLED) return order;
       assertOrderMutable(order.status);
+      await this.assertNoIssuedInvoice(transaction, order.id);
       const now = new Date();
       const updated = await transaction.order.updateMany({
         where: { id: order.id, version: order.version },
@@ -188,6 +190,7 @@ export class OrdersService {
       });
       this.assertOwned(order, user.id);
       assertOrderMutable(order.status);
+      await this.assertNoIssuedInvoice(transaction, order.id);
       const analysis = await transaction.documentAnalysis.findFirst({
         where: {
           id: analysisId,
@@ -264,6 +267,7 @@ export class OrdersService {
       });
       this.assertOwned(order, user.id);
       assertOrderMutable(order.status);
+      await this.assertNoIssuedInvoice(transaction, order.id);
       const [tariff, handwriting, media] = await Promise.all([
         transaction.tariffVersion.findFirst({
           where: {
@@ -339,6 +343,7 @@ export class OrdersService {
       });
       this.assertOwned(order, user.id);
       assertOrderMutable(order.status);
+      await this.assertNoIssuedInvoice(transaction, order.id);
       const analysis = await transaction.documentAnalysis.findFirst({
         where: {
           id: input.analysisId,
@@ -457,5 +462,18 @@ export class OrdersService {
       where: { orderId, status: 'DRAFT' },
       data: { status: 'CANCELLED', cancelledAt: now },
     });
+  }
+
+  private async assertNoIssuedInvoice(
+    transaction: Prisma.TransactionClient,
+    orderId: string,
+  ): Promise<void> {
+    const issuedInvoice = await transaction.invoice.findFirst({
+      where: { orderId, status: 'ISSUED' },
+      select: { id: true },
+    });
+    if (issuedInvoice !== null) {
+      throw new ConflictException('Issued invoice must be replaced or expire');
+    }
   }
 }

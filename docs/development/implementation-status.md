@@ -27,6 +27,9 @@
 - `CatalogModule`: versioned tariffs, tools, media types, preset/custom handwriting metadata, ownership/active filtering и audit admin operations.
 - `PricingModule`: строгая schema v1 для JSON rules, immutable publish workflow с checksum, Decimal pipeline, line-item breakdown и server-side quote assembly.
 - `InvoicesModule`: идемпотентное принятие актуального quote и immutable `Invoice(DRAFT)` price snapshot без платёжных полей.
+- `InvoicesModule` этапа 5: immutable issuance/replacement/expiry, obligation keys, surcharge adjustments и атомарные jobs/outbox.
+- `PaymentsModule`: bounded private PDF receipt, manual review, idempotent confirmation/rejection, durable expiry worker и payment hold.
+- SQL migration этапа 5 с check constraints, partial unique indexes и triggers для immutable invoice/payment evidence.
 - Миграция этапа 4 с monetary checks, restrictive FK, partial unique indexes и DB triggers для immutable pricing/quote/invoice snapshots.
 - Типизированные Telegram admin-команды управления каталогами и draft/edit/preview/validate/publish прайса с повторной admin-проверкой и явным checksum confirmation.
 - Инвалидация offered quote и отмена draft invoice при изменении заказа или замене DOCX.
@@ -40,7 +43,7 @@
 - Prisma schema generation.
 - Production dependency audit.
 - Pricing table/invariant unit suite с тестовыми decimal rules.
-- 51 unit-тест этапов 1–4.
+- Payment state/rate/PDF security unit suite; всего 66 unit-тестов этапов 1–5.
 
 ## Ожидает внешней проверки
 
@@ -52,6 +55,7 @@
 - Применение миграции этапа 4 на чистом PostgreSQL и concurrency suites publish/accept: `TEST_DATABASE_URL` не задан.
 - LibreOffice renderer/golden page count: `soffice` отсутствует в текущем окружении.
 - S3 contract против реального private bucket и Railway spike: provider/bucket/credentials не предоставлены.
+- PostgreSQL migration/concurrency suite этапа 5 и Telegram payment e2e: `TEST_DATABASE_URL`/утверждённый transport flow не предоставлены.
 
 ## Заблокировано последующими решениями
 
@@ -60,5 +64,8 @@
 - Production pricing publish: кроме `BASIC = 10 KGS/page`, не утверждены округление, срок quote, цены/коэффициенты/скидки/minimum и рисунки. Ни одна версия автоматически не опубликована.
 - Promo и urgency surcharge намеренно отсутствуют; express возвращает `UNAVAILABLE`/требует manual review.
 - Выбор S3-compatible provider, retention отменённых/заменённых файлов, renderer image и фиксированный набор шрифтов.
+- Payment card/wallet, exchange-rate provider/max age/rounding, TXID/evidence uniqueness, under/overpayment/refund, reissue и receipt/source retention.
 
-Кодовые границы этапа 4 реализованы без выдуманных production defaults, но этап не помечен завершённым до закрытия блокеров этапа 3, утверждения business rules/content categories, публикации администратором первой версии и прохождения PostgreSQL integration/e2e. Payments, compiler и production не реализованы.
+Payment code работает fail-closed: bank receipt выключен без явного size/retention, USDT полностью выключен без approved policy/provider, source cleanup/refund не выполняются. Подтверждение оплаты не запускает Compiler/production.
+
+Кодовые границы этапов 4–5 реализованы без выдуманных production defaults, но этап 5 не помечен завершённым до утверждения payment rules и прохождения PostgreSQL concurrency, storage и Telegram e2e. Compiler и production не реализованы.

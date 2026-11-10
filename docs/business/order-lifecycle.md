@@ -45,3 +45,7 @@ CREATED
 ## История
 
 `OrderEvent` хранит бизнес-аудит, а не копию технических логов. В metadata допускаются ID сущностей и безопасные изменения; содержимое DOCX, токены, реквизиты и полный текст чека не сохраняются.
+
+## Ограничения этапа 5
+
+Пока invoice остаётся `DRAFT`, заказ можно вернуть к конфигурации: quote supersede-ится, draft отменяется. После `ISSUED` изменение заказа запрещено, чтобы не расходились входные данные и immutable snapshot; смена payment method выполняется replacement invoice. После полной оплаты заказ становится `PAID`, но compilation/production job не создаётся. Для surcharge заказ остаётся `PAID` с `paymentHold=true`; hold снимается только после оплаты всех pricing adjustments.

@@ -40,3 +40,9 @@ handwritings/{owner-id}/{profile-id}/{asset-id}
 - Individual handwriting: постоянный пользовательский asset, не связан с cleanup заказа.
 
 Archive является производным файлом. Первичные metadata, финансовый журнал и checksums остаются после его удаления.
+
+## Receipt этапа 5
+
+Private key имеет вид `orders/{order-id}/payments/{server-generated-id}.pdf`; исходное имя не входит в key. Доступ к stream выдаётся только после server-side admin authorization, signed URL не реализован.
+
+Receipt upload выключен, пока одновременно не заданы положительный `PAYMENT_RECEIPT_MAX_SIZE_BYTES` и `PAYMENT_RECEIPT_RETENTION_DAYS`. После утверждения PDF ограничивается во время streaming, проверяется по signature, parser structure, page count и active-content markers, получает SHA-256. Cleanup использует существующий идемпотентный storage deletion worker.

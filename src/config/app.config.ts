@@ -40,6 +40,12 @@ export interface EnvironmentVariables {
   STORAGE_SECRET_ACCESS_KEY?: string;
   LIBREOFFICE_PATH: string;
   LIBREOFFICE_TIMEOUT_MS: number;
+  PAYMENT_CARD_NUMBER?: string;
+  PAYMENT_CARD_RECIPIENT?: string;
+  USDT_TRC20_WALLET?: string;
+  INVOICE_PAYMENT_WINDOW_SECONDS: number;
+  PAYMENT_RECEIPT_MAX_SIZE_BYTES: number;
+  PAYMENT_RECEIPT_RETENTION_DAYS?: number;
 }
 
 export const LOGGER_REDACT_PATHS = [
@@ -59,6 +65,13 @@ export const LOGGER_REDACT_PATHS = [
   'refreshToken',
   'DATABASE_URL',
   'databaseUrl',
+  'PAYMENT_CARD_NUMBER',
+  'paymentCardNumber',
+  'cardNumber',
+  'paymentDetailsSnapshot.cardNumber',
+  'invoice.paymentDetailsSnapshot.cardNumber',
+  'walletAddress',
+  'transactionHash',
   'req.headers.authorization',
   'req.headers.cookie',
   'req.headers["x-telegram-bot-api-secret-token"]',

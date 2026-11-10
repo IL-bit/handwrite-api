@@ -91,6 +91,14 @@ PricingConfiguration 1---* PricingConfigurationVersion
 - Partial unique index разрешает один `Invoice(DRAFT)` на заказ. Изменение заказа supersede-ит quote и отменяет draft invoice.
 - Денежные и счётчиковые check constraints, restrictive foreign keys и audit events дополняют проверки сервисов.
 
+## Реализация этапа 5
+
+- `Invoice` хранит obligation/replacement chain, неизменяемые KGS/price/payment snapshots, status-dependent timestamps и опциональный USDT rate snapshot.
+- Partial unique indexes разрешают один `DRAFT|ISSUED` и один `PAID` invoice на obligation. SQL trigger разрешает только `DRAFT -> ISSUED|CANCELLED` и `ISSUED -> PAID|EXPIRED|CANCELLED`.
+- `PaymentAttempt` отделён от invoice; evidence неизменяемо, review metadata меняется только при terminal transition. Непустой TXID пока не unique: правило повторного использования не утверждено.
+- `PricingAdjustment` является обязательным источником surcharge invoice; `Order.paymentHold` не стирает факт основной оплаты.
+- `PaymentJob` и `OutboxMessage` сохраняются атомарно с переходом. Финансовые foreign keys используют `RESTRICT`.
+
 ## Транзакционные границы
 
 В одной транзакции выполняются: переход состояния агрегата, append `OrderEvent` и запись `OutboxMessage`/`Job`. Подтверждение платежа блокирует или условно обновляет invoice/payment rows и не допускает повторного зачисления. Внешний storage и Telegram вызываются после commit через jobs.

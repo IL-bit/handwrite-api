@@ -49,6 +49,8 @@ model User {
   handwritingProfiles   HandwritingProfile[]
   drawingAssessments    OrderDrawingAssessment[]      @relation("DrawingAssessmentActor")
   adminAuditEvents      AdminAuditEvent[]
+  reviewedPayments      PaymentAttempt[]              @relation("PaymentAttemptReviewer")
+  approvedAdjustments   PricingAdjustment[]           @relation("PricingAdjustmentApprover")
 
   @@map("users")
 }
@@ -57,6 +59,8 @@ enum OrderStatus {
   CREATED
   CONFIGURING
   AWAITING_PAYMENT
+  PAID
+  EXPIRED
   CANCELLED
 }
 
@@ -72,6 +76,7 @@ enum OrderMediaType {
 
 enum OrderFileType {
   SOURCE_DOCX
+  PAYMENT_RECEIPT
 }
 
 enum OrderFileStatus {
@@ -142,6 +147,7 @@ model Order {
   createdAt                DateTime                 @default(now()) @map("created_at")
   updatedAt                DateTime                 @updatedAt @map("updated_at")
   cancelledAt              DateTime?                @map("cancelled_at")
+  paymentHold              Boolean                  @default(false) @map("payment_hold")
   files                    OrderFile[]
   analyses                 DocumentAnalysis[]
   events                   OrderEvent[]
@@ -151,6 +157,8 @@ model Order {
   drawingAssessments       OrderDrawingAssessment[]
   priceQuotes              PriceQuote[]
   invoices                 Invoice[]
+  pricingAdjustments       PricingAdjustment[]
+  paymentJobs              PaymentJob[]
 
   @@index([userId])
   @@map("orders")
@@ -174,6 +182,8 @@ model OrderFile {
   deletedAt        DateTime?          @map("deleted_at")
   deleteAttempts   Int                @default(0) @map("delete_attempts")
   analyses         DocumentAnalysis[]
+  paymentAttempts  PaymentAttempt[]
+  paymentJobs      PaymentJob[]
 
   @@index([orderId, type])
   @@map("order_files")
@@ -526,7 +536,7 @@ model PriceQuote {
   acceptedAt                    DateTime?                   @map("accepted_at")
   checksum                      String                      @db.Char(64)
   createdAt                     DateTime                    @default(now()) @map("created_at")
-  invoice                       Invoice?
+  invoices                      Invoice[]
 
   @@index([orderId, createdAt])
   @@index([status, expiresAt])
@@ -535,30 +545,194 @@ model PriceQuote {
 
 enum InvoiceKind {
   INITIAL
+  SURCHARGE
 }
 
 enum InvoiceStatus {
   DRAFT
+  ISSUED
+  PAID
+  EXPIRED
   CANCELLED
 }
 
-model Invoice {
-  id            String        @id @default(cuid())
-  publicId      String        @unique @default(uuid()) @map("public_id") @db.Uuid
-  orderId       String        @map("order_id")
-  order         Order         @relation(fields: [orderId], references: [id], onDelete: Restrict)
-  quoteId       String        @unique @map("quote_id")
-  quote         PriceQuote    @relation(fields: [quoteId], references: [id], onDelete: Restrict)
-  kind          InvoiceKind   @default(INITIAL)
-  status        InvoiceStatus @default(DRAFT)
-  amountKgs     Decimal       @map("amount_kgs") @db.Decimal(18, 2)
-  currency      String        @default("KGS") @db.Char(3)
-  priceSnapshot Json          @map("price_snapshot")
-  createdAt     DateTime      @default(now()) @map("created_at")
-  cancelledAt   DateTime?     @map("cancelled_at")
+enum PaymentMethod {
+  BANK_CARD
+  USDT_TRC20
+}
+
+enum ExchangeRateConvention {
+  KGS_PER_USDT
+}
+
+enum PaymentAttemptStatus {
+  SUBMITTED
+  UNDER_REVIEW
+  CONFIRMED
+  REJECTED
+}
+
+enum PaymentRejectionReason {
+  UNREADABLE_RECEIPT
+  AMOUNT_MISMATCH
+  WRONG_RECIPIENT
+  WRONG_NETWORK
+  TRANSACTION_NOT_FOUND
+  TRANSACTION_ALREADY_USED
+  OTHER
+}
+
+enum PricingAdjustmentStatus {
+  APPROVED
+  ACCEPTED
+  CANCELLED
+}
+
+enum PaymentJobType {
+  EXPIRE_INVOICE
+  SEND_INVOICE_MESSAGE
+  SEND_PAYMENT_REVIEW_NOTIFICATION
+  SEND_PAYMENT_RESULT_NOTIFICATION
+  DELETE_TEMPORARY_ORDER_FILE
+}
+
+enum PaymentJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model PricingAdjustment {
+  id               String                  @id @default(cuid())
+  publicId         String                  @unique @default(uuid()) @map("public_id") @db.Uuid
+  orderId          String                  @map("order_id")
+  order            Order                   @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  obligationKey    String                  @unique @map("obligation_key") @db.VarChar(191)
+  status           PricingAdjustmentStatus @default(APPROVED)
+  amountKgs        Decimal                 @map("amount_kgs") @db.Decimal(18, 2)
+  breakdown        Json
+  reason           String                  @db.VarChar(1000)
+  approvedByUserId String                  @map("approved_by_user_id")
+  approvedBy       User                    @relation("PricingAdjustmentApprover", fields: [approvedByUserId], references: [id], onDelete: Restrict)
+  acceptedAt       DateTime?               @map("accepted_at")
+  createdAt        DateTime                @default(now()) @map("created_at")
+  invoices         Invoice[]
 
   @@index([orderId, status])
+  @@map("pricing_adjustments")
+}
+
+model Invoice {
+  id                     String                  @id @default(cuid())
+  publicId               String                  @unique @default(uuid()) @map("public_id") @db.Uuid
+  orderId                String                  @map("order_id")
+  order                  Order                   @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  quoteId                String?                 @map("quote_id")
+  quote                  PriceQuote?             @relation(fields: [quoteId], references: [id], onDelete: Restrict)
+  pricingAdjustmentId    String?                 @map("pricing_adjustment_id")
+  pricingAdjustment      PricingAdjustment?      @relation(fields: [pricingAdjustmentId], references: [id], onDelete: Restrict)
+  kind                   InvoiceKind             @default(INITIAL)
+  obligationKey          String                  @map("obligation_key") @db.VarChar(191)
+  status                 InvoiceStatus           @default(DRAFT)
+  replacesInvoiceId      String?                 @map("replaces_invoice_id")
+  replacesInvoice        Invoice?                @relation("InvoiceReplacement", fields: [replacesInvoiceId], references: [id], onDelete: Restrict)
+  replacementInvoices    Invoice[]               @relation("InvoiceReplacement")
+  paymentMethod          PaymentMethod?          @map("payment_method")
+  amountKgs              Decimal                 @map("amount_kgs") @db.Decimal(18, 2)
+  currency               String                  @default("KGS") @db.Char(3)
+  amountUsdt             Decimal?                @map("amount_usdt") @db.Decimal(24, 6)
+  exchangeRate           Decimal?                @map("exchange_rate") @db.Decimal(24, 8)
+  exchangeRateConvention ExchangeRateConvention? @map("exchange_rate_convention")
+  exchangeRateSource     String?                 @map("exchange_rate_source") @db.VarChar(100)
+  exchangeRateObservedAt DateTime?               @map("exchange_rate_observed_at")
+  exchangeRateFixedAt    DateTime?               @map("exchange_rate_fixed_at")
+  exchangeRateRounding   String?                 @map("exchange_rate_rounding") @db.VarChar(64)
+  paymentDetailsSnapshot Json?                   @map("payment_details_snapshot")
+  priceSnapshot          Json                    @map("price_snapshot")
+  issuedAt               DateTime?               @map("issued_at")
+  expiresAt              DateTime?               @map("expires_at")
+  paidAt                 DateTime?               @map("paid_at")
+  createdAt              DateTime                @default(now()) @map("created_at")
+  updatedAt              DateTime                @updatedAt @map("updated_at")
+  cancelledAt            DateTime?               @map("cancelled_at")
+  version                Int                     @default(1)
+  paymentAttempts        PaymentAttempt[]
+  paymentJobs            PaymentJob[]
+
+  @@index([orderId, status])
+  @@index([status, expiresAt])
+  @@index([obligationKey])
   @@map("invoices")
+}
+
+model PaymentAttempt {
+  id                  String                  @id @default(cuid())
+  publicId            String                  @unique @default(uuid()) @map("public_id") @db.Uuid
+  invoiceId           String                  @map("invoice_id")
+  invoice             Invoice                 @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  method              PaymentMethod
+  status              PaymentAttemptStatus    @default(SUBMITTED)
+  receiptFileId       String?                 @map("receipt_file_id")
+  receiptFile         OrderFile?              @relation(fields: [receiptFileId], references: [id], onDelete: Restrict)
+  transactionHash     String?                 @map("transaction_hash") @db.Char(64)
+  submittedAmount     Decimal?                @map("submitted_amount") @db.Decimal(24, 6)
+  submittedCurrency   String?                 @map("submitted_currency") @db.VarChar(8)
+  submittedAt         DateTime                @default(now()) @map("submitted_at")
+  reviewedByUserId    String?                 @map("reviewed_by_user_id")
+  reviewedBy          User?                   @relation("PaymentAttemptReviewer", fields: [reviewedByUserId], references: [id], onDelete: Restrict)
+  reviewedAt          DateTime?               @map("reviewed_at")
+  rejectionReasonCode PaymentRejectionReason? @map("rejection_reason_code")
+  rejectionMessage    String?                 @map("rejection_message") @db.VarChar(500)
+  version             Int                     @default(1)
+  createdAt           DateTime                @default(now()) @map("created_at")
+  updatedAt           DateTime                @updatedAt @map("updated_at")
+  paymentJobs         PaymentJob[]
+
+  @@index([invoiceId, createdAt])
+  @@index([status, createdAt])
+  @@map("payment_attempts")
+}
+
+model PaymentJob {
+  id               String           @id @default(cuid())
+  type             PaymentJobType
+  status           PaymentJobStatus @default(PENDING)
+  invoiceId        String?          @map("invoice_id")
+  invoice          Invoice?         @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  paymentAttemptId String?          @map("payment_attempt_id")
+  paymentAttempt   PaymentAttempt?  @relation(fields: [paymentAttemptId], references: [id], onDelete: Restrict)
+  orderId          String?          @map("order_id")
+  order            Order?           @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  orderFileId      String?          @map("order_file_id")
+  orderFile        OrderFile?       @relation(fields: [orderFileId], references: [id], onDelete: Restrict)
+  idempotencyKey   String           @unique @map("idempotency_key") @db.VarChar(191)
+  attempts         Int              @default(0)
+  availableAt      DateTime         @default(now()) @map("available_at")
+  lockedAt         DateTime?        @map("locked_at")
+  lastErrorCode    String?          @map("last_error_code") @db.VarChar(64)
+  createdAt        DateTime         @default(now()) @map("created_at")
+  updatedAt        DateTime         @updatedAt @map("updated_at")
+
+  @@index([status, availableAt])
+  @@map("payment_jobs")
+}
+
+model OutboxMessage {
+  id             String    @id @default(cuid())
+  eventType      String    @map("event_type") @db.VarChar(100)
+  aggregateType  String    @map("aggregate_type") @db.VarChar(64)
+  aggregateId    String    @map("aggregate_id")
+  payload        Json
+  idempotencyKey String    @unique @map("idempotency_key") @db.VarChar(191)
+  availableAt    DateTime  @default(now()) @map("available_at")
+  attempts       Int       @default(0)
+  processedAt    DateTime? @map("processed_at")
+  lastErrorCode  String?   @map("last_error_code") @db.VarChar(64)
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  @@index([processedAt, availableAt])
+  @@map("outbox_messages")
 }
 
 model AdminAuditEvent {

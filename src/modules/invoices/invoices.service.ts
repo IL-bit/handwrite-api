@@ -1,22 +1,80 @@
+import { randomUUID } from 'node:crypto';
 import {
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Prisma, type User } from '../../generated/prisma/client.js';
 import {
+  ExchangeRateConvention,
+  InvoiceKind,
   InvoiceStatus,
   OrderActorKind,
   OrderStatus,
+  PaymentAttemptStatus,
+  PaymentJobType,
+  PaymentMethod,
   PriceQuoteStatus,
+  PricingAdjustmentStatus,
+  UserRole,
 } from '../../generated/prisma/enums.js';
+import type { EnvironmentVariables } from '../../config/app.config.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { checksum } from '../pricing/pricing-rules.js';
+import {
+  EXCHANGE_RATE_PORT,
+  USDT_SETTLEMENT_POLICY,
+  assertFreshRate,
+  calculateUsdtAmount,
+  type ExchangeRatePort,
+  type ExchangeRateQuote,
+  type UsdtSettlementPolicy,
+} from '../payments/exchange-rate/exchange-rate.port.js';
+import { PaymentDetailsProvider } from './payment-details.provider.js';
+
+interface PreparedIssuance {
+  paymentDetailsSnapshot: Prisma.InputJsonValue;
+  amountUsdt?: Prisma.Decimal;
+  rate?: ExchangeRateQuote;
+  rounding?: string;
+}
+
+export interface CreatePricingAdjustmentInput {
+  amountKgs: string;
+  reason: string;
+  breakdown: Prisma.InputJsonValue;
+}
+
+function isRetryableTransactionError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error.code === 'P2002' || error.code === 'P2034')
+  );
+}
 
 @Injectable()
 export class InvoicesService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly paymentWindowSeconds: number;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly details: PaymentDetailsProvider,
+    config: ConfigService<EnvironmentVariables, true>,
+    @Inject(EXCHANGE_RATE_PORT)
+    private readonly exchangeRates: ExchangeRatePort,
+    @Inject(USDT_SETTLEMENT_POLICY)
+    private readonly usdtPolicy: UsdtSettlementPolicy | null,
+  ) {
+    this.paymentWindowSeconds = config.get('INVOICE_PAYMENT_WINDOW_SECONDS', {
+      infer: true,
+    });
+  }
 
   async acceptQuote(
     user: User,
@@ -30,7 +88,7 @@ export class InvoicesService {
             where: { publicId: quotePublicId },
             include: {
               order: true,
-              invoice: true,
+              invoices: { orderBy: { createdAt: 'asc' }, take: 1 },
               documentAnalysis: { include: { orderFile: true } },
               pricingConfigurationVersion: true,
             },
@@ -40,7 +98,8 @@ export class InvoicesService {
           if (quote.order.userId !== user.id) {
             throw new ForbiddenException('Price quote access denied');
           }
-          if (quote.invoice !== null) return quote.invoice;
+          const existingInvoice = quote.invoices[0];
+          if (existingInvoice !== undefined) return existingInvoice;
           if (
             quote.status !== PriceQuoteStatus.OFFERED ||
             quote.expiresAt <= acceptedAt ||
@@ -86,6 +145,7 @@ export class InvoicesService {
             data: {
               orderId: quote.orderId,
               quoteId: quote.id,
+              obligationKey: `INITIAL:${quote.orderId}`,
               status: InvoiceStatus.DRAFT,
               amountKgs: quote.totalKgs,
               currency: 'KGS',
@@ -124,21 +184,526 @@ export class InvoicesService {
         { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
       );
     } catch (error) {
-      if (
-        typeof error !== 'object' ||
-        error === null ||
-        !('code' in error) ||
-        (error.code !== 'P2002' && error.code !== 'P2034')
-      ) {
-        throw error;
-      }
+      if (!isRetryableTransactionError(error)) throw error;
       const existing = await this.prisma.invoice.findFirst({
         where: {
           quote: { publicId: quotePublicId, order: { userId: user.id } },
         },
+        orderBy: { createdAt: 'asc' },
       });
       if (existing === null) throw error;
       return existing;
+    }
+  }
+
+  async issueInvoice(
+    user: User,
+    invoicePublicId: string,
+    method: PaymentMethod,
+    issuedAt = new Date(),
+  ) {
+    const existing = await this.prisma.invoice.findUnique({
+      where: { publicId: invoicePublicId },
+      include: { order: true },
+    });
+    this.assertOwned(existing, user.id);
+    if (
+      (existing.status === InvoiceStatus.ISSUED ||
+        existing.status === InvoiceStatus.PAID) &&
+      existing.paymentMethod === method
+    ) {
+      return existing;
+    }
+    if (existing.status !== InvoiceStatus.DRAFT) {
+      throw new ConflictException('Invoice cannot be issued');
+    }
+    if (!existing.amountKgs.gt(0)) {
+      throw new ConflictException('Invoice amount must be positive');
+    }
+
+    const prepared = await this.prepareIssuance(existing, method, issuedAt);
+    const expiresAt = new Date(
+      issuedAt.getTime() + this.paymentWindowSeconds * 1000,
+    );
+
+    try {
+      return await this.prisma.$transaction(
+        async (transaction) => {
+          const invoice = await transaction.invoice.findUnique({
+            where: { id: existing.id },
+            include: { order: true },
+          });
+          this.assertOwned(invoice, user.id);
+          if (
+            invoice.status === InvoiceStatus.ISSUED &&
+            invoice.paymentMethod === method
+          ) {
+            return invoice;
+          }
+          if (invoice.status !== InvoiceStatus.DRAFT) {
+            throw new ConflictException('Invoice cannot be issued');
+          }
+          const expectedOrderStatus =
+            invoice.kind === InvoiceKind.INITIAL
+              ? OrderStatus.AWAITING_PAYMENT
+              : OrderStatus.PAID;
+          if (invoice.order.status !== expectedOrderStatus) {
+            throw new ConflictException('Order is not payable');
+          }
+          const conflicting = await transaction.invoice.findFirst({
+            where: {
+              id: { not: invoice.id },
+              obligationKey: invoice.obligationKey,
+              status: {
+                in: [
+                  InvoiceStatus.DRAFT,
+                  InvoiceStatus.ISSUED,
+                  InvoiceStatus.PAID,
+                ],
+              },
+            },
+            select: { id: true },
+          });
+          if (conflicting !== null) {
+            throw new ConflictException('Invoice obligation is already active');
+          }
+          const updated = await transaction.invoice.updateMany({
+            where: {
+              id: invoice.id,
+              status: InvoiceStatus.DRAFT,
+              version: invoice.version,
+            },
+            data: {
+              status: InvoiceStatus.ISSUED,
+              paymentMethod: method,
+              paymentDetailsSnapshot: prepared.paymentDetailsSnapshot,
+              amountUsdt: prepared.amountUsdt,
+              exchangeRate: prepared.rate?.rate,
+              exchangeRateConvention:
+                prepared.rate === undefined
+                  ? undefined
+                  : ExchangeRateConvention.KGS_PER_USDT,
+              exchangeRateSource: prepared.rate?.source,
+              exchangeRateObservedAt: prepared.rate?.observedAt,
+              exchangeRateFixedAt:
+                prepared.rate === undefined ? undefined : issuedAt,
+              exchangeRateRounding: prepared.rounding,
+              issuedAt,
+              expiresAt,
+              version: { increment: 1 },
+            },
+          });
+          if (updated.count !== 1) {
+            throw new ConflictException('Invoice was already changed');
+          }
+          await Promise.all([
+            transaction.paymentJob.create({
+              data: {
+                type: PaymentJobType.EXPIRE_INVOICE,
+                invoiceId: invoice.id,
+                idempotencyKey: `expire-invoice:${invoice.id}`,
+                availableAt: expiresAt,
+              },
+            }),
+            transaction.paymentJob.create({
+              data: {
+                type: PaymentJobType.SEND_INVOICE_MESSAGE,
+                invoiceId: invoice.id,
+                idempotencyKey: `send-invoice:${invoice.id}`,
+              },
+            }),
+            transaction.outboxMessage.create({
+              data: {
+                eventType: 'invoice.issued.v1',
+                aggregateType: 'Invoice',
+                aggregateId: invoice.id,
+                idempotencyKey: `invoice.issued:${invoice.id}`,
+                payload: {
+                  invoiceId: invoice.id,
+                  orderId: invoice.orderId,
+                  method,
+                  expiresAt: expiresAt.toISOString(),
+                },
+              },
+            }),
+            transaction.orderEvent.create({
+              data: {
+                orderId: invoice.orderId,
+                type: 'INVOICE_ISSUED',
+                actorKind: OrderActorKind.USER,
+                actorUserId: user.id,
+                metadata: {
+                  invoiceId: invoice.id,
+                  paymentMethod: method,
+                  expiresAt: expiresAt.toISOString(),
+                },
+              },
+            }),
+          ]);
+          return transaction.invoice.findUniqueOrThrow({
+            where: { id: invoice.id },
+          });
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      );
+    } catch (error) {
+      if (!isRetryableTransactionError(error)) throw error;
+      const concurrent = await this.prisma.invoice.findUnique({
+        where: { id: existing.id },
+      });
+      if (
+        concurrent?.status === InvoiceStatus.ISSUED &&
+        concurrent.paymentMethod === method
+      ) {
+        return concurrent;
+      }
+      throw error;
+    }
+  }
+
+  async createReplacementDraft(user: User, invoicePublicId: string) {
+    return this.prisma.$transaction(
+      async (transaction) => {
+        const invoice = await transaction.invoice.findUnique({
+          where: { publicId: invoicePublicId },
+          include: { order: true, replacementInvoices: true },
+        });
+        this.assertOwned(invoice, user.id);
+        const existingReplacement = invoice.replacementInvoices.find(
+          (replacement) =>
+            replacement.status === InvoiceStatus.DRAFT ||
+            replacement.status === InvoiceStatus.ISSUED,
+        );
+        if (existingReplacement !== undefined) return existingReplacement;
+        if (invoice.status !== InvoiceStatus.ISSUED) {
+          throw new ConflictException('Only an issued invoice can be replaced');
+        }
+        const underReview = await transaction.paymentAttempt.count({
+          where: {
+            invoiceId: invoice.id,
+            status: PaymentAttemptStatus.UNDER_REVIEW,
+          },
+        });
+        if (underReview > 0) {
+          throw new ConflictException('Payment is already under review');
+        }
+        const cancelledAt = new Date();
+        const cancelled = await transaction.invoice.updateMany({
+          where: {
+            id: invoice.id,
+            status: InvoiceStatus.ISSUED,
+            version: invoice.version,
+          },
+          data: {
+            status: InvoiceStatus.CANCELLED,
+            cancelledAt,
+            version: { increment: 1 },
+          },
+        });
+        if (cancelled.count !== 1) {
+          throw new ConflictException('Invoice was already changed');
+        }
+        const replacement = await transaction.invoice.create({
+          data: {
+            orderId: invoice.orderId,
+            quoteId: invoice.quoteId,
+            pricingAdjustmentId: invoice.pricingAdjustmentId,
+            kind: invoice.kind,
+            obligationKey: invoice.obligationKey,
+            replacesInvoiceId: invoice.id,
+            amountKgs: invoice.amountKgs,
+            currency: invoice.currency,
+            priceSnapshot: invoice.priceSnapshot as Prisma.InputJsonValue,
+          },
+        });
+        await transaction.orderEvent.create({
+          data: {
+            orderId: invoice.orderId,
+            type: 'INVOICE_REPLACED',
+            actorKind: OrderActorKind.USER,
+            actorUserId: user.id,
+            metadata: {
+              invoiceId: invoice.id,
+              replacementInvoiceId: replacement.id,
+            },
+          },
+        });
+        return replacement;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+  }
+
+  async expireInvoice(invoiceId: string, now = new Date()) {
+    return this.prisma.$transaction(
+      async (transaction) => {
+        const invoice = await transaction.invoice.findUnique({
+          where: { id: invoiceId },
+          include: { paymentAttempts: true },
+        });
+        if (invoice === null) throw new NotFoundException('Invoice not found');
+        if (invoice.status !== InvoiceStatus.ISSUED) return invoice;
+        if (invoice.expiresAt === null || invoice.expiresAt > now) {
+          throw new ConflictException('Invoice has not expired');
+        }
+        const expiresAt = invoice.expiresAt;
+        const hasTimelyReview = invoice.paymentAttempts.some(
+          (attempt) =>
+            attempt.status === PaymentAttemptStatus.UNDER_REVIEW &&
+            attempt.submittedAt <= expiresAt,
+        );
+        if (hasTimelyReview) return invoice;
+        const expired = await transaction.invoice.updateMany({
+          where: {
+            id: invoice.id,
+            status: InvoiceStatus.ISSUED,
+            version: invoice.version,
+          },
+          data: {
+            status: InvoiceStatus.EXPIRED,
+            version: { increment: 1 },
+          },
+        });
+        if (expired.count !== 1) {
+          return transaction.invoice.findUniqueOrThrow({
+            where: { id: invoice.id },
+          });
+        }
+        if (invoice.kind === InvoiceKind.INITIAL) {
+          await transaction.order.updateMany({
+            where: {
+              id: invoice.orderId,
+              status: OrderStatus.AWAITING_PAYMENT,
+            },
+            data: {
+              status: OrderStatus.EXPIRED,
+              version: { increment: 1 },
+            },
+          });
+        }
+        await Promise.all([
+          transaction.outboxMessage.create({
+            data: {
+              eventType: 'invoice.expired.v1',
+              aggregateType: 'Invoice',
+              aggregateId: invoice.id,
+              idempotencyKey: `invoice.expired:${invoice.id}`,
+              payload: { invoiceId: invoice.id, orderId: invoice.orderId },
+            },
+          }),
+          transaction.orderEvent.create({
+            data: {
+              orderId: invoice.orderId,
+              type: 'INVOICE_EXPIRED',
+              actorKind: OrderActorKind.SYSTEM,
+              metadata: { invoiceId: invoice.id },
+            },
+          }),
+        ]);
+        return transaction.invoice.findUniqueOrThrow({
+          where: { id: invoice.id },
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+  }
+
+  async createPricingAdjustment(
+    admin: User,
+    orderPublicId: string,
+    input: CreatePricingAdjustmentInput,
+  ) {
+    this.assertAdmin(admin);
+    let amountKgs: Prisma.Decimal;
+    try {
+      amountKgs = new Prisma.Decimal(input.amountKgs);
+    } catch {
+      throw new ConflictException('Pricing adjustment is invalid');
+    }
+    const reason = input.reason.trim();
+    if (!amountKgs.gt(0) || reason.length === 0 || reason.length > 1000) {
+      throw new ConflictException('Pricing adjustment is invalid');
+    }
+    const adjustmentId = randomUUID();
+    return this.prisma.$transaction(async (transaction) => {
+      const order = await transaction.order.findUnique({
+        where: { publicId: orderPublicId },
+      });
+      if (order === null) throw new NotFoundException('Order not found');
+      if (order.status !== OrderStatus.PAID) {
+        throw new ConflictException('Surcharge requires a paid order');
+      }
+      const adjustment = await transaction.pricingAdjustment.create({
+        data: {
+          id: adjustmentId,
+          orderId: order.id,
+          obligationKey: `SURCHARGE:${adjustmentId}`,
+          amountKgs,
+          reason,
+          breakdown: input.breakdown,
+          approvedByUserId: admin.id,
+        },
+      });
+      await transaction.order.update({
+        where: { id: order.id },
+        data: { paymentHold: true, version: { increment: 1 } },
+      });
+      await Promise.all([
+        transaction.adminAuditEvent.create({
+          data: {
+            actorUserId: admin.id,
+            action: 'PRICING_ADJUSTMENT_APPROVED',
+            entityType: 'PricingAdjustment',
+            entityId: adjustment.id,
+            metadata: { orderId: order.id },
+          },
+        }),
+        transaction.orderEvent.create({
+          data: {
+            orderId: order.id,
+            type: 'PRICING_ADJUSTMENT_APPROVED',
+            actorKind: OrderActorKind.ADMIN,
+            actorUserId: admin.id,
+            metadata: { adjustmentId: adjustment.id },
+          },
+        }),
+      ]);
+      return adjustment;
+    });
+  }
+
+  async acceptPricingAdjustment(user: User, adjustmentPublicId: string) {
+    return this.prisma.$transaction(async (transaction) => {
+      const adjustment = await transaction.pricingAdjustment.findUnique({
+        where: { publicId: adjustmentPublicId },
+        include: { order: true, invoices: true },
+      });
+      if (adjustment === null)
+        throw new NotFoundException('Pricing adjustment not found');
+      if (adjustment.order.userId !== user.id) {
+        throw new ForbiddenException('Pricing adjustment access denied');
+      }
+      const existing = adjustment.invoices[0];
+      if (existing !== undefined) return existing;
+      if (
+        adjustment.status !== PricingAdjustmentStatus.APPROVED ||
+        adjustment.order.status !== OrderStatus.PAID
+      ) {
+        throw new ConflictException('Pricing adjustment cannot be accepted');
+      }
+      const acceptedAt = new Date();
+      await transaction.pricingAdjustment.update({
+        where: { id: adjustment.id },
+        data: {
+          status: PricingAdjustmentStatus.ACCEPTED,
+          acceptedAt,
+        },
+      });
+      const snapshotWithoutChecksum = {
+        pricingAdjustmentId: adjustment.id,
+        amountKgs: adjustment.amountKgs.toFixed(2),
+        currency: 'KGS',
+        reason: adjustment.reason,
+        breakdown: adjustment.breakdown,
+      };
+      const priceSnapshot = {
+        ...snapshotWithoutChecksum,
+        checksum: checksum(snapshotWithoutChecksum),
+      };
+      const invoice = await transaction.invoice.create({
+        data: {
+          orderId: adjustment.orderId,
+          pricingAdjustmentId: adjustment.id,
+          kind: InvoiceKind.SURCHARGE,
+          obligationKey: adjustment.obligationKey,
+          amountKgs: adjustment.amountKgs,
+          priceSnapshot,
+        },
+      });
+      await transaction.orderEvent.create({
+        data: {
+          orderId: adjustment.orderId,
+          type: 'PRICING_ADJUSTMENT_ACCEPTED',
+          actorKind: OrderActorKind.USER,
+          actorUserId: user.id,
+          metadata: { adjustmentId: adjustment.id, invoiceId: invoice.id },
+        },
+      });
+      return invoice;
+    });
+  }
+
+  private async prepareIssuance(
+    invoice: {
+      publicId: string;
+      amountKgs: Prisma.Decimal;
+    },
+    method: PaymentMethod,
+    now: Date,
+  ): Promise<PreparedIssuance> {
+    if (method === PaymentMethod.BANK_CARD) {
+      return {
+        paymentDetailsSnapshot:
+          this.details.getBankCard() as unknown as Prisma.InputJsonValue,
+      };
+    }
+    if (method !== PaymentMethod.USDT_TRC20) {
+      throw new ConflictException('Payment method is not supported');
+    }
+    if (this.usdtPolicy === null) {
+      throw new ServiceUnavailableException(
+        'USDT settlement policy is not approved',
+      );
+    }
+    const [details, rate] = await Promise.all([
+      Promise.resolve(this.details.getUsdt()),
+      this.exchangeRates.getKgsPerUsdt(),
+    ]);
+    try {
+      assertFreshRate(rate, now, this.usdtPolicy.maxRateAgeSeconds);
+    } catch {
+      throw new ServiceUnavailableException(
+        'USDT exchange rate is unavailable',
+      );
+    }
+    const amountUsdt = calculateUsdtAmount(
+      invoice.amountKgs,
+      rate.rate,
+      this.usdtPolicy,
+    );
+    const rounding = 'UP_TO_6_DECIMALS';
+    return {
+      amountUsdt,
+      rate,
+      rounding,
+      paymentDetailsSnapshot: {
+        ...details,
+        invoicePublicId: invoice.publicId,
+        amountKgs: invoice.amountKgs.toFixed(2),
+        amountUsdt: amountUsdt.toFixed(6),
+        exchangeRate: rate.rate.toFixed(8),
+        rateConvention: ExchangeRateConvention.KGS_PER_USDT,
+        rateSource: rate.source,
+        rateObservedAt: rate.observedAt.toISOString(),
+        rateFixedAt: now.toISOString(),
+        roundingRule: rounding,
+      },
+    };
+  }
+
+  private assertOwned<T extends { order: { userId: string } }>(
+    invoice: T | null,
+    userId: string,
+  ): asserts invoice is T {
+    if (invoice === null) throw new NotFoundException('Invoice not found');
+    if (invoice.order.userId !== userId) {
+      throw new ForbiddenException('Invoice access denied');
+    }
+  }
+
+  private assertAdmin(user: User): void {
+    if (user.role !== UserRole.ADMIN || user.isBlocked) {
+      throw new ForbiddenException('Administrator access required');
     }
   }
 }

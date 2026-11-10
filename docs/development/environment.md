@@ -74,3 +74,16 @@ Pino пишет структурированные JSON-логи. `x-request-id`
 Миграции должны выполняться pre-deploy командой до запуска новой версии. Секреты задаются только в Railway variables и не добавляются в репозиторий или build logs.
 
 Для этапа 3 production обязан использовать `STORAGE_PROVIDER=s3`; memory adapter при `NODE_ENV=production` отклоняется. До deploy нужно проверить LibreOffice и шрифты в Railway image. При отсутствии `soffice` analysis получает `RENDERER_UNAVAILABLE`, приблизительный page count не подставляется.
+
+## Payment configuration
+
+| Переменная                       | Default | Назначение                                |
+| -------------------------------- | ------- | ----------------------------------------- |
+| `PAYMENT_CARD_NUMBER`            | —       | Серверный номер карты; скрывается в логах |
+| `PAYMENT_CARD_RECIPIENT`         | —       | Display name; требует card number         |
+| `USDT_TRC20_WALLET`              | —       | Только публичный receiving address TRC20  |
+| `INVOICE_PAYMENT_WINDOW_SECONDS` | `600`   | Server-side payment window                |
+| `PAYMENT_RECEIPT_MAX_SIZE_BYTES` | `0`     | `0` выключает PDF upload; максимум 20 MB  |
+| `PAYMENT_RECEIPT_RETENTION_DAYS` | —       | Явно утверждённый retention               |
+
+Bank payment остаётся выключенным без card number и receipt limits/retention. USDT остаётся выключенным даже при wallet address, пока не выбран exchange-rate provider и не утверждена settlement/evidence policy. Private key/seed phrase не являются конфигурацией backend.

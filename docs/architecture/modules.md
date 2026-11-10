@@ -50,6 +50,8 @@ Archive ─> Orders, Payments, Compiler, Storage
 
 На этапе 4 добавлены `CatalogModule`, `PricingModule` и `InvoicesModule` в границах `Invoice(DRAFT)`. `CatalogModule` владеет тарифами и их версиями, инструментами, носителями и metadata почерков. `PricingModule` валидирует versioned JSON rules без DSL, собирает только серверный immutable input и считает Decimal breakdown. `InvoicesModule` принимает актуальный quote транзакционно и копирует полный price snapshot; платёжные поля отсутствуют. Из-за неутверждённых правил и отсутствия подтверждённых content categories production pricing version не публикуется автоматически.
 
+На этапе 5 `InvoicesModule` расширен выпуском, replacement, expiry и surcharge obligations, а `PaymentsModule` владеет PDF/TXID evidence и ручным review. Выпуск и подтверждение создают PostgreSQL-backed jobs/outbox в одной транзакции. Exchange-rate adapter остаётся выключенным до выбора владельцем provider и settlement policy; production/Compiler не импортируются и при оплате не запускаются.
+
 ## Модули последующих этапов
 
 | Модуль | Условие начала реализации |
