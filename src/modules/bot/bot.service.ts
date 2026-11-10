@@ -4,15 +4,20 @@ import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import type { User } from '../../generated/prisma/client.js';
 import {
   BotSessionState,
+  HandwritingProfileStatus,
   OrderMediaType,
   OrderUrgency,
   TelegramUpdateStatus,
   UserRole,
+  TariffCode,
+  ToolType,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { UsersService } from '../users/users.service.js';
 import { OrdersService } from '../orders/orders.service.js';
 import { DocumentProcessingService } from '../document-processing/document-processing.service.js';
+import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
+import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
 import type { EnvironmentVariables } from '../../config/app.config.js';
 import type { TelegramProfileInput } from '../users/users.types.js';
 import { BOT_CALLBACKS, BOT_MESSAGES } from './bot.constants.js';
@@ -31,7 +36,7 @@ const RATE_LIMIT_MAX_UPDATES = 10;
 const RATE_LIMIT_MAX_USERS = 10_000;
 
 type IncomingBotAction =
-  | { kind: 'command'; command: string }
+  | { kind: 'command'; command: string; args: string[] }
   | { kind: 'text'; text: string }
   | {
       kind: 'document';
@@ -113,6 +118,10 @@ function normalizeCommand(text: string): string {
   return firstToken.split('@')[0]?.toLowerCase() ?? '';
 }
 
+function commandArguments(text: string): string[] {
+  return text.trim().split(/\s+/u).slice(1);
+}
+
 function parseUpdate(update: unknown): ParsedBotUpdate {
   if (!isRecord(update)) {
     throw new InvalidTelegramUpdateError('Invalid update');
@@ -151,7 +160,11 @@ function parseUpdate(update: unknown): ParsedBotUpdate {
         fileSize: readSafeInteger(document.file_size, 'document size'),
       };
     } else if (text.trim().startsWith('/')) {
-      action = { kind: 'command', command: normalizeCommand(text) };
+      action = {
+        kind: 'command',
+        command: normalizeCommand(text),
+        args: commandArguments(text),
+      };
     } else {
       action = { kind: 'text', text };
     }
@@ -205,6 +218,9 @@ export class BotService {
     @Optional() private readonly documents?: DocumentProcessingService,
     @Optional() private readonly telegramFiles?: TelegramFileClient,
     @Optional() config?: ConfigService<EnvironmentVariables, true>,
+    @Optional()
+    private readonly pricingConfiguration?: PricingConfigurationService,
+    @Optional() private readonly catalogAdmin?: CatalogAdminService,
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
@@ -276,6 +292,34 @@ export class BotService {
         return this.reply(update, BOT_MESSAGES.HELP);
       case '/cancel':
         return this.handleCancel(update, user);
+      case '/pricing_draft':
+        return this.createPricingDraft(update, user);
+      case '/pricing_set_tariff':
+        return this.setPricingTariff(update, user);
+      case '/pricing_set_validity':
+        return this.setPricingValidity(update, user);
+      case '/pricing_set_rounding':
+        return this.setPricingRounding(update, user);
+      case '/pricing_preview':
+        return this.previewPricing(update, user);
+      case '/pricing_publish':
+        return this.publishPricing(update, user);
+      case '/catalog_tariff_create':
+        return this.createCatalogTariff(update, user);
+      case '/catalog_tariff_active':
+        return this.setCatalogActive(update, user, 'tariff');
+      case '/catalog_tool_create':
+        return this.createCatalogTool(update, user);
+      case '/catalog_tool_active':
+        return this.setCatalogActive(update, user, 'tool');
+      case '/catalog_media_create':
+        return this.createCatalogMedia(update, user);
+      case '/catalog_media_active':
+        return this.setCatalogActive(update, user, 'media');
+      case '/catalog_handwriting_create':
+        return this.createCatalogHandwriting(update, user);
+      case '/catalog_handwriting_status':
+        return this.setCatalogHandwritingStatus(update, user);
       default:
         return this.reply(update, BOT_MESSAGES.UNKNOWN);
     }
@@ -334,6 +378,30 @@ export class BotService {
           text: BOT_MESSAGES.START,
           keyboard: createMainMenu(UserRole.ADMIN),
         };
+      case BOT_CALLBACKS.ADMIN_PRICING:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.reply(
+          update,
+          [
+            'Управление прайсом:',
+            '/pricing_draft',
+            '/pricing_set_tariff <draftId> <tariffVersionId> <KGS>',
+            '/pricing_set_validity <draftId> <minutes>',
+            '/pricing_set_rounding <draftId> <HALF_UP|UP> <0|2>',
+            '/pricing_preview <draftId>',
+            '/pricing_publish <draftId> <checksum>',
+            '/catalog_tariff_create <code> <KGS> <ISO-date> <name_with_underscores>',
+            '/catalog_tariff_active <id> <on|off>',
+            '/catalog_tool_create <code> <PEN|PENCIL> <color> <name_with_underscores>',
+            '/catalog_tool_active <id> <on|off>',
+            '/catalog_media_create <code> <true|false> <name_with_underscores>',
+            '/catalog_media_active <id> <on|off>',
+            '/catalog_handwriting_create <formatVersion> <name_with_underscores>',
+            '/catalog_handwriting_status <id> <DRAFT|ACTIVE|INACTIVE>',
+          ].join('\n'),
+        );
       default:
         return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
     }
@@ -372,6 +440,350 @@ export class BotService {
     }
     await this.setSession(user.id, BotSessionState.AWAITING_DOCUMENT, order.id);
     return this.showOrderStatus(update, user);
+  }
+
+  private async createPricingDraft(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.isPricingAdmin(user)) ||
+      this.pricingConfiguration === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const draft = await this.pricingConfiguration.createDraft(user);
+    return this.reply(
+      update,
+      `Draft v${draft.version}\nID: ${draft.id}\nChecksum: ${draft.checksum}`,
+    );
+  }
+
+  private async setPricingTariff(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.isPricingAdmin(user)) ||
+      this.pricingConfiguration === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [draftId, tariffVersionId, amount] = this.commandArgs(update);
+    if (
+      draftId === undefined ||
+      tariffVersionId === undefined ||
+      amount === undefined
+    ) {
+      return this.reply(
+        update,
+        'Формат: /pricing_set_tariff <draftId> <tariffVersionId> <KGS>',
+      );
+    }
+    const draft = await this.pricingConfiguration.setTariffPrice(
+      user,
+      draftId,
+      tariffVersionId,
+      amount,
+    );
+    return this.reply(
+      update,
+      `Правило сохранено. Новый checksum: ${draft.checksum}`,
+    );
+  }
+
+  private async setPricingValidity(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.isPricingAdmin(user)) ||
+      this.pricingConfiguration === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [draftId, rawMinutes] = this.commandArgs(update);
+    const minutes = rawMinutes === undefined ? Number.NaN : Number(rawMinutes);
+    if (draftId === undefined || !Number.isSafeInteger(minutes)) {
+      return this.reply(
+        update,
+        'Формат: /pricing_set_validity <draftId> <minutes>',
+      );
+    }
+    const draft = await this.pricingConfiguration.setQuoteValidityMinutes(
+      user,
+      draftId,
+      minutes,
+    );
+    return this.reply(
+      update,
+      `Срок quote сохранён. Новый checksum: ${draft.checksum}`,
+    );
+  }
+
+  private async setPricingRounding(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.isPricingAdmin(user)) ||
+      this.pricingConfiguration === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [draftId, mode, rawScale] = this.commandArgs(update);
+    const scale = Number(rawScale);
+    if (
+      draftId === undefined ||
+      (mode !== 'HALF_UP' && mode !== 'UP') ||
+      (scale !== 0 && scale !== 2)
+    ) {
+      return this.reply(
+        update,
+        'Формат: /pricing_set_rounding <draftId> <HALF_UP|UP> <0|2>',
+      );
+    }
+    const draft = await this.pricingConfiguration.setRoundingPolicy(
+      user,
+      draftId,
+      mode,
+      scale,
+    );
+    return this.reply(
+      update,
+      `Округление сохранено. Новый checksum: ${draft.checksum}`,
+    );
+  }
+
+  private async previewPricing(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.isPricingAdmin(user)) ||
+      this.pricingConfiguration === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [draftId] = this.commandArgs(update);
+    if (draftId === undefined)
+      return this.reply(update, 'Формат: /pricing_preview <draftId>');
+    const preview = await this.pricingConfiguration.preview(draftId);
+    await this.pricingConfiguration.validateDraft(draftId);
+    return this.reply(
+      update,
+      `Draft v${preview.version} валиден. Изменён: ${preview.changed ? 'да' : 'нет'}\nChecksum для подтверждения: ${preview.checksum}`,
+    );
+  }
+
+  private async publishPricing(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.isPricingAdmin(user)) ||
+      this.pricingConfiguration === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [draftId, confirmedChecksum] = this.commandArgs(update);
+    if (draftId === undefined || confirmedChecksum === undefined) {
+      return this.reply(
+        update,
+        'Формат: /pricing_publish <draftId> <checksum>',
+      );
+    }
+    const published = await this.pricingConfiguration.publish(
+      user,
+      draftId,
+      confirmedChecksum,
+    );
+    return this.reply(
+      update,
+      `Прайс v${published.version} опубликован. Checksum: ${published.checksum}`,
+    );
+  }
+
+  private commandArgs(update: ParsedBotUpdate): string[] {
+    return update.action.kind === 'command' ? update.action.args : [];
+  }
+
+  private async createCatalogTariff(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (!(await this.isPricingAdmin(user)) || this.catalogAdmin === undefined) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [rawCode, price, rawValidFrom, rawName] = this.commandArgs(update);
+    const code = Object.values(TariffCode).find((item) => item === rawCode);
+    const validFrom =
+      rawValidFrom === undefined ? null : new Date(rawValidFrom);
+    if (
+      code === undefined ||
+      price === undefined ||
+      validFrom === null ||
+      !Number.isFinite(validFrom.getTime()) ||
+      rawName === undefined
+    ) {
+      return this.reply(
+        update,
+        'Формат: /catalog_tariff_create <BASIC|MEDICAL|DRAFTING> <KGS> <ISO-date> <name_with_underscores>',
+      );
+    }
+    const name = rawName.replaceAll('_', ' ');
+    const version = await this.catalogAdmin.createTariffVersion(user, {
+      code,
+      displayName: name,
+      description: name,
+      pricePerPageKgs: price,
+      includedDrawingCount: 0,
+      validFrom,
+    });
+    return this.reply(
+      update,
+      `TariffVersion создан: ${version.id}. Тариф нужно отдельно активировать и добавить в pricing draft.`,
+    );
+  }
+
+  private async createCatalogTool(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (!(await this.isPricingAdmin(user)) || this.catalogAdmin === undefined) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [code, rawType, color, rawName] = this.commandArgs(update);
+    const type = Object.values(ToolType).find((item) => item === rawType);
+    if (
+      code === undefined ||
+      type === undefined ||
+      color === undefined ||
+      rawName === undefined
+    ) {
+      return this.reply(
+        update,
+        'Формат: /catalog_tool_create <code> <PEN|PENCIL> <color> <name_with_underscores>',
+      );
+    }
+    const tool = await this.catalogAdmin.createTool(user, {
+      code,
+      type,
+      color,
+      displayName: rawName.replaceAll('_', ' '),
+    });
+    return this.reply(
+      update,
+      `Tool создан: ${tool.id}. По умолчанию неактивен.`,
+    );
+  }
+
+  private async createCatalogMedia(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (!(await this.isPricingAdmin(user)) || this.catalogAdmin === undefined) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [code, rawRequiresMeeting, rawName] = this.commandArgs(update);
+    if (
+      code === undefined ||
+      (rawRequiresMeeting !== 'true' && rawRequiresMeeting !== 'false') ||
+      rawName === undefined
+    ) {
+      return this.reply(
+        update,
+        'Формат: /catalog_media_create <code> <true|false> <name_with_underscores>',
+      );
+    }
+    const media = await this.catalogAdmin.createMediaType(user, {
+      code,
+      displayName: rawName.replaceAll('_', ' '),
+      requiresMeeting: rawRequiresMeeting === 'true',
+    });
+    return this.reply(
+      update,
+      `MediaType создан: ${media.id}. По умолчанию неактивен.`,
+    );
+  }
+
+  private async createCatalogHandwriting(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (!(await this.isPricingAdmin(user)) || this.catalogAdmin === undefined) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [rawFormatVersion, rawName] = this.commandArgs(update);
+    const formatVersion = Number(rawFormatVersion);
+    if (!Number.isSafeInteger(formatVersion) || rawName === undefined) {
+      return this.reply(
+        update,
+        'Формат: /catalog_handwriting_create <formatVersion> <name_with_underscores>',
+      );
+    }
+    const profile = await this.catalogAdmin.createPresetHandwriting(
+      user,
+      rawName.replaceAll('_', ' '),
+      formatVersion,
+    );
+    return this.reply(
+      update,
+      `HandwritingProfile создан: ${profile.id}. По умолчанию DRAFT.`,
+    );
+  }
+
+  private async setCatalogActive(
+    update: ParsedBotUpdate,
+    user: User,
+    kind: 'tariff' | 'tool' | 'media',
+  ): Promise<BotResponse> {
+    if (!(await this.isPricingAdmin(user)) || this.catalogAdmin === undefined) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [id, rawActive] = this.commandArgs(update);
+    if (id === undefined || (rawActive !== 'on' && rawActive !== 'off')) {
+      return this.reply(update, 'Укажите ID и on или off.');
+    }
+    const active = rawActive === 'on';
+    if (kind === 'tariff')
+      await this.catalogAdmin.setTariffActive(user, id, active);
+    if (kind === 'tool')
+      await this.catalogAdmin.setToolActive(user, id, active);
+    if (kind === 'media')
+      await this.catalogAdmin.setMediaTypeActive(user, id, active);
+    return this.reply(
+      update,
+      `Catalog item ${active ? 'активирован' : 'деактивирован'}.`,
+    );
+  }
+
+  private async setCatalogHandwritingStatus(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (!(await this.isPricingAdmin(user)) || this.catalogAdmin === undefined) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [id, rawStatus] = this.commandArgs(update);
+    const status = Object.values(HandwritingProfileStatus).find(
+      (item) => item === rawStatus,
+    );
+    if (id === undefined || status === undefined) {
+      return this.reply(
+        update,
+        'Формат: /catalog_handwriting_status <id> <DRAFT|ACTIVE|INACTIVE>',
+      );
+    }
+    await this.catalogAdmin.setHandwritingStatus(user, id, status);
+    return this.reply(update, `Статус почерка изменён на ${status}.`);
+  }
+
+  private async isPricingAdmin(user: User): Promise<boolean> {
+    return (
+      user.role === UserRole.ADMIN &&
+      this.adminGuard.canActivate(user.telegramId)
+    );
   }
 
   private async handleText(

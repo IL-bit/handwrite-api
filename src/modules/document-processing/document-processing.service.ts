@@ -106,7 +106,8 @@ export class DocumentProcessingService {
       throw new ForbiddenException('Order access denied');
     if (
       order.status !== OrderStatus.CREATED &&
-      order.status !== OrderStatus.CONFIGURING
+      order.status !== OrderStatus.CONFIGURING &&
+      order.status !== OrderStatus.AWAITING_PAYMENT
     ) {
       throw new ConflictException('Order cannot be changed');
     }
@@ -161,7 +162,8 @@ export class DocumentProcessingService {
           }
           if (
             currentOrder.status !== OrderStatus.CREATED &&
-            currentOrder.status !== OrderStatus.CONFIGURING
+            currentOrder.status !== OrderStatus.CONFIGURING &&
+            currentOrder.status !== OrderStatus.AWAITING_PAYMENT
           ) {
             throw new ConflictException('Order cannot be changed');
           }
@@ -193,6 +195,17 @@ export class DocumentProcessingService {
               failureCode: 'ANALYSIS_SUPERSEDED',
               completedAt: now,
             },
+          });
+          await transaction.priceQuote.updateMany({
+            where: {
+              orderId: order.id,
+              status: { in: ['CALCULATED', 'REQUIRES_REVIEW', 'OFFERED'] },
+            },
+            data: { status: 'SUPERSEDED' },
+          });
+          await transaction.invoice.updateMany({
+            where: { orderId: order.id, status: 'DRAFT' },
+            data: { status: 'CANCELLED', cancelledAt: now },
           });
           await transaction.orderFile.create({
             data: {

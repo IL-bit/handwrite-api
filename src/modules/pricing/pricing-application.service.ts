@@ -1,0 +1,290 @@
+import {
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma, type User } from '../../generated/prisma/client.js';
+import {
+  ContentCategory,
+  DocumentAnalysisStatus,
+  DrawingAssessmentStatus,
+  HandwritingProfileStatus,
+  HandwritingProfileType,
+  OrderActorKind,
+  OrderStatus,
+  OrderUrgency,
+  PriceQuoteStatus,
+  PricingConfigurationStatus,
+} from '../../generated/prisma/enums.js';
+import { PrismaService } from '../../database/prisma.service.js';
+import { validatePricingRules } from './pricing-rules.js';
+import { PricingService } from './pricing.service.js';
+import type { PricingInput } from './pricing.types.js';
+
+function array(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function contentCategories(value: unknown): ContentCategory[] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return [];
+  }
+  const categories = (value as Record<string, unknown>).contentCategories;
+  if (!Array.isArray(categories)) return [];
+  const allowed = new Set<string>(Object.values(ContentCategory));
+  if (
+    categories.some(
+      (category) => typeof category !== 'string' || !allowed.has(category),
+    )
+  ) {
+    return [];
+  }
+  return [...new Set(categories as ContentCategory[])];
+}
+
+function hasA3(value: unknown): boolean {
+  return array(value).some(
+    (paper) =>
+      typeof paper === 'object' &&
+      paper !== null &&
+      (paper as Record<string, unknown>).name === 'A3',
+  );
+}
+
+@Injectable()
+export class PricingApplicationService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly pricing: PricingService,
+  ) {}
+
+  async createQuote(user: User, orderId: string, calculatedAt = new Date()) {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      include: {
+        tariffVersion: { include: { tariff: true } },
+        handwritingProfile: true,
+        selectedMediaType: true,
+        files: {
+          where: { isCurrent: true },
+          take: 1,
+          include: {
+            analyses: {
+              where: { status: DocumentAnalysisStatus.COMPLETED },
+              orderBy: { createdAt: 'desc' },
+              take: 1,
+              include: {
+                toolSelections: { include: { tool: true } },
+                drawingAssessments: true,
+              },
+            },
+          },
+        },
+      },
+    });
+    if (order === null) throw new NotFoundException('Order not found');
+    if (order.userId !== user.id) {
+      throw new ForbiddenException('Order access denied');
+    }
+    if (order.status !== OrderStatus.CONFIGURING) {
+      throw new ConflictException('Order is not ready for pricing');
+    }
+    const analysis = order.files[0]?.analyses[0];
+    if (
+      analysis === undefined ||
+      analysis.pageCount === null ||
+      analysis.pageCount < 1
+    ) {
+      throw new ConflictException('Current document analysis is incomplete');
+    }
+    if (array(analysis.warnings).length > 0) {
+      throw new ConflictException('Document analysis has unresolved warnings');
+    }
+    if (
+      hasA3(analysis.paperSizes) &&
+      order.a3RiskAcceptedAnalysisId !== analysis.id
+    ) {
+      throw new ConflictException('A3 risk is not accepted for this analysis');
+    }
+    const categories = contentCategories(analysis.contentSummary);
+    if (categories.length === 0) {
+      throw new ConflictException(
+        'Analysis does not contain confirmed pricing content categories',
+      );
+    }
+    if (
+      order.tariffVersion === null ||
+      !order.tariffVersion.tariff.isActive ||
+      order.tariffVersion.validFrom > calculatedAt ||
+      (order.tariffVersion.validTo !== null &&
+        order.tariffVersion.validTo <= calculatedAt)
+    ) {
+      throw new ConflictException('Tariff version is unavailable');
+    }
+    const handwriting = order.handwritingProfile;
+    if (
+      handwriting === null ||
+      handwriting.status !== HandwritingProfileStatus.ACTIVE ||
+      (handwriting.type === HandwritingProfileType.CUSTOM &&
+        handwriting.ownerId !== user.id) ||
+      (handwriting.type === HandwritingProfileType.PRESET &&
+        handwriting.ownerId !== null)
+    ) {
+      throw new ConflictException('Handwriting profile is unavailable');
+    }
+    if (order.selectedMediaType?.isActive !== true) {
+      throw new ConflictException('Media type is unavailable');
+    }
+    if (order.urgency === null || order.requestedDeadline === null) {
+      throw new ConflictException('Order deadline and urgency are required');
+    }
+    if (order.urgency === OrderUrgency.EXPRESS) {
+      throw new ConflictException(
+        'Express order requires manual capacity review',
+      );
+    }
+    const selectedCategories = new Set(
+      analysis.toolSelections.map((selection) => selection.category),
+    );
+    if (
+      categories.some((category) => !selectedCategories.has(category)) ||
+      analysis.toolSelections.some(
+        (selection) =>
+          !categories.includes(selection.category) || !selection.tool.isActive,
+      )
+    ) {
+      throw new ConflictException(
+        'Tool selection is incomplete or unavailable',
+      );
+    }
+    const embeddedImages =
+      typeof analysis.contentSummary === 'object' &&
+      analysis.contentSummary !== null &&
+      !Array.isArray(analysis.contentSummary) &&
+      Number.isSafeInteger(
+        (analysis.contentSummary as Record<string, unknown>).embeddedImages,
+      )
+        ? Number(
+            (analysis.contentSummary as Record<string, unknown>).embeddedImages,
+          )
+        : 0;
+    const confirmedDrawings = analysis.drawingAssessments.filter(
+      (assessment) => assessment.status === DrawingAssessmentStatus.CONFIRMED,
+    );
+    if (confirmedDrawings.length !== embeddedImages) {
+      throw new ConflictException('Drawing assessment is incomplete');
+    }
+    const configuration =
+      await this.prisma.pricingConfigurationVersion.findFirst({
+        where: { status: PricingConfigurationStatus.PUBLISHED },
+      });
+    if (configuration === null) {
+      throw new ConflictException('Published pricing is unavailable');
+    }
+    const rules = validatePricingRules(configuration.rules);
+    const input: PricingInput = {
+      orderId: order.id,
+      userId: user.id,
+      orderVersion: order.version,
+      documentAnalysisId: analysis.id,
+      documentAnalysisVersion: analysis.version,
+      pageCount: analysis.pageCount,
+      paperSizes: analysis.paperSizes,
+      contentCategories: categories,
+      drawings: confirmedDrawings.map((drawing) => ({
+        type: drawing.drawingType,
+        complexity: drawing.complexity,
+      })),
+      tariffVersionId: order.tariffVersion.id,
+      ...(order.tariffVersion.includedDrawingType === null
+        ? {}
+        : { includedDrawingType: order.tariffVersion.includedDrawingType }),
+      includedDrawingCount: order.tariffVersion.includedDrawingCount,
+      handwritingProfileId: handwriting.id,
+      isCustomHandwriting: handwriting.type === HandwritingProfileType.CUSTOM,
+      customHandwritingSetupAlreadyPaid: false,
+      toolSelections: analysis.toolSelections.map((selection) => ({
+        category: selection.category,
+        toolId: selection.toolId,
+      })),
+      mediaTypeId: order.selectedMediaType.id,
+      urgency: order.urgency,
+      requestedDeadline: order.requestedDeadline.toISOString(),
+      customerFacts: { completedPaidOrderCount: 0 },
+      pricingConfigurationVersionId: configuration.id,
+      calculatedAt: calculatedAt.toISOString(),
+    };
+    const result = this.pricing.calculate(input, rules);
+    const tariffVersionId = order.tariffVersion.id;
+    const expiresAt = new Date(
+      calculatedAt.getTime() + rules.quoteValidityMinutes * 60_000,
+    );
+
+    return this.prisma.$transaction(
+      async (transaction) => {
+        const current = await transaction.order.findFirst({
+          where: {
+            id: order.id,
+            userId: user.id,
+            status: OrderStatus.CONFIGURING,
+            version: order.version,
+            files: {
+              some: {
+                isCurrent: true,
+                analyses: { some: { id: analysis.id } },
+              },
+            },
+          },
+        });
+        if (current === null) throw new ConflictException('Order was changed');
+        await transaction.priceQuote.updateMany({
+          where: {
+            orderId: order.id,
+            status: {
+              in: [
+                PriceQuoteStatus.CALCULATED,
+                PriceQuoteStatus.REQUIRES_REVIEW,
+                PriceQuoteStatus.OFFERED,
+              ],
+            },
+          },
+          data: { status: PriceQuoteStatus.SUPERSEDED },
+        });
+        const quote = await transaction.priceQuote.create({
+          data: {
+            orderId: order.id,
+            orderVersion: order.version,
+            documentAnalysisId: analysis.id,
+            pricingConfigurationVersionId: configuration.id,
+            tariffVersionId,
+            status: PriceQuoteStatus.OFFERED,
+            inputs: input as unknown as Prisma.InputJsonValue,
+            breakdown: result as unknown as Prisma.InputJsonValue,
+            subtotalKgs: new Prisma.Decimal(result.subtotalKgs),
+            discountKgs: new Prisma.Decimal(result.discountKgs),
+            totalKgs: new Prisma.Decimal(result.totalKgs),
+            calculatedAt,
+            offeredAt: calculatedAt,
+            expiresAt,
+            checksum: result.checksum,
+          },
+        });
+        await transaction.orderEvent.create({
+          data: {
+            orderId: order.id,
+            type: 'PRICE_QUOTE_OFFERED',
+            actorKind: OrderActorKind.SYSTEM,
+            metadata: {
+              quoteId: quote.id,
+              pricingVersion: configuration.version,
+              checksum: quote.checksum,
+            },
+          },
+        });
+        return quote;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+  }
+}

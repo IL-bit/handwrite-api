@@ -48,6 +48,8 @@ Archive ─> Orders, Payments, Compiler, Storage
 
 На этапе 3 реализованы `OrdersModule`, `DocumentProcessingModule` и `StorageModule`. Публичный `OrdersService` создаёт, настраивает и отменяет принадлежащий пользователю draft, а согласие A3 связывает с текущим analysis. `DocumentProcessingService` принимает ограниченный поток DOCX; PostgreSQL-backed worker выполняет анализ и очистку. `StorageModule` экспортирует потоковый контракт, S3-compatible production adapter и memory fake.
 
+На этапе 4 добавлены `CatalogModule`, `PricingModule` и `InvoicesModule` в границах `Invoice(DRAFT)`. `CatalogModule` владеет тарифами и их версиями, инструментами, носителями и metadata почерков. `PricingModule` валидирует versioned JSON rules без DSL, собирает только серверный immutable input и считает Decimal breakdown. `InvoicesModule` принимает актуальный quote транзакционно и копирует полный price snapshot; платёжные поля отсутствуют. Из-за неутверждённых правил и отсутствия подтверждённых content categories production pricing version не публикуется автоматически.
+
 ## Модули последующих этапов
 
 | Модуль | Условие начала реализации |

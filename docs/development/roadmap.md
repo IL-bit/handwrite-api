@@ -115,5 +115,81 @@
 
 Цель: production readiness.
 
-- Задачи: backup/restore drill, rate limits, metrics/alerts, load tests, security review, runbooks, privacy/retention audit.
-- Критерий: восстановление проверено, критические alert/runbook существуют, нет high severity findings.
+- Задачи: backup/restore drill, rate limits, metrics/alerts, load tests, security review, runbooks, privacy/retention audit и окончательная конфигурация окружения.
+- Подготовить полный `.env.example` без секретов и отдельный пошаговый deployment checklist для Railway.
+- Для каждой переменной указать: назначение, обязательность, допустимый формат, пример безопасного placeholder, где получить значение, кто его создаёт и можно ли ротировать без простоя.
+- Отдельно разделить значения, которые вводит владелец, автоматически генерируемые секреты и значения, выдаваемые Railway/внешними провайдерами.
+- В итоговом отчёте перечислить все значения, которые владелец должен самостоятельно добавить в Railway Variables, не показывая сами секреты.
+- Критерий: восстановление проверено, критические alert/runbook существуют, нет high severity findings, production environment проходит startup validation и ни один настоящий секрет не хранится в Git.
+
+Финальный env-чеклист должен покрывать только реально используемые переменные, включая при наличии соответствующих модулей:
+
+```text
+Application
+- NODE_ENV
+- PORT
+- LOG_LEVEL
+- PUBLIC_BASE_URL
+
+Database
+- DATABASE_URL
+
+Telegram
+- TELEGRAM_ENABLED
+- TELEGRAM_BOT_TOKEN
+- TELEGRAM_ADMIN_ID
+- TELEGRAM_TRANSPORT
+- TELEGRAM_WEBHOOK_URL
+- TELEGRAM_WEBHOOK_SECRET
+
+Storage
+- STORAGE_PROVIDER
+- STORAGE_BUCKET
+- STORAGE_REGION
+- STORAGE_ENDPOINT
+- STORAGE_ACCESS_KEY_ID
+- STORAGE_SECRET_ACCESS_KEY
+
+Documents
+- DOCUMENT_MAX_SIZE_BYTES
+- DOCUMENT_ANALYSIS_TIMEOUT_MS
+- DOCUMENT_MAX_ZIP_ENTRIES
+- DOCUMENT_MAX_UNCOMPRESSED_BYTES
+- DOCUMENT_MAX_COMPRESSION_RATIO
+- LIBREOFFICE_PATH
+- LIBREOFFICE_TIMEOUT_MS
+
+Payments
+- PAYMENT_CARD_NUMBER
+- PAYMENT_CARD_RECIPIENT
+- USDT_TRC20_WALLET
+- EXCHANGE_RATE_PROVIDER
+- EXCHANGE_RATE_API_URL
+- EXCHANGE_RATE_API_KEY
+- EXCHANGE_RATE_TIMEOUT_MS
+- EXCHANGE_RATE_MAX_AGE_SECONDS
+- INVOICE_PAYMENT_WINDOW_SECONDS
+- PAYMENT_RECEIPT_MAX_SIZE_BYTES
+- PAYMENT_RECEIPT_RETENTION_DAYS
+
+Jobs and retention
+- JOB_WORKER_ENABLED
+- JOB_WORKER_CONCURRENCY
+- JOB_LEASE_SECONDS
+- TEMPORARY_FILE_RETENTION_MINUTES
+- ARCHIVE_RETENTION_AFTER_DOWNLOAD_HOURS
+
+Compiler and plotter
+- COMPILER_WORKER_ENABLED
+- COMPILER_TEMP_DIRECTORY
+- PLOTTER_WORKSPACE_WIDTH_MM
+- PLOTTER_WORKSPACE_HEIGHT_MM
+- PLOTTER_MAX_TRAVEL_SPEED
+- PLOTTER_MAX_DRAW_SPEED
+- PLOTTER_ACCELERATION
+- PLOTTER_Z_UP
+- PLOTTER_Z_DOWN
+- PLOTTER_AGENT_TOKEN или другой утверждённый credential
+```
+
+Этот перечень предварительный. Неиспользуемые переменные должны быть удалены из финального `.env.example`, а business pricing rules должны храниться в версионируемой конфигурации БД, не в `.env`.

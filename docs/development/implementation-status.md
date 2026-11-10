@@ -1,6 +1,6 @@
 # Статус реализации
 
-Обновлено: 2026-11-09.
+Обновлено: 2026-11-10.
 
 ## Выполнено
 
@@ -24,6 +24,12 @@
 - Durable Telegram notification после commit результата analysis с lease и ограниченными retry.
 - Telegram-сценарий draft: срок в Asia/Bishkek, срочность, носитель, DOCX, status, замена, A3 и подтверждаемая отмена.
 - Миграция этапа 3 с partial unique indexes для active draft и current source.
+- `CatalogModule`: versioned tariffs, tools, media types, preset/custom handwriting metadata, ownership/active filtering и audit admin operations.
+- `PricingModule`: строгая schema v1 для JSON rules, immutable publish workflow с checksum, Decimal pipeline, line-item breakdown и server-side quote assembly.
+- `InvoicesModule`: идемпотентное принятие актуального quote и immutable `Invoice(DRAFT)` price snapshot без платёжных полей.
+- Миграция этапа 4 с monetary checks, restrictive FK, partial unique indexes и DB triggers для immutable pricing/quote/invoice snapshots.
+- Типизированные Telegram admin-команды управления каталогами и draft/edit/preview/validate/publish прайса с повторной admin-проверкой и явным checksum confirmation.
+- Инвалидация offered quote и отмена draft invoice при изменении заказа или замене DOCX.
 
 ## Проверено
 
@@ -33,7 +39,8 @@
 - Unit-тесты.
 - Prisma schema generation.
 - Production dependency audit.
-- 39 unit-тестов этапов 1–3.
+- Pricing table/invariant unit suite с тестовыми decimal rules.
+- 51 unit-тест этапов 1–4.
 
 ## Ожидает внешней проверки
 
@@ -42,13 +49,16 @@
 - Railway deploy и healthcheck после предоставления проекта/окружения Railway.
 - Production webhook до предоставления bot username, token, публичного HTTPS URL, secret и Telegram ID администратора.
 - PostgreSQL integration/e2e и применение миграции этапа 3: `TEST_DATABASE_URL` не задан.
+- Применение миграции этапа 4 на чистом PostgreSQL и concurrency suites publish/accept: `TEST_DATABASE_URL` не задан.
 - LibreOffice renderer/golden page count: `soffice` отсутствует в текущем окружении.
 - S3 contract против реального private bucket и Railway spike: provider/bucket/credentials не предоставлены.
 
 ## Заблокировано последующими решениями
 
 - Production G-code и PlotterGateway: нет реальных параметров GRBL/workspace/transport.
-- Финальные pricing/payment rules: решения владельца перечислены в [open-questions.md](open-questions.md).
+- Production quote: analyzer этапа 3 ещё не сохраняет утверждённые `contentCategories`; точные правила категорий остаются P0-вопросом.
+- Production pricing publish: кроме `BASIC = 10 KGS/page`, не утверждены округление, срок quote, цены/коэффициенты/скидки/minimum и рисунки. Ни одна версия автоматически не опубликована.
+- Promo и urgency surcharge намеренно отсутствуют; express возвращает `UNAVAILABLE`/требует manual review.
 - Выбор S3-compatible provider, retention отменённых/заменённых файлов, renderer image и фиксированный набор шрифтов.
 
-Код этапа 3 реализован, но этап не помечен завершённым до проверки private object storage, LibreOffice/fonts на Railway и DB-dependent suites. Pricing, invoices, payments, compiler и production не реализованы.
+Кодовые границы этапа 4 реализованы без выдуманных production defaults, но этап не помечен завершённым до закрытия блокеров этапа 3, утверждения business rules/content categories, публикации администратором первой версии и прохождения PostgreSQL integration/e2e. Payments, compiler и production не реализованы.

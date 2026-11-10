@@ -1,0 +1,91 @@
+export const PRICING_SCHEMA_VERSION = 1 as const;
+
+export type MoneyString = string;
+export type RoundingMode = 'HALF_UP' | 'UP';
+
+export interface VolumeDiscountRule {
+  minPages: number;
+  maxPages?: number;
+  percent: MoneyString;
+}
+
+export interface PricingRules {
+  schemaVersion: typeof PRICING_SCHEMA_VERSION;
+  quoteValidityMinutes: number;
+  tariffPricesByVersion: Record<string, MoneyString>;
+  drawingPricesByTypeAndComplexity?: Record<string, MoneyString>;
+  toolChargesByToolAndCategory?: Record<string, MoneyString>;
+  mediaPrices?: Record<string, MoneyString>;
+  handwritingCoefficients?: Record<string, MoneyString>;
+  customHandwritingSetupPrices?: Record<string, MoneyString>;
+  volumeDiscounts?: VolumeDiscountRule[];
+  firstOrderDiscount?: { percent: MoneyString };
+  minimumOrderKgs?: MoneyString;
+  roundingPolicy: { mode: RoundingMode; scale: 0 | 2 };
+}
+
+export interface PricingDrawing {
+  type: 'SKETCH' | 'DRAWING';
+  complexity: 'SIMPLE' | 'MEDIUM' | 'COMPLEX';
+}
+
+export interface PricingToolSelection {
+  category: string;
+  toolId: string;
+}
+
+export interface PricingInput {
+  orderId: string;
+  userId: string;
+  orderVersion: number;
+  documentAnalysisId: string;
+  documentAnalysisVersion: number;
+  pageCount: number;
+  paperSizes: unknown;
+  contentCategories: string[];
+  drawings: PricingDrawing[];
+  tariffVersionId: string;
+  includedDrawingType?: PricingDrawing['type'];
+  includedDrawingCount: number;
+  handwritingProfileId: string;
+  isCustomHandwriting: boolean;
+  customHandwritingSetupAlreadyPaid: boolean;
+  toolSelections: PricingToolSelection[];
+  mediaTypeId: string;
+  urgency: 'STANDARD' | 'EXPRESS';
+  requestedDeadline: string | null;
+  customerFacts: { completedPaidOrderCount: number };
+  pricingConfigurationVersionId: string;
+  calculatedAt: string;
+}
+
+export type PriceLineItemKind =
+  | 'BASE_PAGES'
+  | 'DRAWING'
+  | 'TOOL'
+  | 'HANDWRITING_COEFFICIENT'
+  | 'HANDWRITING_SETUP'
+  | 'MEDIA'
+  | 'VOLUME_DISCOUNT'
+  | 'FIRST_ORDER_DISCOUNT'
+  | 'MINIMUM_ORDER_ADJUSTMENT'
+  | 'ROUNDING_ADJUSTMENT';
+
+export interface PriceLineItem {
+  kind: PriceLineItemKind;
+  ruleCode: string;
+  quantity: string;
+  unitPriceKgs: MoneyString;
+  amountBeforeKgs: MoneyString;
+  amountAfterKgs: MoneyString;
+  explanation: string;
+}
+
+export interface PricingResult {
+  currency: 'KGS';
+  subtotalKgs: MoneyString;
+  discountKgs: MoneyString;
+  totalKgs: MoneyString;
+  lineItems: PriceLineItem[];
+  checksum: string;
+}

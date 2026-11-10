@@ -28,21 +28,27 @@ enum TelegramUpdateStatus {
 }
 
 model User {
-  id                    String                 @id @default(cuid())
-  telegramId            BigInt                 @unique @map("telegram_id")
-  username              String?                @db.VarChar(32)
-  firstName             String?                @map("first_name") @db.VarChar(64)
-  lastName              String?                @map("last_name") @db.VarChar(64)
-  languageCode          String?                @map("language_code") @db.VarChar(35)
-  role                  UserRole               @default(CLIENT)
-  isBlocked             Boolean                @default(false) @map("is_blocked")
-  lastSeenAt            DateTime               @default(now()) @map("last_seen_at")
-  createdAt             DateTime               @default(now()) @map("created_at")
-  updatedAt             DateTime               @updatedAt @map("updated_at")
+  id                    String                        @id @default(cuid())
+  telegramId            BigInt                        @unique @map("telegram_id")
+  username              String?                       @db.VarChar(32)
+  firstName             String?                       @map("first_name") @db.VarChar(64)
+  lastName              String?                       @map("last_name") @db.VarChar(64)
+  languageCode          String?                       @map("language_code") @db.VarChar(35)
+  role                  UserRole                      @default(CLIENT)
+  isBlocked             Boolean                       @default(false) @map("is_blocked")
+  lastSeenAt            DateTime                      @default(now()) @map("last_seen_at")
+  createdAt             DateTime                      @default(now()) @map("created_at")
+  updatedAt             DateTime                      @updatedAt @map("updated_at")
   orders                Order[]
   botSession            BotSession?
-  orderEvents           OrderEvent[]           @relation("OrderEventActor")
+  orderEvents           OrderEvent[]                  @relation("OrderEventActor")
   telegramNotifications TelegramNotification[]
+  tariffVersions        TariffVersion[]               @relation("TariffVersionCreator")
+  pricingConfigurations PricingConfigurationVersion[] @relation("PricingConfigurationCreator")
+  publishedPricing      PricingConfigurationVersion[] @relation("PricingConfigurationPublisher")
+  handwritingProfiles   HandwritingProfile[]
+  drawingAssessments    OrderDrawingAssessment[]      @relation("DrawingAssessmentActor")
+  adminAuditEvents      AdminAuditEvent[]
 
   @@map("users")
 }
@@ -50,6 +56,7 @@ model User {
 enum OrderStatus {
   CREATED
   CONFIGURING
+  AWAITING_PAYMENT
   CANCELLED
 }
 
@@ -115,25 +122,35 @@ enum TelegramNotificationStatus {
 }
 
 model Order {
-  id                       String             @id @default(cuid())
-  publicId                 String             @unique @default(uuid()) @map("public_id") @db.Uuid
-  userId                   String             @map("user_id")
-  user                     User               @relation(fields: [userId], references: [id], onDelete: Restrict)
-  status                   OrderStatus        @default(CREATED)
-  requestedDeadline        DateTime?          @map("requested_deadline")
+  id                       String                   @id @default(cuid())
+  publicId                 String                   @unique @default(uuid()) @map("public_id") @db.Uuid
+  userId                   String                   @map("user_id")
+  user                     User                     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  status                   OrderStatus              @default(CREATED)
+  requestedDeadline        DateTime?                @map("requested_deadline")
   urgency                  OrderUrgency?
-  mediaType                OrderMediaType?    @map("media_type")
-  a3RiskAcceptedAt         DateTime?          @map("a3_risk_accepted_at")
-  a3RiskAcceptedAnalysisId String?            @map("a3_risk_accepted_analysis_id")
-  version                  Int                @default(1)
-  createdAt                DateTime           @default(now()) @map("created_at")
-  updatedAt                DateTime           @updatedAt @map("updated_at")
-  cancelledAt              DateTime?          @map("cancelled_at")
+  mediaType                OrderMediaType?          @map("media_type")
+  tariffVersionId          String?                  @map("tariff_version_id")
+  tariffVersion            TariffVersion?           @relation(fields: [tariffVersionId], references: [id], onDelete: Restrict)
+  handwritingProfileId     String?                  @map("handwriting_profile_id")
+  handwritingProfile       HandwritingProfile?      @relation(fields: [handwritingProfileId], references: [id], onDelete: Restrict)
+  mediaTypeId              String?                  @map("media_type_id")
+  selectedMediaType        MediaType?               @relation(fields: [mediaTypeId], references: [id], onDelete: Restrict)
+  a3RiskAcceptedAt         DateTime?                @map("a3_risk_accepted_at")
+  a3RiskAcceptedAnalysisId String?                  @map("a3_risk_accepted_analysis_id")
+  version                  Int                      @default(1)
+  createdAt                DateTime                 @default(now()) @map("created_at")
+  updatedAt                DateTime                 @updatedAt @map("updated_at")
+  cancelledAt              DateTime?                @map("cancelled_at")
   files                    OrderFile[]
   analyses                 DocumentAnalysis[]
   events                   OrderEvent[]
-  a3RiskAcceptedAnalysis   DocumentAnalysis?  @relation("AcceptedA3Analysis", fields: [a3RiskAcceptedAnalysisId], references: [id], onDelete: SetNull)
+  a3RiskAcceptedAnalysis   DocumentAnalysis?        @relation("AcceptedA3Analysis", fields: [a3RiskAcceptedAnalysisId], references: [id], onDelete: SetNull)
   botSessions              BotSession[]
+  toolSelections           OrderToolSelection[]
+  drawingAssessments       OrderDrawingAssessment[]
+  priceQuotes              PriceQuote[]
+  invoices                 Invoice[]
 
   @@index([userId])
   @@map("orders")
@@ -163,27 +180,30 @@ model OrderFile {
 }
 
 model DocumentAnalysis {
-  id                   String                 @id @default(cuid())
-  orderId              String                 @map("order_id")
-  order                Order                  @relation(fields: [orderId], references: [id], onDelete: Restrict)
-  orderFileId          String                 @map("order_file_id")
-  orderFile            OrderFile              @relation(fields: [orderFileId], references: [id], onDelete: Restrict)
+  id                   String                   @id @default(cuid())
+  orderId              String                   @map("order_id")
+  order                Order                    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  orderFileId          String                   @map("order_file_id")
+  orderFile            OrderFile                @relation(fields: [orderFileId], references: [id], onDelete: Restrict)
   version              Int
-  analyzerVersion      String                 @map("analyzer_version") @db.VarChar(64)
-  rendererName         String?                @map("renderer_name") @db.VarChar(64)
-  rendererVersion      String?                @map("renderer_version") @db.VarChar(128)
-  status               DocumentAnalysisStatus @default(PENDING)
-  pageCount            Int?                   @map("page_count")
-  paperSizes           Json?                  @map("paper_sizes")
-  contentSummary       Json?                  @map("content_summary")
+  analyzerVersion      String                   @map("analyzer_version") @db.VarChar(64)
+  rendererName         String?                  @map("renderer_name") @db.VarChar(64)
+  rendererVersion      String?                  @map("renderer_version") @db.VarChar(128)
+  status               DocumentAnalysisStatus   @default(PENDING)
+  pageCount            Int?                     @map("page_count")
+  paperSizes           Json?                    @map("paper_sizes")
+  contentSummary       Json?                    @map("content_summary")
   warnings             Json?
-  failureCode          String?                @map("failure_code") @db.VarChar(64)
-  startedAt            DateTime?              @map("started_at")
-  completedAt          DateTime?              @map("completed_at")
-  createdAt            DateTime               @default(now()) @map("created_at")
+  failureCode          String?                  @map("failure_code") @db.VarChar(64)
+  startedAt            DateTime?                @map("started_at")
+  completedAt          DateTime?                @map("completed_at")
+  createdAt            DateTime                 @default(now()) @map("created_at")
   jobs                 DocumentJob[]
   telegramNotification TelegramNotification?
-  a3AcceptedByOrders   Order[]                @relation("AcceptedA3Analysis")
+  a3AcceptedByOrders   Order[]                  @relation("AcceptedA3Analysis")
+  toolSelections       OrderToolSelection[]
+  drawingAssessments   OrderDrawingAssessment[]
+  priceQuotes          PriceQuote[]
 
   @@unique([orderFileId, version])
   @@index([orderId, createdAt])
@@ -267,4 +287,291 @@ model ProcessedTelegramUpdate {
   updatedAt     DateTime             @updatedAt @map("updated_at")
 
   @@map("processed_telegram_updates")
+}
+
+enum TariffCode {
+  BASIC
+  MEDICAL
+  DRAFTING
+}
+
+enum IncludedDrawingType {
+  SKETCH
+  DRAWING
+}
+
+model Tariff {
+  id        String          @id @default(cuid())
+  code      TariffCode      @unique
+  isActive  Boolean         @default(false) @map("is_active")
+  createdAt DateTime        @default(now()) @map("created_at")
+  updatedAt DateTime        @updatedAt @map("updated_at")
+  versions  TariffVersion[]
+
+  @@map("tariffs")
+}
+
+model TariffVersion {
+  id                   String               @id @default(cuid())
+  tariffId             String               @map("tariff_id")
+  tariff               Tariff               @relation(fields: [tariffId], references: [id], onDelete: Restrict)
+  version              Int
+  displayName          String               @map("display_name") @db.VarChar(100)
+  description          String               @db.VarChar(1000)
+  pricePerPageKgs      Decimal              @map("price_per_page_kgs") @db.Decimal(18, 2)
+  includedDrawingType  IncludedDrawingType? @map("included_drawing_type")
+  includedDrawingCount Int                  @default(0) @map("included_drawing_count")
+  validFrom            DateTime             @map("valid_from")
+  validTo              DateTime?            @map("valid_to")
+  createdByUserId      String               @map("created_by_user_id")
+  createdBy            User                 @relation("TariffVersionCreator", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  createdAt            DateTime             @default(now()) @map("created_at")
+  orders               Order[]
+  priceQuotes          PriceQuote[]
+
+  @@unique([tariffId, version])
+  @@index([tariffId, validFrom])
+  @@map("tariff_versions")
+}
+
+enum ToolType {
+  PEN
+  PENCIL
+}
+
+model Tool {
+  id          String               @id @default(cuid())
+  code        String               @unique @db.VarChar(64)
+  displayName String               @map("display_name") @db.VarChar(100)
+  type        ToolType
+  color       String               @db.VarChar(64)
+  variant     String?              @db.VarChar(64)
+  isActive    Boolean              @default(false) @map("is_active")
+  sortOrder   Int                  @default(0) @map("sort_order")
+  createdAt   DateTime             @default(now()) @map("created_at")
+  updatedAt   DateTime             @updatedAt @map("updated_at")
+  selections  OrderToolSelection[]
+
+  @@index([isActive, sortOrder])
+  @@map("tools")
+}
+
+model MediaType {
+  id              String   @id @default(cuid())
+  code            String   @unique @db.VarChar(64)
+  displayName     String   @map("display_name") @db.VarChar(100)
+  requiresMeeting Boolean  @default(false) @map("requires_meeting")
+  isActive        Boolean  @default(false) @map("is_active")
+  metadata        Json
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+  orders          Order[]
+
+  @@index([isActive, displayName])
+  @@map("media_types")
+}
+
+enum HandwritingProfileType {
+  PRESET
+  CUSTOM
+}
+
+enum HandwritingProfileStatus {
+  DRAFT
+  ACTIVE
+  INACTIVE
+}
+
+model HandwritingProfile {
+  id                String                   @id @default(cuid())
+  ownerId           String?                  @map("owner_id")
+  owner             User?                    @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  type              HandwritingProfileType
+  name              String                   @db.VarChar(100)
+  status            HandwritingProfileStatus @default(DRAFT)
+  formatVersion     Int                      @map("format_version")
+  previewStorageKey String?                  @map("preview_storage_key") @db.VarChar(512)
+  createdAt         DateTime                 @default(now()) @map("created_at")
+  updatedAt         DateTime                 @updatedAt @map("updated_at")
+  orders            Order[]
+
+  @@index([type, status])
+  @@index([ownerId, status])
+  @@map("handwriting_profiles")
+}
+
+enum ContentCategory {
+  MAIN_TEXT
+  HEADINGS
+  LABELS
+  EMPHASIS
+  DRAWINGS
+}
+
+model OrderToolSelection {
+  id         String           @id @default(cuid())
+  orderId    String           @map("order_id")
+  order      Order            @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  analysisId String           @map("analysis_id")
+  analysis   DocumentAnalysis @relation(fields: [analysisId], references: [id], onDelete: Restrict)
+  category   ContentCategory
+  toolId     String           @map("tool_id")
+  tool       Tool             @relation(fields: [toolId], references: [id], onDelete: Restrict)
+  createdAt  DateTime         @default(now()) @map("created_at")
+  updatedAt  DateTime         @updatedAt @map("updated_at")
+
+  @@unique([orderId, analysisId, category])
+  @@index([toolId])
+  @@map("order_tool_selections")
+}
+
+enum DrawingType {
+  SKETCH
+  DRAWING
+}
+
+enum DrawingComplexity {
+  SIMPLE
+  MEDIUM
+  COMPLEX
+}
+
+enum DrawingAssessmentSource {
+  AUTOMATIC
+  ADMIN
+}
+
+enum DrawingAssessmentStatus {
+  PROPOSED
+  CONFIRMED
+}
+
+model OrderDrawingAssessment {
+  id               String                  @id @default(cuid())
+  orderId          String                  @map("order_id")
+  order            Order                   @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  analysisId       String                  @map("analysis_id")
+  analysis         DocumentAnalysis        @relation(fields: [analysisId], references: [id], onDelete: Restrict)
+  stableKey        String                  @map("stable_key") @db.VarChar(191)
+  drawingType      DrawingType             @map("drawing_type")
+  complexity       DrawingComplexity
+  source           DrawingAssessmentSource
+  status           DrawingAssessmentStatus
+  assessedByUserId String?                 @map("assessed_by_user_id")
+  assessedBy       User?                   @relation("DrawingAssessmentActor", fields: [assessedByUserId], references: [id], onDelete: Restrict)
+  reason           String?                 @db.VarChar(1000)
+  createdAt        DateTime                @default(now()) @map("created_at")
+  updatedAt        DateTime                @updatedAt @map("updated_at")
+
+  @@unique([analysisId, stableKey])
+  @@index([status, createdAt])
+  @@map("order_drawing_assessments")
+}
+
+enum PricingConfigurationStatus {
+  DRAFT
+  PUBLISHED
+  RETIRED
+}
+
+model PricingConfigurationVersion {
+  id                String                     @id @default(cuid())
+  version           Int                        @unique
+  status            PricingConfigurationStatus @default(DRAFT)
+  currency          String                     @default("KGS") @db.Char(3)
+  rules             Json
+  checksum          String                     @db.Char(64)
+  createdByUserId   String                     @map("created_by_user_id")
+  createdBy         User                       @relation("PricingConfigurationCreator", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  publishedByUserId String?                    @map("published_by_user_id")
+  publishedBy       User?                      @relation("PricingConfigurationPublisher", fields: [publishedByUserId], references: [id], onDelete: Restrict)
+  createdAt         DateTime                   @default(now()) @map("created_at")
+  publishedAt       DateTime?                  @map("published_at")
+  priceQuotes       PriceQuote[]
+
+  @@index([status, version])
+  @@map("pricing_configuration_versions")
+}
+
+enum PriceQuoteStatus {
+  CALCULATED
+  REQUIRES_REVIEW
+  OFFERED
+  ACCEPTED
+  EXPIRED
+  SUPERSEDED
+}
+
+model PriceQuote {
+  id                            String                      @id @default(cuid())
+  publicId                      String                      @unique @default(uuid()) @map("public_id") @db.Uuid
+  orderId                       String                      @map("order_id")
+  order                         Order                       @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  orderVersion                  Int                         @map("order_version")
+  documentAnalysisId            String                      @map("document_analysis_id")
+  documentAnalysis              DocumentAnalysis            @relation(fields: [documentAnalysisId], references: [id], onDelete: Restrict)
+  pricingConfigurationVersionId String                      @map("pricing_configuration_version_id")
+  pricingConfigurationVersion   PricingConfigurationVersion @relation(fields: [pricingConfigurationVersionId], references: [id], onDelete: Restrict)
+  tariffVersionId               String                      @map("tariff_version_id")
+  tariffVersion                 TariffVersion               @relation(fields: [tariffVersionId], references: [id], onDelete: Restrict)
+  status                        PriceQuoteStatus
+  inputs                        Json
+  breakdown                     Json
+  subtotalKgs                   Decimal                     @map("subtotal_kgs") @db.Decimal(18, 2)
+  discountKgs                   Decimal                     @map("discount_kgs") @db.Decimal(18, 2)
+  totalKgs                      Decimal                     @map("total_kgs") @db.Decimal(18, 2)
+  calculatedAt                  DateTime                    @map("calculated_at")
+  offeredAt                     DateTime?                   @map("offered_at")
+  expiresAt                     DateTime                    @map("expires_at")
+  acceptedAt                    DateTime?                   @map("accepted_at")
+  checksum                      String                      @db.Char(64)
+  createdAt                     DateTime                    @default(now()) @map("created_at")
+  invoice                       Invoice?
+
+  @@index([orderId, createdAt])
+  @@index([status, expiresAt])
+  @@map("price_quotes")
+}
+
+enum InvoiceKind {
+  INITIAL
+}
+
+enum InvoiceStatus {
+  DRAFT
+  CANCELLED
+}
+
+model Invoice {
+  id            String        @id @default(cuid())
+  publicId      String        @unique @default(uuid()) @map("public_id") @db.Uuid
+  orderId       String        @map("order_id")
+  order         Order         @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  quoteId       String        @unique @map("quote_id")
+  quote         PriceQuote    @relation(fields: [quoteId], references: [id], onDelete: Restrict)
+  kind          InvoiceKind   @default(INITIAL)
+  status        InvoiceStatus @default(DRAFT)
+  amountKgs     Decimal       @map("amount_kgs") @db.Decimal(18, 2)
+  currency      String        @default("KGS") @db.Char(3)
+  priceSnapshot Json          @map("price_snapshot")
+  createdAt     DateTime      @default(now()) @map("created_at")
+  cancelledAt   DateTime?     @map("cancelled_at")
+
+  @@index([orderId, status])
+  @@map("invoices")
+}
+
+model AdminAuditEvent {
+  id          String   @id @default(cuid())
+  actorUserId String   @map("actor_user_id")
+  actor       User     @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
+  action      String   @db.VarChar(64)
+  entityType  String   @map("entity_type") @db.VarChar(64)
+  entityId    String   @map("entity_id")
+  metadata    Json
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorUserId, createdAt])
+  @@map("admin_audit_events")
 }

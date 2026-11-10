@@ -19,7 +19,7 @@ CREATED
 
 ## Основной сценарий
 
-На этапе 3 фактически разрешены только `CREATED -> CONFIGURING`, повторная настройка `CONFIGURING -> CONFIGURING` и отмена `CREATED | CONFIGURING -> CANCELLED`. `AWAITING_PAYMENT` и последующие переходы ещё не реализованы.
+На этапе 4 разрешены `CREATED -> CONFIGURING`, повторная настройка, принятие актуального quote `CONFIGURING -> AWAITING_PAYMENT` и отмена до оплаты. `AWAITING_PAYMENT` означает только наличие `Invoice(DRAFT)`: реквизиты ещё не выданы и платёжный таймер не запущен. Изменение параметров возвращает заказ в `CONFIGURING`, supersede-ит quote и отменяет draft invoice.
 
 1. Telegram user регистрируется/обновляет профиль; создаётся `Order(CREATED)`.
 2. Пользователь задаёт желаемый срок, срочность и носитель; заказ `CONFIGURING`.
@@ -27,7 +27,7 @@ CREATED
 4. Асинхронный analysis определяет page count, layout, категории и рисунки. Ошибка оставляет заказ редактируемым и сообщает безопасную причину.
 5. Для A3 сохраняется явное согласие; при нужде требуется admin approval.
 6. Pricing создаёт quote. Пользователь подтверждает состав.
-7. Invoice фиксирует snapshot; заказ `AWAITING_PAYMENT`.
+7. `Invoice(DRAFT)` фиксирует snapshot; заказ `AWAITING_PAYMENT`. Выпуск платёжного invoice относится к этапу 5.
 8. После атомарного подтверждения полной оплаты всех обязательных счетов заказ `PAID`.
 9. Создаются compilation/production jobs; после готовности входов заказ `QUEUED`.
 10. Фактический запуск первого production job переводит заказ в `IN_PRODUCTION`.

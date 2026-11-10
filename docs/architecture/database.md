@@ -82,6 +82,15 @@ PricingConfiguration 1---* PricingConfigurationVersion
 - `DeliveryProposal` отделён от факта `Delivery`, чтобы не терять историю согласований.
 - `Compilation` отделена от `ProductionJob`, чтобы повторная печать могла использовать проверенный артефакт, а повторная компиляция — создавать новую версию.
 
+## Реализация этапа 4
+
+- Добавлены versioned `Tariff`/`TariffVersion`, `Tool`, `MediaType`, `HandwritingProfile`, привязанные к текущей версии analysis `OrderToolSelection` и `OrderDrawingAssessment`.
+- `PricingConfigurationVersion` использует состояния `DRAFT -> PUBLISHED -> RETIRED`. Partial unique index разрешает только одну опубликованную версию; SQL trigger запрещает изменение опубликованных rules/checksum.
+- `PriceQuote` хранит immutable inputs, breakdown, KGS Decimal(18,2), версии и checksum. Partial unique index оставляет один `OFFERED` quote на заказ, а trigger защищает snapshot и terminal statuses.
+- `Invoice` на этом этапе имеет только `INITIAL`, `DRAFT | CANCELLED`, KGS amount и immutable `priceSnapshot`. Payment method, USDT, курс, реквизиты и payment expiry отсутствуют.
+- Partial unique index разрешает один `Invoice(DRAFT)` на заказ. Изменение заказа supersede-ит quote и отменяет draft invoice.
+- Денежные и счётчиковые check constraints, restrictive foreign keys и audit events дополняют проверки сервисов.
+
 ## Транзакционные границы
 
 В одной транзакции выполняются: переход состояния агрегата, append `OrderEvent` и запись `OutboxMessage`/`Job`. Подтверждение платежа блокирует или условно обновляет invoice/payment rows и не допускает повторного зачисления. Внешний storage и Telegram вызываются после commit через jobs.

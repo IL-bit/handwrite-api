@@ -1,0 +1,393 @@
+import { BadRequestException, Injectable } from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client.js';
+import { checksum, validatePricingRules } from './pricing-rules.js';
+import type {
+  PriceLineItem,
+  PricingInput,
+  PricingResult,
+  PricingRules,
+} from './pricing.types.js';
+
+const ZERO = new Prisma.Decimal(0);
+
+function money(value: Prisma.Decimal): string {
+  return value.toFixed(2);
+}
+
+function requiredRule(
+  rules: Record<string, string>,
+  key: string,
+  component: string,
+): Prisma.Decimal {
+  const value = rules[key];
+  if (value === undefined) {
+    throw new BadRequestException(`${component} rule is not configured`);
+  }
+  return new Prisma.Decimal(value);
+}
+
+@Injectable()
+export class PricingService {
+  calculate(input: PricingInput, rawRules: unknown): PricingResult {
+    const rules = validatePricingRules(rawRules);
+    this.validateInput(input);
+    const lineItems: PriceLineItem[] = [];
+    const baseUnitPrice = requiredRule(
+      rules.tariffPricesByVersion,
+      input.tariffVersionId,
+      'tariff price',
+    );
+    let running = baseUnitPrice.times(input.pageCount);
+    lineItems.push(
+      this.line(
+        'BASE_PAGES',
+        `tariff:${input.tariffVersionId}`,
+        String(input.pageCount),
+        baseUnitPrice,
+        running,
+        running,
+        'Pages at the published tariff rate',
+      ),
+    );
+
+    running = this.addDrawings(input, rules, lineItems, running);
+    running = this.addTools(input, rules, lineItems, running);
+    running = this.addHandwriting(input, rules, lineItems, running);
+    running = this.addMedia(input, rules, lineItems, running);
+    const subtotal = running;
+    running = this.applyDiscounts(input, rules, lineItems, running);
+    const discount = Prisma.Decimal.max(subtotal.minus(running), ZERO);
+
+    if (rules.minimumOrderKgs !== undefined) {
+      const minimum = new Prisma.Decimal(rules.minimumOrderKgs);
+      if (running.lessThan(minimum)) {
+        lineItems.push(
+          this.line(
+            'MINIMUM_ORDER_ADJUSTMENT',
+            'minimum-order',
+            '1',
+            minimum.minus(running),
+            minimum.minus(running),
+            minimum.minus(running),
+            'Published minimum order adjustment',
+          ),
+        );
+        running = minimum;
+      }
+    }
+
+    const roundingMode =
+      rules.roundingPolicy.mode === 'UP'
+        ? Prisma.Decimal.ROUND_UP
+        : Prisma.Decimal.ROUND_HALF_UP;
+    const rounded = running.toDecimalPlaces(
+      rules.roundingPolicy.scale,
+      roundingMode,
+    );
+    if (!rounded.equals(running)) {
+      lineItems.push(
+        this.line(
+          'ROUNDING_ADJUSTMENT',
+          `rounding:${rules.roundingPolicy.mode}:${rules.roundingPolicy.scale}`,
+          '1',
+          rounded.minus(running),
+          rounded.minus(running).abs(),
+          rounded.minus(running),
+          'Published currency rounding policy',
+        ),
+      );
+    }
+    if (rounded.isNegative()) {
+      throw new BadRequestException('price total cannot be negative');
+    }
+    const lineItemTotal = lineItems.reduce(
+      (total, item) => total.plus(item.amountAfterKgs),
+      ZERO,
+    );
+    if (!lineItemTotal.equals(rounded)) {
+      throw new BadRequestException('price breakdown does not match total');
+    }
+    const unsigned = {
+      currency: 'KGS' as const,
+      subtotalKgs: money(subtotal),
+      discountKgs: money(discount),
+      totalKgs: money(rounded),
+      lineItems,
+    };
+    return { ...unsigned, checksum: checksum({ input, result: unsigned }) };
+  }
+
+  private addDrawings(
+    input: PricingInput,
+    rules: PricingRules,
+    lineItems: PriceLineItem[],
+    initial: Prisma.Decimal,
+  ): Prisma.Decimal {
+    const includedIndexes = new Set<number>();
+    if (input.includedDrawingType !== undefined) {
+      let remaining = input.includedDrawingCount;
+      input.drawings.forEach((drawing, index) => {
+        if (remaining > 0 && drawing.type === input.includedDrawingType) {
+          includedIndexes.add(index);
+          remaining -= 1;
+        }
+      });
+    }
+    const billable = input.drawings.filter(
+      (_drawing, index) => !includedIndexes.has(index),
+    );
+    if (billable.length === 0) return initial;
+    if (rules.drawingPricesByTypeAndComplexity === undefined) {
+      throw new BadRequestException('drawing pricing is not configured');
+    }
+    let running = initial;
+    for (const drawing of billable) {
+      const key = `${drawing.type}:${drawing.complexity}`;
+      const unit = requiredRule(
+        rules.drawingPricesByTypeAndComplexity,
+        key,
+        'drawing price',
+      );
+      running = running.plus(unit);
+      lineItems.push(
+        this.line(
+          'DRAWING',
+          `drawing:${key}`,
+          '1',
+          unit,
+          unit,
+          unit,
+          'Confirmed billable drawing',
+        ),
+      );
+    }
+    return running;
+  }
+
+  private addTools(
+    input: PricingInput,
+    rules: PricingRules,
+    lineItems: PriceLineItem[],
+    initial: Prisma.Decimal,
+  ): Prisma.Decimal {
+    if (rules.toolChargesByToolAndCategory === undefined) return initial;
+    let running = initial;
+    for (const selection of input.toolSelections) {
+      if (!input.contentCategories.includes(selection.category)) continue;
+      const key = `${selection.toolId}:${selection.category}`;
+      const unit = requiredRule(
+        rules.toolChargesByToolAndCategory,
+        key,
+        'tool charge',
+      );
+      running = running.plus(unit);
+      lineItems.push(
+        this.line(
+          'TOOL',
+          `tool:${key}`,
+          '1',
+          unit,
+          unit,
+          unit,
+          'Tool charge for a detected content category',
+        ),
+      );
+    }
+    return running;
+  }
+
+  private addHandwriting(
+    input: PricingInput,
+    rules: PricingRules,
+    lineItems: PriceLineItem[],
+    initial: Prisma.Decimal,
+  ): Prisma.Decimal {
+    let running = initial;
+    if (rules.handwritingCoefficients !== undefined) {
+      const coefficient = requiredRule(
+        rules.handwritingCoefficients,
+        input.handwritingProfileId,
+        'handwriting coefficient',
+      );
+      const before = running;
+      running = running.times(coefficient);
+      const adjustment = running.minus(before);
+      lineItems.push(
+        this.line(
+          'HANDWRITING_COEFFICIENT',
+          `handwriting-coefficient:${input.handwritingProfileId}`,
+          coefficient.toString(),
+          before,
+          adjustment,
+          adjustment,
+          'Published handwriting coefficient',
+        ),
+      );
+    }
+    if (
+      input.isCustomHandwriting &&
+      !input.customHandwritingSetupAlreadyPaid &&
+      rules.customHandwritingSetupPrices !== undefined
+    ) {
+      const setup = requiredRule(
+        rules.customHandwritingSetupPrices,
+        input.handwritingProfileId,
+        'custom handwriting setup',
+      );
+      running = running.plus(setup);
+      lineItems.push(
+        this.line(
+          'HANDWRITING_SETUP',
+          `handwriting-setup:${input.handwritingProfileId}`,
+          '1',
+          setup,
+          setup,
+          setup,
+          'One-time custom handwriting setup',
+        ),
+      );
+    }
+    return running;
+  }
+
+  private addMedia(
+    input: PricingInput,
+    rules: PricingRules,
+    lineItems: PriceLineItem[],
+    initial: Prisma.Decimal,
+  ): Prisma.Decimal {
+    if (rules.mediaPrices === undefined) return initial;
+    const unit = requiredRule(
+      rules.mediaPrices,
+      input.mediaTypeId,
+      'media price',
+    );
+    const running = initial.plus(unit);
+    lineItems.push(
+      this.line(
+        'MEDIA',
+        `media:${input.mediaTypeId}`,
+        '1',
+        unit,
+        unit,
+        unit,
+        'Published media charge',
+      ),
+    );
+    return running;
+  }
+
+  private applyDiscounts(
+    input: PricingInput,
+    rules: PricingRules,
+    lineItems: PriceLineItem[],
+    initial: Prisma.Decimal,
+  ): Prisma.Decimal {
+    let running = initial;
+    const tier = rules.volumeDiscounts?.find(
+      (item) =>
+        input.pageCount >= item.minPages &&
+        (item.maxPages === undefined || input.pageCount <= item.maxPages),
+    );
+    if (tier !== undefined) {
+      running = this.applyPercentDiscount(
+        running,
+        tier.percent,
+        'VOLUME_DISCOUNT',
+        `volume:${tier.minPages}:${tier.maxPages ?? 'unbounded'}`,
+        'Published page-volume discount',
+        lineItems,
+      );
+    }
+    if (
+      rules.firstOrderDiscount !== undefined &&
+      input.customerFacts.completedPaidOrderCount === 0
+    ) {
+      running = this.applyPercentDiscount(
+        running,
+        rules.firstOrderDiscount.percent,
+        'FIRST_ORDER_DISCOUNT',
+        'first-order',
+        'Published first paid order discount',
+        lineItems,
+      );
+    }
+    return running;
+  }
+
+  private applyPercentDiscount(
+    running: Prisma.Decimal,
+    percentValue: string,
+    kind: 'VOLUME_DISCOUNT' | 'FIRST_ORDER_DISCOUNT',
+    ruleCode: string,
+    explanation: string,
+    lineItems: PriceLineItem[],
+  ): Prisma.Decimal {
+    const percent = new Prisma.Decimal(percentValue);
+    const discount = Prisma.Decimal.min(
+      running.times(percent).dividedBy(100),
+      running,
+    );
+    const after = Prisma.Decimal.max(running.minus(discount), ZERO);
+    lineItems.push(
+      this.line(
+        kind,
+        ruleCode,
+        percent.toString(),
+        discount.negated(),
+        discount,
+        discount.negated(),
+        explanation,
+      ),
+    );
+    return after;
+  }
+
+  private line(
+    kind: PriceLineItem['kind'],
+    ruleCode: string,
+    quantity: string,
+    unitPrice: Prisma.Decimal,
+    before: Prisma.Decimal,
+    after: Prisma.Decimal,
+    explanation: string,
+  ): PriceLineItem {
+    return {
+      kind,
+      ruleCode,
+      quantity,
+      unitPriceKgs: money(unitPrice),
+      amountBeforeKgs: money(before),
+      amountAfterKgs: money(after),
+      explanation,
+    };
+  }
+
+  private validateInput(input: PricingInput): void {
+    if (!Number.isSafeInteger(input.pageCount) || input.pageCount < 1) {
+      throw new BadRequestException('pageCount must be positive');
+    }
+    if (
+      !Number.isSafeInteger(input.includedDrawingCount) ||
+      input.includedDrawingCount < 0
+    ) {
+      throw new BadRequestException('includedDrawingCount is invalid');
+    }
+    if (input.urgency === 'EXPRESS') {
+      throw new BadRequestException('express pricing requires manual review');
+    }
+    const categories = new Set(input.contentCategories);
+    if (categories.size !== input.contentCategories.length) {
+      throw new BadRequestException('content categories must be unique');
+    }
+    const selected = new Set(input.toolSelections.map((item) => item.category));
+    if (
+      input.contentCategories.some((category) => !selected.has(category)) ||
+      input.toolSelections.some((item) => !categories.has(item.category))
+    ) {
+      throw new BadRequestException(
+        'tool selections must exactly match detected categories',
+      );
+    }
+  }
+}

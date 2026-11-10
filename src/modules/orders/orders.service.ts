@@ -4,15 +4,22 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import type { Order, User } from '../../generated/prisma/client.js';
+import type { Order, Prisma, User } from '../../generated/prisma/client.js';
 import {
+  HandwritingProfileStatus,
+  HandwritingProfileType,
   DocumentAnalysisStatus,
   OrderActorKind,
   OrderStatus,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { assertOrderMutable } from './order-state.js';
-import type { ConfigureOrderInput, OrderSummary } from './orders.types.js';
+import type {
+  ConfigureOrderInput,
+  OrderSummary,
+  PricingCatalogSelection,
+  ToolSelectionInput,
+} from './orders.types.js';
 
 function isUniqueConstraintError(error: unknown): boolean {
   return (
@@ -72,7 +79,13 @@ export class OrdersService {
     return this.prisma.order.findFirst({
       where: {
         userId,
-        status: { in: [OrderStatus.CREATED, OrderStatus.CONFIGURING] },
+        status: {
+          in: [
+            OrderStatus.CREATED,
+            OrderStatus.CONFIGURING,
+            OrderStatus.AWAITING_PAYMENT,
+          ],
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -105,6 +118,7 @@ export class OrdersService {
         },
       });
       if (updated.count !== 1) throw new ConflictException('Order was changed');
+      await this.invalidatePricing(transaction, order.id);
       await transaction.orderEvent.create({
         data: {
           orderId: order.id,
@@ -147,6 +161,7 @@ export class OrdersService {
         where: { orderId: order.id, isCurrent: true },
         data: { isCurrent: false, deleteAfter: now },
       });
+      await this.invalidatePricing(transaction, order.id);
       await transaction.orderEvent.create({
         data: {
           orderId: order.id,
@@ -194,6 +209,7 @@ export class OrdersService {
           version: { increment: 1 },
         },
       });
+      await this.invalidatePricing(transaction, order.id);
       await transaction.orderEvent.create({
         data: {
           orderId,
@@ -236,6 +252,170 @@ export class OrdersService {
     };
   }
 
+  async selectPricingCatalog(
+    user: User,
+    orderId: string,
+    input: PricingCatalogSelection,
+    idempotencyKey: string,
+  ): Promise<Order> {
+    return this.prisma.$transaction(async (transaction) => {
+      const order = await transaction.order.findUnique({
+        where: { id: orderId },
+      });
+      this.assertOwned(order, user.id);
+      assertOrderMutable(order.status);
+      const [tariff, handwriting, media] = await Promise.all([
+        transaction.tariffVersion.findFirst({
+          where: {
+            id: input.tariffVersionId,
+            tariff: { isActive: true },
+            validFrom: { lte: new Date() },
+            OR: [{ validTo: null }, { validTo: { gt: new Date() } }],
+          },
+        }),
+        transaction.handwritingProfile.findFirst({
+          where: {
+            id: input.handwritingProfileId,
+            status: HandwritingProfileStatus.ACTIVE,
+            OR: [
+              { type: HandwritingProfileType.PRESET, ownerId: null },
+              { type: HandwritingProfileType.CUSTOM, ownerId: user.id },
+            ],
+          },
+        }),
+        transaction.mediaType.findFirst({
+          where: { id: input.mediaTypeId, isActive: true },
+        }),
+      ]);
+      if (tariff === null || handwriting === null || media === null) {
+        throw new ConflictException('Catalog selection is unavailable');
+      }
+      if (
+        order.tariffVersionId === tariff.id &&
+        order.handwritingProfileId === handwriting.id &&
+        order.mediaTypeId === media.id
+      ) {
+        return order;
+      }
+      const updated = await transaction.order.updateMany({
+        where: { id: order.id, version: order.version },
+        data: {
+          tariffVersionId: tariff.id,
+          handwritingProfileId: handwriting.id,
+          mediaTypeId: media.id,
+          status: OrderStatus.CONFIGURING,
+          version: { increment: 1 },
+        },
+      });
+      if (updated.count !== 1) throw new ConflictException('Order was changed');
+      await this.invalidatePricing(transaction, order.id);
+      await transaction.orderEvent.create({
+        data: {
+          orderId: order.id,
+          type: 'PRICING_CATALOG_SELECTED',
+          actorKind: OrderActorKind.USER,
+          actorUserId: user.id,
+          idempotencyKey,
+          metadata: {
+            tariffVersionId: tariff.id,
+            handwritingProfileId: handwriting.id,
+            mediaTypeId: media.id,
+          },
+        },
+      });
+      return transaction.order.findUniqueOrThrow({ where: { id: order.id } });
+    });
+  }
+
+  async selectTool(
+    user: User,
+    orderId: string,
+    input: ToolSelectionInput,
+    idempotencyKey: string,
+  ): Promise<void> {
+    await this.prisma.$transaction(async (transaction) => {
+      const order = await transaction.order.findUnique({
+        where: { id: orderId },
+      });
+      this.assertOwned(order, user.id);
+      assertOrderMutable(order.status);
+      const analysis = await transaction.documentAnalysis.findFirst({
+        where: {
+          id: input.analysisId,
+          orderId,
+          status: DocumentAnalysisStatus.COMPLETED,
+          orderFile: { isCurrent: true },
+        },
+      });
+      if (analysis === null)
+        throw new ConflictException('Analysis is not current');
+      const summary = analysis.contentSummary;
+      const categories: unknown[] | null =
+        typeof summary === 'object' &&
+        summary !== null &&
+        !Array.isArray(summary) &&
+        Array.isArray((summary as Record<string, unknown>).contentCategories)
+          ? ((summary as Record<string, unknown>)
+              .contentCategories as unknown[])
+          : null;
+      if (categories === null || !categories.includes(input.category)) {
+        throw new ConflictException(
+          'Content category is not confirmed by analysis',
+        );
+      }
+      const tool = await transaction.tool.findFirst({
+        where: { id: input.toolId, isActive: true },
+      });
+      if (tool === null) throw new ConflictException('Tool is unavailable');
+      const current = await transaction.orderToolSelection.findUnique({
+        where: {
+          orderId_analysisId_category: {
+            orderId,
+            analysisId: analysis.id,
+            category: input.category,
+          },
+        },
+      });
+      if (current?.toolId === tool.id) return;
+      await transaction.orderToolSelection.upsert({
+        where: {
+          orderId_analysisId_category: {
+            orderId,
+            analysisId: analysis.id,
+            category: input.category,
+          },
+        },
+        create: {
+          orderId,
+          analysisId: analysis.id,
+          category: input.category,
+          toolId: tool.id,
+        },
+        update: { toolId: tool.id },
+      });
+      const updated = await transaction.order.updateMany({
+        where: { id: order.id, version: order.version },
+        data: { status: OrderStatus.CONFIGURING, version: { increment: 1 } },
+      });
+      if (updated.count !== 1) throw new ConflictException('Order was changed');
+      await this.invalidatePricing(transaction, order.id);
+      await transaction.orderEvent.create({
+        data: {
+          orderId,
+          type: 'ORDER_TOOL_SELECTED',
+          actorKind: OrderActorKind.USER,
+          actorUserId: user.id,
+          idempotencyKey,
+          metadata: {
+            analysisId: analysis.id,
+            category: input.category,
+            toolId: tool.id,
+          },
+        },
+      });
+    });
+  }
+
   async getCurrentAnalysisId(
     user: User,
     orderId: string,
@@ -259,5 +439,23 @@ export class OrdersService {
     if (order === null) throw new NotFoundException('Order not found');
     if (order.userId !== userId)
       throw new ForbiddenException('Order access denied');
+  }
+
+  private async invalidatePricing(
+    transaction: Prisma.TransactionClient,
+    orderId: string,
+  ): Promise<void> {
+    const now = new Date();
+    await transaction.priceQuote.updateMany({
+      where: {
+        orderId,
+        status: { in: ['CALCULATED', 'REQUIRES_REVIEW', 'OFFERED'] },
+      },
+      data: { status: 'SUPERSEDED' },
+    });
+    await transaction.invoice.updateMany({
+      where: { orderId, status: 'DRAFT' },
+      data: { status: 'CANCELLED', cancelledAt: now },
+    });
   }
 }

@@ -8,6 +8,8 @@ import { TelegramTransport } from './telegram.transport.js';
 import { OrdersModule } from '../orders/orders.module.js';
 import { DocumentProcessingModule } from '../document-processing/document-processing.module.js';
 import { TelegramFileClient } from './telegram-file.client.js';
+import { PricingModule } from '../pricing/pricing.module.js';
+import { CatalogModule } from '../catalog/catalog.module.js';
 
 @Module({
   imports: [
@@ -15,6 +17,8 @@ import { TelegramFileClient } from './telegram-file.client.js';
     UsersModule,
     OrdersModule,
     DocumentProcessingModule,
+    PricingModule,
+    CatalogModule,
   ],
   controllers: [BotController],
   providers: [

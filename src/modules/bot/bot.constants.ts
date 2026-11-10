@@ -5,6 +5,7 @@ export const BOT_CALLBACKS = {
   HELP: 'menu:help',
   ADMIN_OPEN: 'admin:open',
   ADMIN_BACK: 'admin:back',
+  ADMIN_PRICING: 'admin:pricing',
   ORDER_URGENCY_STANDARD: 'order:urgency:standard',
   ORDER_URGENCY_EXPRESS: 'order:urgency:express',
   ORDER_MEDIA_SHEETS: 'order:media:sheets',
@@ -38,7 +39,8 @@ export const BOT_MESSAGES = {
     'Не удалось прочитать дату. Используйте формат ДД.ММ.ГГГГ ЧЧ:ММ и будущую дату.',
   ORDER_A3_WARNING:
     'Обнаружен A3: возможны деформация или заломы. Подтвердите принятие риска для продолжения.',
-  ADMIN: 'Вы вошли в административное меню. Разделы пока недоступны.',
+  ADMIN:
+    'Административное меню. Все изменения прайса требуют проверки и отдельного подтверждения публикации.',
   ADMIN_DENIED: 'Недостаточно прав.',
   UNKNOWN: 'Действие не поддерживается. Используйте /help.',
   BLOCKED: 'Доступ временно ограничен.',

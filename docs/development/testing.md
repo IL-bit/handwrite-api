@@ -2,16 +2,16 @@
 
 ## Команды
 
-| Команда                    | Назначение                                                    |
-| -------------------------- | ------------------------------------------------------------- |
-| `npm test`                 | Unit-тесты конфигурации, Orders, DOCX, storage, Users и Bot   |
-| `npm run test:watch`       | Unit-тесты в watch mode                                       |
-| `npm run test:cov`         | Unit-тесты с coverage report                                  |
-| `npm run test:integration` | Prisma/PostgreSQL, user upsert и конкурентная идемпотентность |
-| `npm run test:e2e`         | HTTP foundation и Telegram-сценарии с fake transport          |
-| `npm run lint`             | ESLint для source и tests                                     |
-| `npm run format:check`     | Проверка Prettier                                             |
-| `npm run build`            | Production TypeScript build                                   |
+| Команда                    | Назначение                                                           |
+| -------------------------- | -------------------------------------------------------------------- |
+| `npm test`                 | Unit-тесты конфигурации, Orders, DOCX, storage, Users, Bot и Pricing |
+| `npm run test:watch`       | Unit-тесты в watch mode                                              |
+| `npm run test:cov`         | Unit-тесты с coverage report                                         |
+| `npm run test:integration` | Prisma/PostgreSQL, user upsert и конкурентная идемпотентность        |
+| `npm run test:e2e`         | HTTP foundation и Telegram-сценарии с fake transport                 |
+| `npm run lint`             | ESLint для source и tests                                            |
+| `npm run format:check`     | Проверка Prettier                                                    |
+| `npm run build`            | Production TypeScript build                                          |
 
 Jest запускается через Node.js VM modules, потому что NestJS 12 и Prisma 7 используются как ESM.
 
@@ -30,6 +30,8 @@ npm run test:e2e
 Для проверки миграций с нуля следует использовать пустую выделенную database. Integration tests проверяют `SystemMetadata`, user upsert, Telegram idempotency, один активный draft при конкуренции, ownership и запрет изменения отменённого заказа. E2E проверяет HTTP foundation и Telegram-команды/callback через fake transport без запросов к Telegram API. Созданные тестовые записи удаляются после suite. SQLite не используется.
 
 Unit DOCX fixtures генерируются во временном каталоге и покрывают минимальный OOXML, отсутствие обязательных parts и запрещённый DTD. Structural analyzer проверяется на A3, formatting, table, image и page break. Реальные golden DOCX/page count требуют зафиксированного LibreOffice/font image и выполняются после подготовки renderer environment.
+
+`pricing.service.spec.ts` использует только явно названные `TEST_*` rules и покрывает Decimal base price, drawing allowance, фактически присутствующие tool categories, handwriting/media, границы скидок, minimum order, округление, determinism, immutability и monotonic base amount. PostgreSQL migration/concurrency проверки publish и quote acceptance должны выполняться на чистой выделенной database; без неё этап 4 не считается полностью проверенным.
 
 Без `TEST_DATABASE_URL` DB-dependent suites намеренно завершаются ошибкой с понятным сообщением, поэтому их нельзя принять за успешно пропущенные.
 
@@ -50,4 +52,4 @@ git diff --check
 
 Перед merge также проверяются отсутствие `.env`, `dist`, `coverage`, `.jest-cache` и generated Prisma Client в Git.
 
-Fake transport вызывает тот же `BotService`, который используется Telegraf-адаптером, и сохраняет ответы в памяти. Настоящий bot token и production bucket в automated tests не используются. Тесты pricing, payments, compiler и archive добавляются только вместе с соответствующими бизнес-модулями. Hardware acceptance остаётся отдельным набором для будущего plotter/GRBL этапа.
+Fake transport вызывает тот же `BotService`, который используется Telegraf-адаптером, и сохраняет ответы в памяти. Настоящий bot token и production bucket в automated tests не используются. Pricing admin-команды используют draft/checksum confirmation; payment, compiler и archive тесты появятся только вместе с соответствующими модулями. Hardware acceptance остаётся отдельным набором для будущего plotter/GRBL этапа.
