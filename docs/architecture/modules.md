@@ -52,6 +52,8 @@ Archive ─> Orders, Payments, Compiler, Storage
 
 На этапе 5 `InvoicesModule` расширен выпуском, replacement, expiry и surcharge obligations, а `PaymentsModule` владеет PDF/TXID evidence и ручным review. Выпуск и подтверждение создают PostgreSQL-backed jobs/outbox в одной транзакции. Exchange-rate adapter остаётся выключенным до выбора владельцем provider и settlement policy; production/Compiler не импортируются и при оплате не запускаются.
 
+На этапе 6 добавлен `CompilerModule`. `CompilationApplicationService` разрешает запуск только администратору для `PAID` заказа без payment hold и фиксирует immutable input snapshot. `CompilationWorkerService` переиспользует `DocxValidatorService` и `StoragePort`, выполняет framework-independent normalization/layout/vector/toolpath pipeline и публикует private artifacts после проверки checksums. Модуль не импортирует Telegram DTO, pricing/payment logic и не создаёт NC/G-code.
+
 ## Модули последующих этапов
 
 | Модуль | Условие начала реализации |

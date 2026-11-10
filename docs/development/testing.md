@@ -31,6 +31,8 @@ npm run test:e2e
 
 Unit DOCX fixtures генерируются во временном каталоге и покрывают минимальный OOXML, отсутствие обязательных parts и запрещённый DTD. Structural analyzer проверяется на A3, formatting, table, image и page break. Реальные golden DOCX/page count требуют зафиксированного LibreOffice/font image и выполняются после подготовки renderer environment.
 
+Compiler unit suite использует in-memory validated OOXML parts и фиксированный polyline asset. Она проверяет normalization, heading/format categories, explicit page break, A4 bounds, deterministic vectorization, missing glyph/unsupported table, optimizer geometry/draw-distance invariants, toolpath state machine и SVG escaping/security. PostgreSQL compilation lease/idempotency, storage publication/cleanup и full worker e2e требуют `TEST_DATABASE_URL` и отдельного integration fixture.
+
 `pricing.service.spec.ts` использует только явно названные `TEST_*` rules и покрывает Decimal base price, drawing allowance, фактически присутствующие tool categories, handwriting/media, границы скидок, minimum order, округление, determinism, immutability и monotonic base amount. PostgreSQL migration/concurrency проверки publish и quote acceptance должны выполняться на чистой выделенной database; без неё этап 4 не считается полностью проверенным.
 
 Без `TEST_DATABASE_URL` DB-dependent suites намеренно завершаются ошибкой с понятным сообщением, поэтому их нельзя принять за успешно пропущенные.
@@ -59,3 +61,7 @@ Fake transport вызывает тот же `BotService`, который исп�
 Unit suite покрывает invoice/payment transitions, TRON hash format, Decimal rounding/freshness и PDF signature/structure/active-content limits. `payments.integration-spec.ts` на PostgreSQL запускает concurrent confirm двух attempts и проверяет ровно один `PAID`/outbox event.
 
 Полные `confirm/expire` и `reject/confirm`, Telegram payment e2e и clean-database migration остаются обязательными до production и не считаются пройденными без `TEST_DATABASE_URL`. Настоящие реквизиты, provider API, Telegram и production bucket в тестах не используются.
+
+## Compiler
+
+Целевой unit suite запускается вместе с `npm test`. Перед production обязательны clean-database migration, два конкурентных worker-а, restart/late worker, artifact cleanup, private S3 contract и повторная компиляция одного input в двух чистых запусках. Benchmark фиксирует normalization/layout/vector/optimization/preview time, strokes/points throughput, peak memory и artifact sizes; без утверждённого representative DOCX его результаты не считаются production limits.

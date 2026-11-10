@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
-import { Telegraf } from 'telegraf';
+import { Input, Telegraf } from 'telegraf';
 import type { EnvironmentVariables } from '../../config/app.config.js';
 import { TelegramNotificationStatus } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
@@ -180,6 +180,12 @@ export class TelegramTransport
             ? {}
             : { reply_markup: response.keyboard }),
         });
+      }
+      if (response?.document !== undefined) {
+        await this.bot.telegram.sendDocument(
+          response.chatId,
+          Input.fromBuffer(response.document.body, response.document.filename),
+        );
       }
     } catch {
       this.logger.warn(

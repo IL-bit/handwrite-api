@@ -1,0 +1,318 @@
+import type { ValidatedDocx } from '../document-processing/docx-validator.service.js';
+import type {
+  CompilationInput,
+  Polyline,
+  StrokeGroup,
+} from './compilation.types.js';
+import {
+  DEFAULT_COMPILER_CONFIGURATION,
+  parseCompilerConfiguration,
+  sha256,
+} from './compiler-configuration.js';
+import { DocumentNormalizer } from './document/document-normalizer.js';
+import { createPrototypeHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
+import {
+  HandwritingEngine,
+  parseHandwritingAsset,
+} from './handwriting/handwriting-engine.js';
+import { PageLayoutEngine } from './layout/page-layout.engine.js';
+import { PathOptimizer, strokeLength } from './toolpath/path-optimizer.js';
+import { ToolpathGenerator } from './toolpath/toolpath-generator.js';
+import { SvgPreviewGenerator } from './preview/svg-preview.generator.js';
+
+function docx(documentXml: string): ValidatedDocx {
+  return {
+    parts: new Map([['word/document.xml', Buffer.from(documentXml)]]),
+    entryCount: 3,
+    uncompressedBytes: Buffer.byteLength(documentXml),
+  };
+}
+
+function input(): CompilationInput {
+  return {
+    schemaVersion: 1,
+    compilationId: 'compilation-1',
+    orderId: 'order-1',
+    orderVersion: 1,
+    sourceFileId: 'source-1',
+    sourceSha256: 'a'.repeat(64),
+    documentAnalysisId: 'analysis-1',
+    documentAnalysisVersion: 1,
+    parserVersion: 'docx-normalizer-v1',
+    renderer: { name: 'test', version: '1' },
+    pageCount: 2,
+    paperSizes: [],
+    contentCategories: ['MAIN_TEXT', 'HEADINGS', 'EMPHASIS'],
+    handwritingProfileId: 'profile-1',
+    handwritingAsset: { id: 'asset-1', version: 1, sha256: 'b'.repeat(64) },
+    toolsByCategory: {
+      MAIN_TEXT: 'tool-main',
+      HEADINGS: 'tool-heading',
+      EMPHASIS: 'tool-emphasis',
+    },
+    density: { glyphHeightMm: 5, letterSpacingMm: 0.6 },
+    compilerConfiguration: {
+      id: 'config-1',
+      version: 1,
+      checksum: 'c'.repeat(64),
+    },
+    createdAt: '2026-11-10T00:00:00.000Z',
+  };
+}
+
+const SAMPLE_DOCX = `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>А Б</w:t></w:r></w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>Hello</w:t><w:br w:type="page"/><w:t>World</w:t></w:r>
+    </w:p>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+    </w:sectPr>
+  </w:body>
+</w:document>`;
+
+describe('compiler prototype pipeline', () => {
+  it('normalizes, lays out, vectorizes and previews a supported DOCX deterministically', () => {
+    const normalizer = new DocumentNormalizer();
+    const normalized = normalizer.normalize(docx(SAMPLE_DOCX), 'a'.repeat(64));
+    expect(normalized.sections[0]?.blocks.map((block) => block.kind)).toEqual([
+      'paragraph',
+      'heading',
+      'explicitPageBreak',
+      'heading',
+    ]);
+    expect(normalized.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'FORMATTING_MAPPED_TO_CATEGORY_ONLY' }),
+      ]),
+    );
+
+    const asset = parseHandwritingAsset(createPrototypeHandwritingAsset());
+    const layout = new PageLayoutEngine().layout(
+      normalized,
+      asset,
+      DEFAULT_COMPILER_CONFIGURATION,
+      input(),
+      false,
+    );
+    expect(layout.pages).toHaveLength(2);
+    expect(
+      layout.pages
+        .flatMap((page) => page.glyphs)
+        .map((glyph) => glyph.character)
+        .join(''),
+    ).toBe('АБHelloWorld');
+    const handwriting = new HandwritingEngine();
+    const first = handwriting.vectorize(layout, asset, 'fixed-seed');
+    const second = handwriting.vectorize(layout, asset, 'fixed-seed');
+    expect(second).toEqual(first);
+
+    const optimizer = new PathOptimizer().optimize(
+      first,
+      DEFAULT_COMPILER_CONFIGURATION.optimizer.operationBudget,
+    );
+    expect(optimizer.idleAfterMm).toBeLessThanOrEqual(optimizer.idleBeforeMm);
+    const toolpath = new ToolpathGenerator().generate(
+      optimizer.groups,
+      layout.pages.length,
+      optimizer.idleBeforeMm,
+      optimizer.operations,
+      DEFAULT_COMPILER_CONFIGURATION,
+    );
+    expect(toolpath.statistics.strokeCount).toBeGreaterThan(0);
+    expect(toolpath.commands.at(-1)?.kind).toBe('PEN_UP');
+    const preview = new SvgPreviewGenerator().generate(
+      layout.pages[0]!,
+      optimizer.groups,
+      DEFAULT_COMPILER_CONFIGURATION,
+    );
+    expect(preview).toContain('<svg');
+    expect(preview).not.toMatch(/<script|foreignObject|\shref=/iu);
+    expect(
+      sha256(
+        new SvgPreviewGenerator().generate(
+          layout.pages[0]!,
+          optimizer.groups,
+          DEFAULT_COMPILER_CONFIGURATION,
+        ),
+      ),
+    ).toBe(sha256(preview));
+  });
+
+  it('fails explicitly for unsupported tables and missing glyphs', () => {
+    const table = SAMPLE_DOCX.replace(
+      '<w:p><w:r><w:t>А Б</w:t></w:r></w:p>',
+      '<w:tbl/>',
+    );
+    expect(() =>
+      new DocumentNormalizer().normalize(docx(table), 'a'.repeat(64)),
+    ).toThrow('UNSUPPORTED_TABLE');
+    const unsupported = SAMPLE_DOCX.replace('А Б', '🙂');
+    const normalized = new DocumentNormalizer().normalize(
+      docx(unsupported),
+      'a'.repeat(64),
+    );
+    expect(() =>
+      new PageLayoutEngine().layout(
+        normalized,
+        createPrototypeHandwritingAsset(),
+        DEFAULT_COMPILER_CONFIGURATION,
+        input(),
+        false,
+      ),
+    ).toThrow('MISSING_GLYPH');
+  });
+
+  it('rejects malformed and forward-incompatible asset/configuration data', () => {
+    expect(() =>
+      parseHandwritingAsset({
+        ...createPrototypeHandwritingAsset(),
+        unknownField: true,
+      }),
+    ).toThrow('INVALID_HANDWRITING_ASSET');
+    expect(() =>
+      parseCompilerConfiguration({
+        ...DEFAULT_COMPILER_CONFIGURATION,
+        unknownField: true,
+      }),
+    ).toThrow('INVALID_COMPILER_CONFIGURATION');
+  });
+
+  it('reduces idle travel without changing stroke geometry', () => {
+    const stroke = (sourceId: string, from: number, to: number): Polyline => ({
+      sourceId,
+      sourceReference: sourceId,
+      category: 'MAIN_TEXT',
+      pageNumber: 1,
+      dependencyKey: 'block:1',
+      toolId: 'tool-main',
+      points: [
+        { xMm: from, yMm: 0 },
+        { xMm: to, yMm: 0 },
+      ],
+      reversible: true,
+      closed: false,
+    });
+    const groups: StrokeGroup[] = [
+      {
+        pageNumber: 1,
+        dependencyKey: 'block:1',
+        toolId: 'tool-main',
+        strokes: [stroke('a', 0, 1), stroke('b', 10, 11), stroke('c', 2, 3)],
+      },
+    ];
+    const beforeLength = groups[0]!.strokes.reduce(
+      (sum, item) => sum + strokeLength(item),
+      0,
+    );
+    const result = new PathOptimizer().optimize(groups, 100);
+    const afterLength = result.groups[0]!.strokes.reduce(
+      (sum, item) => sum + strokeLength(item),
+      0,
+    );
+    expect(result.idleAfterMm).toBeLessThan(result.idleBeforeMm);
+    expect(afterLength).toBeCloseTo(beforeLength, 10);
+    expect(
+      result.groups[0]!.strokes.map((item) => item.sourceId).sort(),
+    ).toEqual(['a', 'b', 'c']);
+  });
+
+  it('escapes tool identifiers in SVG attributes', () => {
+    const page = {
+      pageNumber: 1,
+      sizeMm: { width: 210, height: 297 },
+      printableBounds: { minX: 20, minY: 20, maxX: 190, maxY: 277 },
+      glyphs: [],
+    };
+    const groups: StrokeGroup[] = [
+      {
+        pageNumber: 1,
+        dependencyKey: 'block:1',
+        toolId: 'tool<unsafe',
+        strokes: [
+          {
+            sourceId: 'source"unsafe',
+            sourceReference: 'paragraph:1',
+            category: 'MAIN_TEXT',
+            pageNumber: 1,
+            dependencyKey: 'block:1',
+            toolId: 'tool<unsafe',
+            points: [
+              { xMm: 20, yMm: 20 },
+              { xMm: 21, yMm: 21 },
+            ],
+            reversible: true,
+            closed: false,
+          },
+        ],
+      },
+    ];
+    const svg = new SvgPreviewGenerator().generate(
+      page,
+      groups,
+      DEFAULT_COMPILER_CONFIGURATION,
+    );
+    expect(svg).toContain('tool&lt;unsafe');
+    expect(svg).toContain('source&quot;unsafe');
+    expect(svg).not.toContain('tool<unsafe');
+  });
+
+  it('preserves randomized finite polylines and never increases idle travel', () => {
+    let state = 17;
+    const random = () => {
+      state = (state * 48_271) % 2_147_483_647;
+      return state / 2_147_483_647;
+    };
+    for (let sample = 0; sample < 50; sample += 1) {
+      const strokes: Polyline[] = Array.from(
+        { length: 2 + (sample % 12) },
+        (_, index) => {
+          const x = random() * 100;
+          const y = random() * 100;
+          return {
+            sourceId: `sample:${sample}:stroke:${index}`,
+            sourceReference: `sample:${sample}`,
+            category: 'MAIN_TEXT',
+            pageNumber: 1,
+            dependencyKey: 'block:1',
+            toolId: 'tool-main',
+            points: [
+              { xMm: x, yMm: y },
+              { xMm: x + random() * 5 + 0.1, yMm: y + random() * 5 + 0.1 },
+            ],
+            reversible: index % 2 === 0,
+            closed: false,
+          };
+        },
+      );
+      const beforeIds = strokes.map((stroke) => stroke.sourceId).sort();
+      const beforeDraw = strokes.reduce(
+        (sum, stroke) => sum + strokeLength(stroke),
+        0,
+      );
+      const result = new PathOptimizer().optimize(
+        [
+          {
+            pageNumber: 1,
+            dependencyKey: 'block:1',
+            toolId: 'tool-main',
+            strokes,
+          },
+        ],
+        10_000,
+      );
+      const after = result.groups[0]!.strokes;
+      expect(result.idleAfterMm).toBeLessThanOrEqual(
+        result.idleBeforeMm + 1e-9,
+      );
+      expect(after.map((stroke) => stroke.sourceId).sort()).toEqual(beforeIds);
+      expect(
+        after.reduce((sum, stroke) => sum + strokeLength(stroke), 0),
+      ).toBeCloseTo(beforeDraw, 9);
+    }
+  });
+});

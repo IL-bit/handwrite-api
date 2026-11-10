@@ -10,31 +10,40 @@
 
 ## Переменные
 
-| Переменная                        |         Обязательна | Значение по умолчанию | Назначение                                                        |
-| --------------------------------- | ------------------: | --------------------- | ----------------------------------------------------------------- |
-| `NODE_ENV`                        |                 нет | `development`         | `development`, `test` или `production`                            |
-| `HOST`                            |                 нет | `0.0.0.0`             | Адрес, на котором слушает HTTP server                             |
-| `PORT`                            |                 нет | `3000`                | Целое число от 1 до 65535                                         |
-| `DATABASE_URL`                    |                  да | —                     | PostgreSQL connection URL                                         |
-| `LOG_LEVEL`                       |                 нет | `info`                | `fatal`, `error`, `warn`, `info`, `debug`, `trace` или `silent`   |
-| `TELEGRAM_ENABLED`                |                 нет | `false`               | Явно включает Telegram transport                                  |
-| `TELEGRAM_BOT_TOKEN`              | при включённом боте | —                     | Token из BotFather; не логируется и не хранится в Git             |
-| `TELEGRAM_ADMIN_ID`               | при включённом боте | —                     | Положительный Telegram user ID первоначального администратора     |
-| `TELEGRAM_TRANSPORT`              |                 нет | `polling`             | `polling` для development или `webhook` для production            |
-| `TELEGRAM_WEBHOOK_URL`            |         для webhook | —                     | Полный публичный HTTPS URL `/telegram/webhook`                    |
-| `TELEGRAM_WEBHOOK_SECRET`         |         для webhook | —                     | Случайная строка 32–256 символов из `A-Z`, `a-z`, `0-9`, `_`, `-` |
-| `DOCUMENT_MAX_SIZE_BYTES`         |                 нет | `20000000`            | Максимальный размер DOCX (1 KiB–50 MB)                            |
-| `DOCUMENT_MAX_ZIP_ENTRIES`        |                 нет | `2000`                | Максимум ZIP entries                                              |
-| `DOCUMENT_MAX_UNCOMPRESSED_BYTES` |                 нет | `100000000`           | Максимальный распакованный размер                                 |
-| `DOCUMENT_MAX_COMPRESSION_RATIO`  |                 нет | `100`                 | Максимальная степень сжатия entry                                 |
-| `STORAGE_PROVIDER`                |      production: да | `memory`              | `memory` для dev/test, `s3` для production                        |
-| `STORAGE_BUCKET`                  |            для `s3` | —                     | Приватный bucket                                                  |
-| `STORAGE_REGION`                  |            для `s3` | —                     | Регион S3-compatible provider                                     |
-| `STORAGE_ENDPOINT`                |                 нет | AWS endpoint          | Endpoint альтернативного provider                                 |
-| `STORAGE_ACCESS_KEY_ID`           |                 нет | credential chain      | Static access key; только вместе с secret                         |
-| `STORAGE_SECRET_ACCESS_KEY`       |                 нет | credential chain      | Static secret; скрывается в логах                                 |
-| `LIBREOFFICE_PATH`                |                 нет | `soffice`             | Путь к LibreOffice CLI                                            |
-| `LIBREOFFICE_TIMEOUT_MS`          |                 нет | `90000`               | Timeout renderer process                                          |
+| Переменная                         |         Обязательна | Значение по умолчанию | Назначение                                                        |
+| ---------------------------------- | ------------------: | --------------------- | ----------------------------------------------------------------- |
+| `NODE_ENV`                         |                 нет | `development`         | `development`, `test` или `production`                            |
+| `HOST`                             |                 нет | `0.0.0.0`             | Адрес, на котором слушает HTTP server                             |
+| `PORT`                             |                 нет | `3000`                | Целое число от 1 до 65535                                         |
+| `DATABASE_URL`                     |                  да | —                     | PostgreSQL connection URL                                         |
+| `LOG_LEVEL`                        |                 нет | `info`                | `fatal`, `error`, `warn`, `info`, `debug`, `trace` или `silent`   |
+| `TELEGRAM_ENABLED`                 |                 нет | `false`               | Явно включает Telegram transport                                  |
+| `TELEGRAM_BOT_TOKEN`               | при включённом боте | —                     | Token из BotFather; не логируется и не хранится в Git             |
+| `TELEGRAM_ADMIN_ID`                | при включённом боте | —                     | Положительный Telegram user ID первоначального администратора     |
+| `TELEGRAM_TRANSPORT`               |                 нет | `polling`             | `polling` для development или `webhook` для production            |
+| `TELEGRAM_WEBHOOK_URL`             |         для webhook | —                     | Полный публичный HTTPS URL `/telegram/webhook`                    |
+| `TELEGRAM_WEBHOOK_SECRET`          |         для webhook | —                     | Случайная строка 32–256 символов из `A-Z`, `a-z`, `0-9`, `_`, `-` |
+| `DOCUMENT_MAX_SIZE_BYTES`          |                 нет | `20000000`            | Максимальный размер DOCX (1 KiB–50 MB)                            |
+| `DOCUMENT_MAX_ZIP_ENTRIES`         |                 нет | `2000`                | Максимум ZIP entries                                              |
+| `DOCUMENT_MAX_UNCOMPRESSED_BYTES`  |                 нет | `100000000`           | Максимальный распакованный размер                                 |
+| `DOCUMENT_MAX_COMPRESSION_RATIO`   |                 нет | `100`                 | Максимальная степень сжатия entry                                 |
+| `STORAGE_PROVIDER`                 |      production: да | `memory`              | `memory` для dev/test, `s3` для production                        |
+| `STORAGE_BUCKET`                   |            для `s3` | —                     | Приватный bucket                                                  |
+| `STORAGE_REGION`                   |            для `s3` | —                     | Регион S3-compatible provider                                     |
+| `STORAGE_ENDPOINT`                 |                 нет | AWS endpoint          | Endpoint альтернативного provider                                 |
+| `STORAGE_ACCESS_KEY_ID`            |                 нет | credential chain      | Static access key; только вместе с secret                         |
+| `STORAGE_SECRET_ACCESS_KEY`        |                 нет | credential chain      | Static secret; скрывается в логах                                 |
+| `LIBREOFFICE_PATH`                 |                 нет | `soffice`             | Путь к LibreOffice CLI                                            |
+| `LIBREOFFICE_TIMEOUT_MS`           |                 нет | `90000`               | Timeout renderer process                                          |
+| `COMPILER_WORKER_ENABLED`          |                 нет | `true`                | Включает PostgreSQL-backed compilation worker                     |
+| `COMPILER_WORKER_CONCURRENCY`      |                 нет | `1`                   | Prototype worker выполняет один job                               |
+| `COMPILER_JOB_TIMEOUT_MS`          |                 нет | `120000`              | Общий timeout compilation                                         |
+| `COMPILER_MAX_PAGES`               |                 нет | `100`                 | Максимум handwritten layout pages                                 |
+| `COMPILER_MAX_CHARACTERS`          |                 нет | `250000`              | Максимум Unicode code points                                      |
+| `COMPILER_MAX_STROKES`             |                 нет | `1000000`             | Максимум strokes                                                  |
+| `COMPILER_MAX_POINTS`              |                 нет | `2000000`             | Максимум vector points                                            |
+| `COMPILER_MAX_ARTIFACT_SIZE_BYTES` |                 нет | `10000000`            | Максимальный размер одного artifact                               |
+| `COMPILER_TEMP_DIRECTORY`          |                 нет | system temp           | Root уникальных временных каталогов                               |
 
 Конфигурация валидируется до запуска приложения. Ошибочные значения останавливают запуск без вывода содержимого `DATABASE_URL`. `.env` игнорируется Git; `.env.example` содержит только placeholders.
 
@@ -87,3 +96,7 @@ Pino пишет структурированные JSON-логи. `x-request-id`
 | `PAYMENT_RECEIPT_RETENTION_DAYS` | —       | Явно утверждённый retention               |
 
 Bank payment остаётся выключенным без card number и receipt limits/retention. USDT остаётся выключенным даже при wallet address, пока не выбран exchange-rate provider и не утверждена settlement/evidence policy. Private key/seed phrase не являются конфигурацией backend.
+
+## Compiler configuration
+
+Env управляет только deployment limits и worker lifecycle. Layout rules, numeric precision, optimizer budget, supported paper sizes и simulation timings находятся в immutable `CompilerConfigurationVersion` и входят в checksum результата. Миграция этапа 6 создаёт configuration v1. Первый active preset handwriting profile получает prototype asset через явный admin service; production asset автоматически не подменяется.

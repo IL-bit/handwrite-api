@@ -18,6 +18,8 @@ import { OrdersService } from '../orders/orders.service.js';
 import { DocumentProcessingService } from '../document-processing/document-processing.service.js';
 import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
 import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
+import { CompilationApplicationService } from '../compiler/compilation-application.service.js';
+import { CompilerResourcesService } from '../compiler/compiler-resources.service.js';
 import type { EnvironmentVariables } from '../../config/app.config.js';
 import type { TelegramProfileInput } from '../users/users.types.js';
 import { BOT_CALLBACKS, BOT_MESSAGES } from './bot.constants.js';
@@ -59,6 +61,7 @@ export interface BotResponse {
   text?: string;
   keyboard?: BotInlineKeyboard;
   callbackAnswer?: string;
+  document?: { body: Buffer; filename: string };
 }
 
 interface RateLimitEntry {
@@ -221,6 +224,8 @@ export class BotService {
     @Optional()
     private readonly pricingConfiguration?: PricingConfigurationService,
     @Optional() private readonly catalogAdmin?: CatalogAdminService,
+    @Optional() private readonly compilations?: CompilationApplicationService,
+    @Optional() private readonly compilerResources?: CompilerResourcesService,
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
@@ -320,6 +325,14 @@ export class BotService {
         return this.createCatalogHandwriting(update, user);
       case '/catalog_handwriting_status':
         return this.setCatalogHandwritingStatus(update, user);
+      case '/compiler_install_asset':
+        return this.installCompilerAsset(update, user);
+      case '/compile':
+        return this.startCompilation(update, user);
+      case '/compilation_status':
+        return this.showCompilationStatus(update, user);
+      case '/compilation_preview':
+        return this.showCompilationPreview(update, user);
       default:
         return this.reply(update, BOT_MESSAGES.UNKNOWN);
     }
@@ -402,9 +415,163 @@ export class BotService {
             '/catalog_handwriting_status <id> <DRAFT|ACTIVE|INACTIVE>',
           ].join('\n'),
         );
+      case BOT_CALLBACKS.ADMIN_COMPILER:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.reply(
+          update,
+          [
+            'Compiler prototype:',
+            '/compiler_install_asset <handwritingProfileId>',
+            '/compile <orderId>',
+            '/compilation_status <compilationId>',
+            '/compilation_preview <compilationId> <pageNumber>',
+            'Создаются только JSON/SVG artifacts. NC/G-code отсутствует.',
+          ].join('\n'),
+        );
       default:
         return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
     }
+  }
+
+  private async installCompilerAsset(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.compilerResources === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [profileId] = this.commandArgs(update);
+    if (profileId === undefined) {
+      return this.reply(
+        update,
+        'Формат: /compiler_install_asset <handwritingProfileId>',
+      );
+    }
+    const asset = await this.compilerResources.installPrototypeAsset(
+      user,
+      profileId,
+    );
+    return this.reply(
+      update,
+      `Prototype asset установлен: ${asset.id}, version ${asset.version}.`,
+    );
+  }
+
+  private async startCompilation(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.compilations === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [orderId] = this.commandArgs(update);
+    if (orderId === undefined) {
+      return this.reply(update, 'Формат: /compile <orderId>');
+    }
+    const compilation = await this.compilations.startCompilation(
+      user,
+      orderId,
+      `tg:${update.updateId.toString()}:compile:${orderId}`,
+    );
+    return this.reply(
+      update,
+      `Compilation ${compilation.id}: ${compilation.status}.`,
+    );
+  }
+
+  private async showCompilationStatus(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.compilations === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [compilationId] = this.commandArgs(update);
+    if (compilationId === undefined) {
+      return this.reply(update, 'Формат: /compilation_status <compilationId>');
+    }
+    const compilation = await this.compilations.getCompilationStatus(
+      user,
+      compilationId,
+    );
+    const previews = compilation.artifacts
+      .filter((artifact) => artifact.kind === 'SVG_PREVIEW')
+      .map(
+        (artifact) =>
+          `page ${artifact.pageNumber ?? '?'}: artifact ${artifact.id}`,
+      );
+    const statistics =
+      compilation.statistics === null
+        ? ''
+        : `\nStatistics: ${JSON.stringify(compilation.statistics)}`;
+    return this.reply(
+      update,
+      [
+        `Compilation ${compilation.id}: ${compilation.status}.`,
+        compilation.failureCode === null
+          ? ''
+          : `Error: ${compilation.failureCode}.`,
+        ...previews,
+        statistics,
+      ]
+        .filter((line) => line.length > 0)
+        .join('\n'),
+    );
+  }
+
+  private async showCompilationPreview(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.compilations === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [compilationId, rawPageNumber] = this.commandArgs(update);
+    const pageNumber = Number(rawPageNumber);
+    if (
+      compilationId === undefined ||
+      !Number.isSafeInteger(pageNumber) ||
+      pageNumber <= 0
+    ) {
+      return this.reply(
+        update,
+        'Формат: /compilation_preview <compilationId> <pageNumber>',
+      );
+    }
+    const compilation = await this.compilations.getCompilationStatus(
+      user,
+      compilationId,
+    );
+    const preview = compilation.artifacts.find(
+      (artifact) =>
+        artifact.kind === 'SVG_PREVIEW' && artifact.pageNumber === pageNumber,
+    );
+    if (preview === undefined) {
+      return this.reply(update, 'SVG preview для этой страницы не найден.');
+    }
+    const artifact = await this.compilations.getArtifact(user, preview.id);
+    return {
+      chatId: update.chatId,
+      text: `Compilation ${compilationId}, page ${pageNumber}.`,
+      document: {
+        body: artifact.body,
+        filename: `compilation-${compilationId}-page-${pageNumber}.svg`,
+      },
+    };
   }
 
   private async startOrder(

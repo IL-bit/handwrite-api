@@ -21,6 +21,10 @@ import { LibreOfficeDocumentRenderer } from './renderer/libreoffice-document-ren
       useExisting: LibreOfficeDocumentRenderer,
     },
   ],
-  exports: [DocumentProcessingService, DocumentProcessingWorker],
+  exports: [
+    DocumentProcessingService,
+    DocumentProcessingWorker,
+    DocxValidatorService,
+  ],
 })
 export class DocumentProcessingModule {}

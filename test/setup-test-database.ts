@@ -15,6 +15,7 @@ process.env.LOG_LEVEL = 'silent';
 process.env.TELEGRAM_ENABLED = 'false';
 process.env.TELEGRAM_ADMIN_ID = '900000001';
 process.env.TELEGRAM_TRANSPORT = 'polling';
+process.env.COMPILER_WORKER_ENABLED = 'false';
 
 const require = createRequire(import.meta.url);
 const prismaCli = require.resolve('prisma/build/index.js');

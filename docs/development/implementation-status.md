@@ -33,6 +33,11 @@
 - Миграция этапа 4 с monetary checks, restrictive FK, partial unique indexes и DB triggers для immutable pricing/quote/invoice snapshots.
 - Типизированные Telegram admin-команды управления каталогами и draft/edit/preview/validate/publish прайса с повторной admin-проверкой и явным checksum confirmation.
 - Инвалидация offered quote и отмена draft invoice при изменении заказа или замене DOCX.
+- `CompilerModule`: immutable compilation snapshot, PostgreSQL-backed job/lease, checksum validation и private artifact publication.
+- `NormalizedDocument v1`, millimeter PageLayout, prototype handwriting asset v1, vector layers, platform-neutral toolpath и deterministic nearest-neighbor optimizer.
+- Safe per-page SVG preview, manifest/result/statistics, simulation estimate и owner/admin artifact checksum verification.
+- Миграция этапа 6 с versioned handwriting/config records, compilation/artifact/job tables, constraints, partial indexes и immutable snapshot triggers.
+- Документированный supported subset; production NC/G-code отсутствует на уровне enum artifact и pipeline.
 
 ## Проверено
 
@@ -43,7 +48,7 @@
 - Prisma schema generation.
 - Production dependency audit.
 - Pricing table/invariant unit suite с тестовыми decimal rules.
-- Payment state/rate/PDF security unit suite; всего 66 unit-тестов этапов 1–5.
+- Payment state/rate/PDF security и compiler geometry/SVG security suites; всего 72 unit-теста этапов 1–6.
 
 ## Ожидает внешней проверки
 
@@ -56,6 +61,8 @@
 - LibreOffice renderer/golden page count: `soffice` отсутствует в текущем окружении.
 - S3 contract против реального private bucket и Railway spike: provider/bucket/credentials не предоставлены.
 - PostgreSQL migration/concurrency suite этапа 5 и Telegram payment e2e: `TEST_DATABASE_URL`/утверждённый transport flow не предоставлены.
+- PostgreSQL compilation job concurrency/storage publication/e2e и clean-database migration этапа 6: `TEST_DATABASE_URL` не задан.
+- Representative benchmark и golden compilation на реальном DOCX/утверждённом handwriting asset ожидают fixtures и production-like runtime.
 
 ## Заблокировано последующими решениями
 
@@ -68,4 +75,4 @@
 
 Payment code работает fail-closed: bank receipt выключен без явного size/retention, USDT полностью выключен без approved policy/provider, source cleanup/refund не выполняются. Подтверждение оплаты не запускает Compiler/production.
 
-Кодовые границы этапов 4–5 реализованы без выдуманных production defaults, но этап 5 не помечен завершённым до утверждения payment rules и прохождения PostgreSQL concurrency, storage и Telegram e2e. Compiler и production не реализованы.
+Кодовые границы этапов 4–6 реализованы без выдуманных production defaults. Compiler prototype работает fail-closed; admin Telegram-команды устанавливают asset, запускают compilation, показывают status и отправляют выбранный SVG preview. ProductionModule не реализован.

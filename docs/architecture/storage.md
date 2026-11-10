@@ -20,6 +20,8 @@ handwritings/{owner-id}/{profile-id}/{asset-id}
 
 На этапе 3 реализован только prefix `orders/{order-id}/source/{file-id}.docx`. Конкретный S3-compatible provider и private bucket должны быть выбраны до production deploy.
 
+На этапе 6 используется prefix `orders/{order-id}/compilations/{compilation-id}/`. В нём хранятся normalized/layout/vector/toolpath JSON, page SVG и manifest. Имена генерирует сервер; записи `CompilationArtifact` содержат SHA-256, size и media type. При failed job созданные objects удаляются best-effort и не публикуются в БД. Artifact read проверяет owner/admin, размер и checksum; public/signed URL не сохраняется.
+
 ## Безопасная загрузка
 
 1. Проверить лимит 20 MB до и во время streaming upload.

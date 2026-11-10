@@ -6,6 +6,7 @@ export const BOT_CALLBACKS = {
   ADMIN_OPEN: 'admin:open',
   ADMIN_BACK: 'admin:back',
   ADMIN_PRICING: 'admin:pricing',
+  ADMIN_COMPILER: 'admin:compiler',
   ORDER_URGENCY_STANDARD: 'order:urgency:standard',
   ORDER_URGENCY_EXPRESS: 'order:urgency:express',
   ORDER_MEDIA_SHEETS: 'order:media:sheets',

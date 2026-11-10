@@ -1,0 +1,347 @@
+import { randomUUID } from 'node:crypto';
+import {
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma, type User } from '../../generated/prisma/client.js';
+import {
+  CompilationStatus,
+  CompilerConfigurationStatus,
+  DocumentAnalysisStatus,
+  HandwritingAssetStatus,
+  OrderFileStatus,
+  OrderFileType,
+  OrderStatus,
+  UserRole,
+} from '../../generated/prisma/enums.js';
+import { PrismaService } from '../../database/prisma.service.js';
+import { STORAGE_PORT, type StoragePort } from '../storage/storage.port.js';
+import { Inject } from '@nestjs/common';
+import {
+  COMPILER_VERSION,
+  PARSER_VERSION,
+  configurationChecksum,
+  parseCompilerConfiguration,
+  sha256,
+  stableJson,
+} from './compiler-configuration.js';
+import { parseHandwritingAsset } from './handwriting/handwriting-engine.js';
+import type { CompilationInput, ContentCategory } from './compilation.types.js';
+
+function isUniqueConstraintError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'P2002'
+  );
+}
+
+function semanticInputChecksum(input: CompilationInput): string {
+  return sha256(stableJson({ ...input, compilationId: '', createdAt: '' }));
+}
+
+function contentFlag(summary: Prisma.JsonValue | null, name: string): boolean {
+  return typeof summary === 'object' &&
+    summary !== null &&
+    !Array.isArray(summary)
+    ? Boolean((summary as Record<string, Prisma.JsonValue>)[name])
+    : false;
+}
+
+function contentCount(summary: Prisma.JsonValue | null, name: string): number {
+  if (typeof summary !== 'object' || summary === null || Array.isArray(summary))
+    return 0;
+  const value = (summary as Record<string, Prisma.JsonValue>)[name];
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+@Injectable()
+export class CompilationApplicationService {
+  constructor(
+    private readonly prisma: PrismaService,
+    @Inject(STORAGE_PORT) private readonly storage: StoragePort,
+  ) {}
+
+  async startCompilation(admin: User, orderId: string, idempotencyKey: string) {
+    this.assertAdmin(admin);
+    if (idempotencyKey.length === 0 || idempotencyKey.length > 191) {
+      throw new ConflictException('Invalid idempotency key');
+    }
+    try {
+      return await this.prisma.$transaction(async (transaction) => {
+        const lockedOrder = await transaction.$queryRaw<Array<{ id: string }>>(
+          Prisma.sql`SELECT "id" FROM "orders" WHERE "id" = ${orderId} FOR UPDATE`,
+        );
+        if (lockedOrder.length === 0) {
+          throw new NotFoundException('Order not found');
+        }
+        const existing = await transaction.compilationJob.findUnique({
+          where: { idempotencyKey },
+          include: { compilation: true },
+        });
+        if (existing !== null) {
+          if (existing.compilation.orderId !== orderId) {
+            throw new ConflictException(
+              'Idempotency key belongs to another order',
+            );
+          }
+          return existing.compilation;
+        }
+        const order = await transaction.order.findUnique({
+          where: { id: orderId },
+        });
+        if (order === null) throw new NotFoundException('Order not found');
+        if (order.status !== OrderStatus.PAID || order.paymentHold) {
+          throw new ConflictException('Order is not eligible for compilation');
+        }
+        if (order.handwritingProfileId === null) {
+          throw new ConflictException('Handwriting profile is required');
+        }
+        const source = await transaction.orderFile.findFirst({
+          where: {
+            orderId,
+            type: OrderFileType.SOURCE_DOCX,
+            status: OrderFileStatus.READY,
+            isCurrent: true,
+          },
+        });
+        if (source === null)
+          throw new ConflictException('Current source DOCX is required');
+        const analysis = await transaction.documentAnalysis.findFirst({
+          where: {
+            orderId,
+            orderFileId: source.id,
+            status: DocumentAnalysisStatus.COMPLETED,
+          },
+          orderBy: { version: 'desc' },
+        });
+        if (
+          analysis === null ||
+          analysis.pageCount === null ||
+          analysis.rendererName === null ||
+          analysis.rendererVersion === null
+        ) {
+          throw new ConflictException(
+            'Completed document analysis is required',
+          );
+        }
+        const [assetRecord, configurationRecord, selections] =
+          await Promise.all([
+            transaction.handwritingAsset.findFirst({
+              where: {
+                profileId: order.handwritingProfileId,
+                status: HandwritingAssetStatus.ACTIVE,
+              },
+              orderBy: { version: 'desc' },
+            }),
+            transaction.compilerConfigurationVersion.findFirst({
+              where: { status: CompilerConfigurationStatus.ACTIVE },
+              orderBy: { version: 'desc' },
+            }),
+            transaction.orderToolSelection.findMany({
+              where: { orderId, analysisId: analysis.id },
+            }),
+          ]);
+        if (assetRecord === null)
+          throw new ConflictException('Active handwriting asset is required');
+        if (configurationRecord === null) {
+          throw new ConflictException(
+            'Active compiler configuration is required',
+          );
+        }
+        const asset = parseHandwritingAsset(assetRecord.data);
+        if (sha256(stableJson(asset)) !== assetRecord.sha256) {
+          throw new ConflictException('Handwriting asset checksum mismatch');
+        }
+        const configuration = parseCompilerConfiguration(
+          configurationRecord.configuration,
+        );
+        if (
+          configurationChecksum(configuration) !== configurationRecord.checksum
+        ) {
+          throw new ConflictException(
+            'Compiler configuration checksum mismatch',
+          );
+        }
+        const contentCategories: ContentCategory[] = ['MAIN_TEXT'];
+        if (contentCount(analysis.contentSummary, 'headings') > 0)
+          contentCategories.push('HEADINGS');
+        if (
+          contentFlag(analysis.contentSummary, 'bold') ||
+          contentFlag(analysis.contentSummary, 'italic') ||
+          contentFlag(analysis.contentSummary, 'underline') ||
+          contentCount(analysis.contentSummary, 'textColors') > 0
+        ) {
+          contentCategories.push('EMPHASIS');
+        }
+        const toolsByCategory = Object.fromEntries(
+          selections.map((selection) => [selection.category, selection.toolId]),
+        ) as Partial<Record<ContentCategory, string>>;
+        const missingCategory = contentCategories.find(
+          (category) => toolsByCategory[category] === undefined,
+        );
+        if (missingCategory !== undefined) {
+          throw new ConflictException(
+            `Tool mapping is required for ${missingCategory}`,
+          );
+        }
+        const compilationId = randomUUID();
+        const createdAt = new Date();
+        const input: CompilationInput = {
+          schemaVersion: 1,
+          compilationId,
+          orderId,
+          orderVersion: order.version,
+          sourceFileId: source.id,
+          sourceSha256: source.sha256,
+          documentAnalysisId: analysis.id,
+          documentAnalysisVersion: analysis.version,
+          parserVersion: PARSER_VERSION,
+          renderer: {
+            name: analysis.rendererName,
+            version: analysis.rendererVersion,
+          },
+          pageCount: analysis.pageCount,
+          paperSizes: analysis.paperSizes,
+          contentCategories,
+          handwritingProfileId: order.handwritingProfileId,
+          handwritingAsset: {
+            id: assetRecord.id,
+            version: assetRecord.version,
+            sha256: assetRecord.sha256,
+          },
+          toolsByCategory,
+          density: { glyphHeightMm: 5, letterSpacingMm: 0.6 },
+          compilerConfiguration: {
+            id: configurationRecord.id,
+            version: configurationRecord.version,
+            checksum: configurationRecord.checksum,
+          },
+          createdAt: createdAt.toISOString(),
+        };
+        const compilation = await transaction.compilation.create({
+          data: {
+            id: compilationId,
+            orderId,
+            sourceFileId: source.id,
+            documentAnalysisId: analysis.id,
+            handwritingProfileId: order.handwritingProfileId,
+            handwritingAssetId: assetRecord.id,
+            compilerConfigurationId: configurationRecord.id,
+            requestedByUserId: admin.id,
+            inputSnapshot: input as unknown as Prisma.InputJsonValue,
+            inputChecksum: semanticInputChecksum(input),
+            compilerVersion: COMPILER_VERSION,
+            configurationVersion: configurationRecord.version,
+            createdAt,
+          },
+        });
+        await transaction.compilationJob.create({
+          data: { compilationId, idempotencyKey },
+        });
+        await transaction.orderEvent.create({
+          data: {
+            orderId,
+            type: 'COMPILATION_QUEUED',
+            actorKind: 'ADMIN',
+            actorUserId: admin.id,
+            idempotencyKey: `compilation:${compilationId}:queued`,
+            metadata: { compilationId },
+          },
+        });
+        await transaction.adminAuditEvent.create({
+          data: {
+            actorUserId: admin.id,
+            action: 'START_COMPILATION',
+            entityType: 'Compilation',
+            entityId: compilationId,
+            metadata: { orderId },
+          },
+        });
+        return compilation;
+      });
+    } catch (error) {
+      if (isUniqueConstraintError(error)) {
+        const existing = await this.prisma.compilationJob.findUnique({
+          where: { idempotencyKey },
+          include: { compilation: true },
+        });
+        if (existing !== null) return existing.compilation;
+        throw new ConflictException('An active compilation already exists');
+      }
+      throw error;
+    }
+  }
+
+  async cancelCompilation(admin: User, compilationId: string): Promise<void> {
+    this.assertAdmin(admin);
+    await this.prisma.$transaction(async (transaction) => {
+      const cancelled = await transaction.compilation.updateMany({
+        where: { id: compilationId, status: CompilationStatus.QUEUED },
+        data: { status: CompilationStatus.CANCELLED, completedAt: new Date() },
+      });
+      if (cancelled.count !== 1)
+        throw new ConflictException('Compilation cannot be cancelled');
+      await transaction.compilationJob.updateMany({
+        where: { compilationId, status: 'PENDING' },
+        data: { status: 'CANCELLED', lockedAt: null },
+      });
+    });
+  }
+
+  async getCompilationStatus(admin: User, compilationId: string) {
+    this.assertAdmin(admin);
+    const compilation = await this.prisma.compilation.findUnique({
+      where: { id: compilationId },
+      include: {
+        artifacts: {
+          orderBy: [{ kind: 'asc' }, { pageNumber: 'asc' }],
+        },
+      },
+    });
+    if (compilation === null)
+      throw new NotFoundException('Compilation not found');
+    return compilation;
+  }
+
+  async getArtifact(
+    user: User,
+    artifactId: string,
+  ): Promise<{ body: Buffer; mediaType: string }> {
+    const artifact = await this.prisma.compilationArtifact.findUnique({
+      where: { id: artifactId },
+      include: { compilation: { include: { order: true } } },
+    });
+    if (artifact === null) throw new NotFoundException('Artifact not found');
+    if (
+      user.role !== UserRole.ADMIN &&
+      artifact.compilation.order.userId !== user.id
+    ) {
+      throw new ForbiddenException('Artifact access denied');
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of await this.storage.openReadStream(
+      artifact.storageKey,
+    )) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+    }
+    const body = Buffer.concat(chunks);
+    if (
+      body.length !== Number(artifact.sizeBytes) ||
+      sha256(body) !== artifact.sha256
+    ) {
+      throw new ConflictException('Artifact checksum mismatch');
+    }
+    return { body, mediaType: artifact.mediaType };
+  }
+
+  private assertAdmin(user: User): void {
+    if (user.role !== UserRole.ADMIN)
+      throw new ForbiddenException('Admin access required');
+  }
+}
+
+export { semanticInputChecksum };

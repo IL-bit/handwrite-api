@@ -36,3 +36,7 @@ Worker выбирает задания через PostgreSQL locking (`FOR UPDAT
 ## Платежи этапа 5
 
 Выпуск создаёт `EXPIRE_INVOICE`, `SEND_INVOICE_MESSAGE` и `invoice.issued.v1`. Submission создаёт notification job и `payment.submitted.v1`; review создаёт result notification и `payment.confirmed.v1` либо `payment.rejected.v1`. Payload содержит только внутренние ID, method/status и timestamps — без реквизитов, TXID и receipt content. Реализованный worker забирает только expiry jobs с lease/retry; Telegram dispatcher остаётся следующим transport integration step.
+
+## Компиляция этапа 6
+
+`CompilationJob` создаётся в одной транзакции с `Compilation(QUEUED)` и audit event. Worker использует lease, attempts и heartbeat; late completion проверяет `RUNNING` status перед публикацией. После commit результата создаётся `compilation.completed.v1` с внутренними compilation/order IDs и временем. Текст документа, geometry, storage keys и signed URL в outbox отсутствуют.

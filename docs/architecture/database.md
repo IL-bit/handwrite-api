@@ -99,6 +99,14 @@ PricingConfiguration 1---* PricingConfigurationVersion
 - `PricingAdjustment` является обязательным источником surcharge invoice; `Order.paymentHold` не стирает факт основной оплаты.
 - `PaymentJob` и `OutboxMessage` сохраняются атомарно с переходом. Финансовые foreign keys используют `RESTRICT`.
 
+## Реализация этапа 6
+
+- `HandwritingAsset` хранит immutable schema v1 JSON, version и SHA-256; один profile имеет не более одного active asset.
+- `CompilerConfigurationVersion` хранит immutable layout/optimizer/simulation rules. Миграция устанавливает воспроизводимую configuration v1.
+- `Compilation` ссылается на конкретные source, analysis, handwriting asset и configuration records, содержит immutable `inputSnapshot`/`inputChecksum` и отдельный job status.
+- `CompilationArtifact` допускает только normalized/layout/vector/toolpath/SVG/manifest kinds. Storage key уникален, размер положителен, NC kind отсутствует.
+- Partial unique index запрещает две active compilation одного заказа. SQL trigger запрещает изменение snapshot после insert.
+
 ## Транзакционные границы
 
 В одной транзакции выполняются: переход состояния агрегата, append `OrderEvent` и запись `OutboxMessage`/`Job`. Подтверждение платежа блокирует или условно обновляет invoice/payment rows и не допускает повторного зачисления. Внешний storage и Telegram вызываются после commit через jobs.

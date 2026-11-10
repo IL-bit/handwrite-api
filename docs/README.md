@@ -28,6 +28,8 @@
 - [Задание на этап 6](development/stage-6-compiler-prototype.md)
 - [Задание на этап 7](development/stage-7-production-nc.md)
 - [Задание на этап 8](development/stage-8-archive-delivery.md)
+- [Задание на этап 9](development/stage-9-plotter-gateway.md)
+- [Задание на этап 10](development/stage-10-production-readiness.md)
 - [Статус реализации](development/implementation-status.md)
 - [Окружение](development/environment.md)
 - [Стратегия тестирования](development/testing.md)

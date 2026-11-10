@@ -10,6 +10,7 @@ import { DocumentProcessingModule } from '../document-processing/document-proces
 import { TelegramFileClient } from './telegram-file.client.js';
 import { PricingModule } from '../pricing/pricing.module.js';
 import { CatalogModule } from '../catalog/catalog.module.js';
+import { CompilerModule } from '../compiler/compiler.module.js';
 
 @Module({
   imports: [
@@ -19,6 +20,7 @@ import { CatalogModule } from '../catalog/catalog.module.js';
     DocumentProcessingModule,
     PricingModule,
     CatalogModule,
+    CompilerModule,
   ],
   controllers: [BotController],
   providers: [

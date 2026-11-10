@@ -16,6 +16,7 @@ import { CatalogModule } from './modules/catalog/catalog.module.js';
 import { PricingModule } from './modules/pricing/pricing.module.js';
 import { InvoicesModule } from './modules/invoices/invoices.module.js';
 import { PaymentsModule } from './modules/payments/payments.module.js';
+import { CompilerModule } from './modules/compiler/compiler.module.js';
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -58,6 +59,7 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
     PricingModule,
     InvoicesModule,
     PaymentsModule,
+    CompilerModule,
   ],
   providers: [
     {

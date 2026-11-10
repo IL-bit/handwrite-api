@@ -1,0 +1,53 @@
+import type {
+  HandwritingAsset,
+  HandwritingGlyph,
+} from '../compilation.types.js';
+
+const SUPPORTED_CHARACTERS =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' +
+  'АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ' +
+  'абвгдеёжзийклмнопрстуфхцчшщъыьэюя' +
+  '0123456789.,:;!?-()[]«»"\'/%+=';
+
+function glyphFor(character: string): HandwritingGlyph {
+  const code = character.codePointAt(0) ?? 0;
+  const middle = 280 + (code % 5) * 90;
+  return {
+    unicodeSequence: character,
+    advanceWidth: character === '.' || character === ',' ? 420 : 720,
+    boundingBox: { minX: 80, minY: 80, maxX: 640, maxY: 920 },
+    variants: [
+      {
+        id: 'default',
+        strokes: [
+          {
+            closed: false,
+            points: [
+              { x: 100, y: 900 },
+              { x: middle, y: 100 },
+              { x: 620, y: 900 },
+            ],
+          },
+          {
+            closed: false,
+            points: [
+              { x: 190, y: 610 },
+              { x: 535, y: 610 },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export function createPrototypeHandwritingAsset(): HandwritingAsset {
+  return {
+    schemaVersion: 1,
+    unitsPerEm: 1000,
+    ascent: 900,
+    descent: 100,
+    defaultAdvance: 720,
+    glyphs: [...SUPPORTED_CHARACTERS].map(glyphFor),
+  };
+}

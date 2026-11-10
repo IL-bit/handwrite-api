@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import {
   LOG_LEVEL_VALUES,
   NODE_ENV_VALUES,
@@ -449,5 +450,61 @@ export function validateEnvironment(
       1,
       3650,
     ),
+    COMPILER_WORKER_ENABLED: readBoolean(
+      'COMPILER_WORKER_ENABLED',
+      values.COMPILER_WORKER_ENABLED,
+      true,
+    ),
+    COMPILER_WORKER_CONCURRENCY: readInteger(
+      'COMPILER_WORKER_CONCURRENCY',
+      values.COMPILER_WORKER_CONCURRENCY,
+      1,
+      1,
+      8,
+    ),
+    COMPILER_JOB_TIMEOUT_MS: readInteger(
+      'COMPILER_JOB_TIMEOUT_MS',
+      values.COMPILER_JOB_TIMEOUT_MS,
+      120_000,
+      1_000,
+      3_600_000,
+    ),
+    COMPILER_MAX_PAGES: readInteger(
+      'COMPILER_MAX_PAGES',
+      values.COMPILER_MAX_PAGES,
+      100,
+      1,
+      1_000,
+    ),
+    COMPILER_MAX_CHARACTERS: readInteger(
+      'COMPILER_MAX_CHARACTERS',
+      values.COMPILER_MAX_CHARACTERS,
+      250_000,
+      1,
+      2_000_000,
+    ),
+    COMPILER_MAX_STROKES: readInteger(
+      'COMPILER_MAX_STROKES',
+      values.COMPILER_MAX_STROKES,
+      1_000_000,
+      1,
+      5_000_000,
+    ),
+    COMPILER_MAX_POINTS: readInteger(
+      'COMPILER_MAX_POINTS',
+      values.COMPILER_MAX_POINTS,
+      2_000_000,
+      2,
+      10_000_000,
+    ),
+    COMPILER_MAX_ARTIFACT_SIZE_BYTES: readInteger(
+      'COMPILER_MAX_ARTIFACT_SIZE_BYTES',
+      values.COMPILER_MAX_ARTIFACT_SIZE_BYTES,
+      10_000_000,
+      1_024,
+      100_000_000,
+    ),
+    COMPILER_TEMP_DIRECTORY:
+      readOptionalString(values.COMPILER_TEMP_DIRECTORY) ?? tmpdir(),
   };
 }

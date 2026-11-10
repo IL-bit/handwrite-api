@@ -8,17 +8,13 @@
 
 ```text
 DOCX
-  -> parse/normalize
-  -> render + page model
-  -> semantic categories
-  -> layout with handwriting glyphs
-  -> vector layers by page/tool
-  -> geometric validation
-  -> toolpaths
-  -> path optimization
-  -> G-code generation
-  -> workspace/protocol validation
-  -> preview + manifest + statistics
+  -> validated OOXML parts from DocumentProcessingModule
+  -> NormalizedDocument v1
+  -> PageLayout v1 in millimeters
+  -> handwriting polylines grouped by page/dependency/tool
+  -> bounded deterministic path optimization
+  -> platform-neutral toolpath
+  -> safe SVG preview + manifest + statistics
 ```
 
 Каждый шаг получает типизированный input и возвращает result с warnings/errors. Промежуточная модель версионируется и может сохраняться для диагностики. Один `Compilation` фиксирует checksum source, snapshot оформления, версии compiler, renderer, handwriting assets и plotter profile.
@@ -33,9 +29,9 @@ DOCX
 - `LayerResolver`: группирует геометрию по странице, инструменту и обязательному порядку наложения.
 - `ToolpathGenerator`: превращает геометрию в strokes с pen-up/pen-down semantics.
 - `PathOptimizer`: меняет только допустимый порядок и направление независимых strokes.
-- `GCodeGenerator`: генерирует dialect конкретного проверенного plotter profile.
-- `WorkspaceValidator`: проверяет bounding box, координаты, скорости, Z и запрещённые команды до публикации NC.
 - `PreviewGenerator`: создаёт SVG/изображение и manifest для ручной проверки.
+
+`GCodeGenerator` и `WorkspaceValidator` не реализованы на этапе 6. Ни один enum artifact не допускает NC/G-code.
 
 Названия интерфейсов уточняются при реализации. Не следует создавать по Nest service на каждый однострочный шаг: границы нужны там, где есть отдельный алгоритм или заменяемый внешний renderer.
 
@@ -46,8 +42,8 @@ DOCX
 1. Зафиксировать strokes с направлением, которое менять нельзя.
 2. Для обратимых открытых strokes разрешить два конца.
 3. Построить начальный маршрут детерминированной nearest-neighbor эвристикой.
-4. Ограниченно улучшить 2-opt/локальным поиском, не пересекая dependency boundaries.
-5. Сравнить drawing geometry до/после и принять результат только при сохранении инвариантов.
+4. Остановиться по детерминированному operation budget.
+5. Сравнить drawing geometry и draw distance до/после; принять маршрут только если idle distance не увеличился.
 
 Точный TSP не нужен. Для воспроизводимости эвристика имеет стабильный tie-break. Сохраняются длина рисования, холостой путь до/после, pen lifts, tool changes и оценка времени.
 
@@ -58,3 +54,15 @@ DOCX
 ## Fail-safe
 
 До подтверждения параметров GRBL генератор может создавать только preview/intermediate SVG и помечать NC как недоступный. Любая неизвестная единица, отрицательная координата вне профиля, выход за workspace или неподдержанная команда блокирует `READY_TO_PRINT`.
+
+## Реализация этапа 6
+
+- `CompilationInput` является immutable JSON snapshot. Его semantic checksum исключает только собственный ID и timestamp создания.
+- Worker получает durable lease из PostgreSQL, повторно проверяет source/asset/config checksums и публикует metadata только после записи всех private artifacts.
+- Поддержаны A4/A3, левые поля, абзацы, headings, line/page breaks, word wrapping и page overflow. A3 требует consent текущего analysis.
+- Formatting не меняет физическую геометрию: heading/emphasis используются для tool mapping, а bold/italic/underline/color дают стабильный warning.
+- Handwriting asset v1 хранит Unicode sequence, advance, bounds, variants и polyline strokes. Variant выбирается SHA-256 seed-ом.
+- SVG не содержит script, external URL, CSS, HTML или `foreignObject`; labels XML-escaped, размеры и лимиты проверяются.
+- Manifest не содержит public URL и строится без изменчивых storage keys, поэтому checksum воспроизводим для одинаковой геометрии и версий.
+
+Точный supported subset зафиксирован в [compiler-supported-features.md](compiler-supported-features.md).
