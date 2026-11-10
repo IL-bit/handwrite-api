@@ -1,16 +1,24 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import type { User } from '../../generated/prisma/client.js';
 import {
+  BotSessionState,
+  OrderMediaType,
+  OrderUrgency,
   TelegramUpdateStatus,
   UserRole,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { UsersService } from '../users/users.service.js';
+import { OrdersService } from '../orders/orders.service.js';
+import { DocumentProcessingService } from '../document-processing/document-processing.service.js';
+import type { EnvironmentVariables } from '../../config/app.config.js';
 import type { TelegramProfileInput } from '../users/users.types.js';
 import { BOT_CALLBACKS, BOT_MESSAGES } from './bot.constants.js';
 import { TelegramAdminGuard } from './guards/telegram-admin.guard.js';
 import { createAdminMenu } from './keyboards/admin-menu.keyboard.js';
+import { TelegramFileClient } from './telegram-file.client.js';
 import {
   createMainMenu,
   type BotInlineKeyboard,
@@ -23,7 +31,16 @@ const RATE_LIMIT_MAX_UPDATES = 10;
 const RATE_LIMIT_MAX_USERS = 10_000;
 
 type IncomingBotAction =
-  { kind: 'command'; command: string } | { kind: 'callback'; data: string };
+  | { kind: 'command'; command: string }
+  | { kind: 'text'; text: string }
+  | {
+      kind: 'document';
+      fileId: string;
+      fileName: string;
+      mimeType: string;
+      fileSize: number;
+    }
+  | { kind: 'callback'; data: string };
 
 interface ParsedBotUpdate {
   updateId: bigint;
@@ -116,12 +133,34 @@ function parseUpdate(update: unknown): ParsedBotUpdate {
 
     const chatId = readSafeInteger(message.chat.id, 'chat ID');
     const text = readOptionalString(message.text) ?? '';
+    let action: IncomingBotAction;
+    if (isRecord(message.document)) {
+      const document = message.document;
+      if (
+        typeof document.file_id !== 'string' ||
+        typeof document.file_name !== 'string' ||
+        typeof document.mime_type !== 'string'
+      ) {
+        throw new InvalidTelegramUpdateError('Invalid document metadata');
+      }
+      action = {
+        kind: 'document',
+        fileId: document.file_id,
+        fileName: document.file_name,
+        mimeType: document.mime_type,
+        fileSize: readSafeInteger(document.file_size, 'document size'),
+      };
+    } else if (text.trim().startsWith('/')) {
+      action = { kind: 'command', command: normalizeCommand(text) };
+    } else {
+      action = { kind: 'text', text };
+    }
 
     return {
       updateId,
       chatId: String(chatId),
       profile: parseProfile(message.from),
-      action: { kind: 'command', command: normalizeCommand(text) },
+      action,
     };
   }
 
@@ -162,7 +201,16 @@ export class BotService {
     private readonly adminGuard: TelegramAdminGuard,
     @InjectPinoLogger(BotService.name)
     private readonly logger: PinoLogger,
-  ) {}
+    @Optional() private readonly orders?: OrdersService,
+    @Optional() private readonly documents?: DocumentProcessingService,
+    @Optional() private readonly telegramFiles?: TelegramFileClient,
+    @Optional() config?: ConfigService<EnvironmentVariables, true>,
+  ) {
+    this.documentMaxSize =
+      config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
+  }
+
+  private readonly documentMaxSize: number;
 
   async process(update: unknown): Promise<BotResponse | null> {
     const updateId = readUpdateId(update);
@@ -209,6 +257,14 @@ export class BotService {
       return this.handleCallback(update, user);
     }
 
+    if (update.action.kind === 'text') {
+      return this.handleText(update, user);
+    }
+
+    if (update.action.kind === 'document') {
+      return this.handleDocument(update, user);
+    }
+
     switch (update.action.command) {
       case '/start':
         return {
@@ -219,7 +275,7 @@ export class BotService {
       case '/help':
         return this.reply(update, BOT_MESSAGES.HELP);
       case '/cancel':
-        return this.reply(update, BOT_MESSAGES.CANCEL);
+        return this.handleCancel(update, user);
       default:
         return this.reply(update, BOT_MESSAGES.UNKNOWN);
     }
@@ -238,7 +294,24 @@ export class BotService {
       case BOT_CALLBACKS.PRICING:
         return this.reply(update, BOT_MESSAGES.PRICING);
       case BOT_CALLBACKS.NEW_ORDER:
-        return this.reply(update, BOT_MESSAGES.NEW_ORDER);
+        return this.startOrder(update, user);
+      case BOT_CALLBACKS.ORDER_URGENCY_STANDARD:
+        return this.chooseUrgency(update, user, OrderUrgency.STANDARD);
+      case BOT_CALLBACKS.ORDER_URGENCY_EXPRESS:
+        return this.chooseUrgency(update, user, OrderUrgency.EXPRESS);
+      case BOT_CALLBACKS.ORDER_MEDIA_SHEETS:
+        return this.chooseMedia(update, user, OrderMediaType.SEPARATE_SHEETS);
+      case BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK:
+        return this.chooseMedia(update, user, OrderMediaType.CLIENT_NOTEBOOK);
+      case BOT_CALLBACKS.ORDER_STATUS:
+        return this.showOrderStatus(update, user);
+      case BOT_CALLBACKS.ORDER_A3_ACCEPT:
+        return this.acceptA3(update, user);
+      case BOT_CALLBACKS.ORDER_CANCEL_CONFIRM:
+        return this.confirmCancel(update, user);
+      case BOT_CALLBACKS.ORDER_CANCEL_KEEP:
+        await this.restoreSessionAfterCancel(user.id);
+        return this.reply(update, BOT_MESSAGES.CANCEL);
       case BOT_CALLBACKS.HELP:
         return this.reply(update, BOT_MESSAGES.HELP);
       case BOT_CALLBACKS.ADMIN_OPEN:
@@ -266,11 +339,519 @@ export class BotService {
     }
   }
 
+  private async startOrder(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.orders === undefined)
+      return this.reply(update, BOT_MESSAGES.NEW_ORDER);
+    const order = await this.orders.createOrGetDraft(
+      user,
+      `tg:${update.updateId.toString()}:order-create`,
+    );
+    const summary = await this.orders.getSummary(user, order.id);
+    if (summary.requestedDeadline === null) {
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_DEADLINE,
+        order.id,
+      );
+      return this.reply(update, BOT_MESSAGES.NEW_ORDER);
+    }
+    if (summary.urgency === null) {
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_URGENCY,
+        order.id,
+      );
+      return this.urgencyResponse(update);
+    }
+    if (summary.mediaType === null) {
+      await this.setSession(user.id, BotSessionState.AWAITING_MEDIA, order.id);
+      return this.mediaResponse(update);
+    }
+    await this.setSession(user.id, BotSessionState.AWAITING_DOCUMENT, order.id);
+    return this.showOrderStatus(update, user);
+  }
+
+  private async handleText(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_DEADLINE ||
+      session.orderId === null ||
+      this.orders === undefined ||
+      update.action.kind !== 'text'
+    ) {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    const deadline = this.parseBishkekDeadline(update.action.text);
+    if (deadline === null)
+      return this.reply(update, BOT_MESSAGES.ORDER_DATE_INVALID);
+    await this.orders.configure(
+      user,
+      session.orderId,
+      { requestedDeadline: deadline },
+      `tg:${update.updateId.toString()}:deadline`,
+    );
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_URGENCY,
+      session.orderId,
+    );
+    return {
+      chatId: update.chatId,
+      text: BOT_MESSAGES.ORDER_URGENCY,
+      keyboard: {
+        inline_keyboard: [
+          [
+            {
+              text: 'Обычная',
+              callback_data: BOT_CALLBACKS.ORDER_URGENCY_STANDARD,
+            },
+            {
+              text: 'Срочная',
+              callback_data: BOT_CALLBACKS.ORDER_URGENCY_EXPRESS,
+            },
+          ],
+        ],
+      },
+    };
+  }
+
+  private async chooseUrgency(
+    update: ParsedBotUpdate,
+    user: User,
+    urgency: OrderUrgency,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_URGENCY ||
+      session.orderId === null ||
+      this.orders === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
+    }
+    await this.orders.configure(
+      user,
+      session.orderId,
+      { urgency },
+      `tg:${update.updateId.toString()}:urgency`,
+    );
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_MEDIA,
+      session.orderId,
+    );
+    return {
+      chatId: update.chatId,
+      callbackAnswer: '',
+      text: BOT_MESSAGES.ORDER_MEDIA,
+      keyboard: {
+        inline_keyboard: [
+          [
+            {
+              text: 'Отдельные листы',
+              callback_data: BOT_CALLBACKS.ORDER_MEDIA_SHEETS,
+            },
+            {
+              text: 'Тетрадь клиента',
+              callback_data: BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK,
+            },
+          ],
+        ],
+      },
+    };
+  }
+
+  private async chooseMedia(
+    update: ParsedBotUpdate,
+    user: User,
+    mediaType: OrderMediaType,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_MEDIA ||
+      session.orderId === null ||
+      this.orders === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
+    }
+    await this.orders.configure(
+      user,
+      session.orderId,
+      { mediaType },
+      `tg:${update.updateId.toString()}:media`,
+    );
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_DOCUMENT,
+      session.orderId,
+    );
+    return this.reply(update, BOT_MESSAGES.ORDER_DOCUMENT);
+  }
+
+  private async handleDocument(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_DOCUMENT ||
+      session.orderId === null ||
+      this.documents === undefined ||
+      this.telegramFiles === undefined ||
+      update.action.kind !== 'document'
+    ) {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    if (
+      update.action.fileSize <= 0 ||
+      update.action.fileSize > this.documentMaxSize
+    ) {
+      return this.reply(update, 'Файл превышает допустимый размер.');
+    }
+    if (!update.action.fileName.toLowerCase().endsWith('.docx')) {
+      return this.reply(update, 'Поддерживается только формат DOCX.');
+    }
+    const claimed = await this.prisma.botSession.updateMany({
+      where: {
+        userId: user.id,
+        state: BotSessionState.AWAITING_DOCUMENT,
+        version: session.version,
+      },
+      data: {
+        state: BotSessionState.UPLOADING_DOCUMENT,
+        version: { increment: 1 },
+      },
+    });
+    if (claimed.count !== 1) {
+      return this.reply(
+        update,
+        'Другой файл уже загружается. Дождитесь завершения.',
+      );
+    }
+    try {
+      const stream = await this.telegramFiles.download(update.action.fileId);
+      await this.documents.acceptDocument(
+        user,
+        session.orderId,
+        {
+          originalName: update.action.fileName,
+          declaredMimeType: update.action.mimeType,
+          declaredSize: update.action.fileSize,
+          stream,
+        },
+        `tg:${update.updateId.toString()}:document`,
+      );
+    } finally {
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_DOCUMENT,
+        session.orderId,
+      );
+    }
+    return {
+      chatId: update.chatId,
+      text: BOT_MESSAGES.ORDER_ANALYZING,
+      keyboard: {
+        inline_keyboard: [
+          [
+            {
+              text: 'Проверить результат',
+              callback_data: BOT_CALLBACKS.ORDER_STATUS,
+            },
+          ],
+        ],
+      },
+    };
+  }
+
+  private async showOrderStatus(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    const order =
+      session?.orderId === null || session?.orderId === undefined
+        ? await this.orders?.findActiveDraft(user.id)
+        : null;
+    const orderId = session?.orderId ?? order?.id;
+    if (orderId === undefined || this.orders === undefined) {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    const summary = await this.orders.getSummary(user, orderId);
+    if (
+      summary.analysisStatus === 'PENDING' ||
+      summary.analysisStatus === 'PROCESSING'
+    ) {
+      return this.reply(update, BOT_MESSAGES.ORDER_ANALYZING);
+    }
+    if (summary.analysisStatus === 'FAILED') {
+      return this.reply(
+        update,
+        'Документ не удалось достоверно проанализировать. Замените DOCX.',
+      );
+    }
+    if (summary.analysisStatus === 'COMPLETED') {
+      const text = `Заказ ${summary.publicId}: ${summary.pageCount ?? 0} стр., файл ${summary.fileName ?? 'DOCX'}. Цена ещё не рассчитана.`;
+      if (summary.hasA3 && !summary.a3Accepted) {
+        await this.setSession(
+          user.id,
+          BotSessionState.AWAITING_A3_CONFIRMATION,
+          orderId,
+        );
+        return {
+          chatId: update.chatId,
+          callbackAnswer: update.action.kind === 'callback' ? '' : undefined,
+          text: `${text}\n${BOT_MESSAGES.ORDER_A3_WARNING}`,
+          keyboard: {
+            inline_keyboard: [
+              [
+                {
+                  text: 'Принимаю риск A3',
+                  callback_data: BOT_CALLBACKS.ORDER_A3_ACCEPT,
+                },
+              ],
+            ],
+          },
+        };
+      }
+      return this.reply(update, text);
+    }
+    return this.reply(update, BOT_MESSAGES.ORDER_DOCUMENT);
+  }
+
+  private async acceptA3(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_A3_CONFIRMATION ||
+      session.orderId === null ||
+      this.orders === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
+    }
+    const analysisId = await this.orders.getCurrentAnalysisId(
+      user,
+      session.orderId,
+    );
+    if (analysisId === null)
+      return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
+    await this.orders.acceptA3Risk(
+      user,
+      session.orderId,
+      analysisId,
+      `tg:${update.updateId.toString()}:a3`,
+    );
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_DOCUMENT,
+      session.orderId,
+    );
+    return this.showOrderStatus(update, user);
+  }
+
+  private async handleCancel(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.orders === undefined)
+      return this.reply(update, BOT_MESSAGES.CANCEL);
+    const order = await this.orders?.findActiveDraft(user.id);
+    if (order === null || order === undefined) {
+      await this.clearSession(user.id);
+      return this.reply(update, BOT_MESSAGES.CANCEL);
+    }
+    const summary = await this.orders?.getSummary(user, order.id);
+    if (summary?.fileName !== null && summary?.fileName !== undefined) {
+      const current = await this.getSession(user.id);
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_CANCEL_CONFIRMATION,
+        order.id,
+        current?.state ?? BotSessionState.AWAITING_DOCUMENT,
+      );
+      return {
+        chatId: update.chatId,
+        text: BOT_MESSAGES.ORDER_CANCEL_CONFIRM,
+        keyboard: {
+          inline_keyboard: [
+            [
+              {
+                text: 'Отменить заказ',
+                callback_data: BOT_CALLBACKS.ORDER_CANCEL_CONFIRM,
+              },
+              {
+                text: 'Оставить',
+                callback_data: BOT_CALLBACKS.ORDER_CANCEL_KEEP,
+              },
+            ],
+          ],
+        },
+      };
+    }
+    await this.orders?.cancel(
+      user,
+      order.id,
+      `tg:${update.updateId.toString()}:cancel`,
+    );
+    await this.clearSession(user.id);
+    return this.reply(update, BOT_MESSAGES.ORDER_CANCELLED);
+  }
+
+  private async confirmCancel(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_CANCEL_CONFIRMATION ||
+      session.orderId === null ||
+      this.orders === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
+    }
+    await this.orders.cancel(
+      user,
+      session.orderId,
+      `tg:${update.updateId.toString()}:cancel`,
+    );
+    await this.clearSession(user.id);
+    return this.reply(update, BOT_MESSAGES.ORDER_CANCELLED);
+  }
+
+  private parseBishkekDeadline(value: string): Date | null {
+    const match = /^(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}):(\d{2})$/u.exec(
+      value.trim(),
+    );
+    if (match === null) return null;
+    const [, day, month, year, hour, minute] = match;
+    const date = new Date(`${year}-${month}-${day}T${hour}:${minute}:00+06:00`);
+    if (!Number.isFinite(date.getTime()) || date.getTime() <= Date.now())
+      return null;
+    const local = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Bishkek',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    const parts = Object.fromEntries(
+      local.map((part) => [part.type, part.value]),
+    );
+    if (
+      parts.day !== day ||
+      parts.month !== month ||
+      parts.year !== year ||
+      parts.hour !== hour ||
+      parts.minute !== minute
+    ) {
+      return null;
+    }
+    return date;
+  }
+
+  private getSession(userId: string) {
+    return this.prisma.botSession.findFirst({
+      where: { userId, expiresAt: { gt: new Date() } },
+    });
+  }
+
+  private async setSession(
+    userId: string,
+    state: BotSessionState,
+    orderId: string,
+    returnState?: BotSessionState,
+  ): Promise<void> {
+    await this.prisma.botSession.upsert({
+      where: { userId },
+      create: {
+        userId,
+        state,
+        orderId,
+        returnState: returnState ?? null,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      },
+      update: {
+        state,
+        orderId,
+        returnState: returnState ?? null,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        version: { increment: 1 },
+      },
+    });
+  }
+
+  private async clearSession(userId: string): Promise<void> {
+    await this.prisma.botSession.deleteMany({ where: { userId } });
+  }
+
+  private async restoreSessionAfterCancel(userId: string): Promise<void> {
+    const session = await this.getSession(userId);
+    if (session === null || session.orderId === null) return;
+    await this.setSession(
+      userId,
+      session.returnState ?? BotSessionState.AWAITING_DOCUMENT,
+      session.orderId,
+    );
+  }
+
   private reply(update: ParsedBotUpdate, text: string): BotResponse {
     return {
       chatId: update.chatId,
       text,
       ...(update.action.kind === 'callback' ? { callbackAnswer: '' } : {}),
+    };
+  }
+
+  private urgencyResponse(update: ParsedBotUpdate): BotResponse {
+    return {
+      chatId: update.chatId,
+      text: BOT_MESSAGES.ORDER_URGENCY,
+      ...(update.action.kind === 'callback' ? { callbackAnswer: '' } : {}),
+      keyboard: {
+        inline_keyboard: [
+          [
+            {
+              text: 'Обычная',
+              callback_data: BOT_CALLBACKS.ORDER_URGENCY_STANDARD,
+            },
+            {
+              text: 'Срочная',
+              callback_data: BOT_CALLBACKS.ORDER_URGENCY_EXPRESS,
+            },
+          ],
+        ],
+      },
+    };
+  }
+
+  private mediaResponse(update: ParsedBotUpdate): BotResponse {
+    return {
+      chatId: update.chatId,
+      text: BOT_MESSAGES.ORDER_MEDIA,
+      ...(update.action.kind === 'callback' ? { callbackAnswer: '' } : {}),
+      keyboard: {
+        inline_keyboard: [
+          [
+            {
+              text: 'Отдельные листы',
+              callback_data: BOT_CALLBACKS.ORDER_MEDIA_SHEETS,
+            },
+            {
+              text: 'Тетрадь клиента',
+              callback_data: BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK,
+            },
+          ],
+        ],
+      },
     };
   }
 

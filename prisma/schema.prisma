@@ -28,19 +28,233 @@ enum TelegramUpdateStatus {
 }
 
 model User {
-  id           String   @id @default(cuid())
-  telegramId   BigInt   @unique @map("telegram_id")
-  username     String?  @db.VarChar(32)
-  firstName    String?  @map("first_name") @db.VarChar(64)
-  lastName     String?  @map("last_name") @db.VarChar(64)
-  languageCode String?  @map("language_code") @db.VarChar(35)
-  role         UserRole @default(CLIENT)
-  isBlocked    Boolean  @default(false) @map("is_blocked")
-  lastSeenAt   DateTime @default(now()) @map("last_seen_at")
-  createdAt    DateTime @default(now()) @map("created_at")
-  updatedAt    DateTime @updatedAt @map("updated_at")
+  id                    String                 @id @default(cuid())
+  telegramId            BigInt                 @unique @map("telegram_id")
+  username              String?                @db.VarChar(32)
+  firstName             String?                @map("first_name") @db.VarChar(64)
+  lastName              String?                @map("last_name") @db.VarChar(64)
+  languageCode          String?                @map("language_code") @db.VarChar(35)
+  role                  UserRole               @default(CLIENT)
+  isBlocked             Boolean                @default(false) @map("is_blocked")
+  lastSeenAt            DateTime               @default(now()) @map("last_seen_at")
+  createdAt             DateTime               @default(now()) @map("created_at")
+  updatedAt             DateTime               @updatedAt @map("updated_at")
+  orders                Order[]
+  botSession            BotSession?
+  orderEvents           OrderEvent[]           @relation("OrderEventActor")
+  telegramNotifications TelegramNotification[]
 
   @@map("users")
+}
+
+enum OrderStatus {
+  CREATED
+  CONFIGURING
+  CANCELLED
+}
+
+enum OrderUrgency {
+  STANDARD
+  EXPRESS
+}
+
+enum OrderMediaType {
+  SEPARATE_SHEETS
+  CLIENT_NOTEBOOK
+}
+
+enum OrderFileType {
+  SOURCE_DOCX
+}
+
+enum OrderFileStatus {
+  PENDING
+  READY
+  QUARANTINED
+  REJECTED
+  DELETED
+  DELETE_FAILED
+}
+
+enum DocumentAnalysisStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum OrderActorKind {
+  USER
+  ADMIN
+  SYSTEM
+}
+
+enum DocumentJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum BotSessionState {
+  IDLE
+  AWAITING_DEADLINE
+  AWAITING_URGENCY
+  AWAITING_MEDIA
+  AWAITING_DOCUMENT
+  UPLOADING_DOCUMENT
+  AWAITING_A3_CONFIRMATION
+  AWAITING_CANCEL_CONFIRMATION
+}
+
+enum TelegramNotificationStatus {
+  PENDING
+  PROCESSING
+  SENT
+  FAILED
+}
+
+model Order {
+  id                       String             @id @default(cuid())
+  publicId                 String             @unique @default(uuid()) @map("public_id") @db.Uuid
+  userId                   String             @map("user_id")
+  user                     User               @relation(fields: [userId], references: [id], onDelete: Restrict)
+  status                   OrderStatus        @default(CREATED)
+  requestedDeadline        DateTime?          @map("requested_deadline")
+  urgency                  OrderUrgency?
+  mediaType                OrderMediaType?    @map("media_type")
+  a3RiskAcceptedAt         DateTime?          @map("a3_risk_accepted_at")
+  a3RiskAcceptedAnalysisId String?            @map("a3_risk_accepted_analysis_id")
+  version                  Int                @default(1)
+  createdAt                DateTime           @default(now()) @map("created_at")
+  updatedAt                DateTime           @updatedAt @map("updated_at")
+  cancelledAt              DateTime?          @map("cancelled_at")
+  files                    OrderFile[]
+  analyses                 DocumentAnalysis[]
+  events                   OrderEvent[]
+  a3RiskAcceptedAnalysis   DocumentAnalysis?  @relation("AcceptedA3Analysis", fields: [a3RiskAcceptedAnalysisId], references: [id], onDelete: SetNull)
+  botSessions              BotSession[]
+
+  @@index([userId])
+  @@map("orders")
+}
+
+model OrderFile {
+  id               String             @id @default(cuid())
+  orderId          String             @map("order_id")
+  order            Order              @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  type             OrderFileType      @default(SOURCE_DOCX)
+  originalName     String             @map("original_name") @db.VarChar(255)
+  declaredMimeType String             @map("declared_mime_type") @db.VarChar(127)
+  detectedMimeType String             @map("detected_mime_type") @db.VarChar(127)
+  sizeBytes        BigInt             @map("size_bytes")
+  sha256           String             @db.Char(64)
+  storageKey       String             @unique @map("storage_key") @db.VarChar(512)
+  status           OrderFileStatus    @default(PENDING)
+  isCurrent        Boolean            @default(true) @map("is_current")
+  deleteAfter      DateTime?          @map("delete_after")
+  createdAt        DateTime           @default(now()) @map("created_at")
+  deletedAt        DateTime?          @map("deleted_at")
+  deleteAttempts   Int                @default(0) @map("delete_attempts")
+  analyses         DocumentAnalysis[]
+
+  @@index([orderId, type])
+  @@map("order_files")
+}
+
+model DocumentAnalysis {
+  id                   String                 @id @default(cuid())
+  orderId              String                 @map("order_id")
+  order                Order                  @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  orderFileId          String                 @map("order_file_id")
+  orderFile            OrderFile              @relation(fields: [orderFileId], references: [id], onDelete: Restrict)
+  version              Int
+  analyzerVersion      String                 @map("analyzer_version") @db.VarChar(64)
+  rendererName         String?                @map("renderer_name") @db.VarChar(64)
+  rendererVersion      String?                @map("renderer_version") @db.VarChar(128)
+  status               DocumentAnalysisStatus @default(PENDING)
+  pageCount            Int?                   @map("page_count")
+  paperSizes           Json?                  @map("paper_sizes")
+  contentSummary       Json?                  @map("content_summary")
+  warnings             Json?
+  failureCode          String?                @map("failure_code") @db.VarChar(64)
+  startedAt            DateTime?              @map("started_at")
+  completedAt          DateTime?              @map("completed_at")
+  createdAt            DateTime               @default(now()) @map("created_at")
+  jobs                 DocumentJob[]
+  telegramNotification TelegramNotification?
+  a3AcceptedByOrders   Order[]                @relation("AcceptedA3Analysis")
+
+  @@unique([orderFileId, version])
+  @@index([orderId, createdAt])
+  @@map("document_analyses")
+}
+
+model TelegramNotification {
+  id                 String                     @id @default(cuid())
+  userId             String                     @map("user_id")
+  user               User                       @relation(fields: [userId], references: [id], onDelete: Restrict)
+  documentAnalysisId String                     @unique @map("document_analysis_id")
+  documentAnalysis   DocumentAnalysis           @relation(fields: [documentAnalysisId], references: [id], onDelete: Restrict)
+  type               String                     @db.VarChar(64)
+  status             TelegramNotificationStatus @default(PENDING)
+  attempts           Int                        @default(0)
+  availableAt        DateTime                   @default(now()) @map("available_at")
+  lockedAt           DateTime?                  @map("locked_at")
+  lastErrorCode      String?                    @map("last_error_code") @db.VarChar(64)
+  createdAt          DateTime                   @default(now()) @map("created_at")
+  updatedAt          DateTime                   @updatedAt @map("updated_at")
+
+  @@index([status, availableAt])
+  @@map("telegram_notifications")
+}
+
+model OrderEvent {
+  id             String         @id @default(cuid())
+  orderId        String         @map("order_id")
+  order          Order          @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  type           String         @db.VarChar(64)
+  actorKind      OrderActorKind @map("actor_kind")
+  actorUserId    String?        @map("actor_user_id")
+  actorUser      User?          @relation("OrderEventActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+  idempotencyKey String?        @unique @map("idempotency_key") @db.VarChar(191)
+  metadata       Json
+  createdAt      DateTime       @default(now()) @map("created_at")
+
+  @@index([orderId, createdAt])
+  @@map("order_events")
+}
+
+model DocumentJob {
+  id             String            @id @default(cuid())
+  analysisId     String            @map("analysis_id")
+  analysis       DocumentAnalysis  @relation(fields: [analysisId], references: [id], onDelete: Restrict)
+  status         DocumentJobStatus @default(PENDING)
+  idempotencyKey String            @unique @map("idempotency_key") @db.VarChar(191)
+  attempts       Int               @default(0)
+  availableAt    DateTime          @default(now()) @map("available_at")
+  lockedAt       DateTime?         @map("locked_at")
+  lastErrorCode  String?           @map("last_error_code") @db.VarChar(64)
+  createdAt      DateTime          @default(now()) @map("created_at")
+  updatedAt      DateTime          @updatedAt @map("updated_at")
+
+  @@index([status, availableAt])
+  @@map("document_jobs")
+}
+
+model BotSession {
+  userId      String           @id @map("user_id")
+  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  state       BotSessionState  @default(IDLE)
+  orderId     String?          @map("order_id")
+  order       Order?           @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  returnState BotSessionState? @map("return_state")
+  expiresAt   DateTime         @map("expires_at")
+  version     Int              @default(1)
+  updatedAt   DateTime         @updatedAt @map("updated_at")
+
+  @@index([expiresAt])
+  @@map("bot_sessions")
 }
 
 model ProcessedTelegramUpdate {

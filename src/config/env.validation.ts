@@ -2,14 +2,41 @@ import {
   LOG_LEVEL_VALUES,
   NODE_ENV_VALUES,
   TELEGRAM_TRANSPORT_VALUES,
+  STORAGE_PROVIDER_VALUES,
   type EnvironmentVariables,
   type LogLevel,
   type NodeEnvironment,
   type TelegramTransport,
+  type StorageProvider,
 } from './app.config.js';
 
 const DEFAULT_HOST = '0.0.0.0';
 const DEFAULT_PORT = 3000;
+
+function readInteger(
+  name: string,
+  value: unknown,
+  defaultValue: number,
+  minimum: number,
+  maximum: number,
+): number {
+  const normalized = value ?? defaultValue;
+  if (
+    (typeof normalized !== 'string' && typeof normalized !== 'number') ||
+    !/^\d+$/.test(`${normalized}`)
+  ) {
+    throw new Error(
+      `${name} must be an integer between ${minimum} and ${maximum}`,
+    );
+  }
+  const result = Number(normalized);
+  if (!Number.isSafeInteger(result) || result < minimum || result > maximum) {
+    throw new Error(
+      `${name} must be an integer between ${minimum} and ${maximum}`,
+    );
+  }
+  return result;
+}
 
 function readEnum<T extends string>(
   name: string,
@@ -198,6 +225,19 @@ export function validateEnvironment(
   const telegramWebhookSecret = readWebhookSecret(
     values.TELEGRAM_WEBHOOK_SECRET,
   );
+  const storageProvider = readEnum<StorageProvider>(
+    'STORAGE_PROVIDER',
+    values.STORAGE_PROVIDER,
+    STORAGE_PROVIDER_VALUES,
+    'memory',
+  );
+  const storageBucket = readOptionalString(values.STORAGE_BUCKET);
+  const storageRegion = readOptionalString(values.STORAGE_REGION);
+  const storageEndpoint = readOptionalString(values.STORAGE_ENDPOINT);
+  const storageAccessKeyId = readOptionalString(values.STORAGE_ACCESS_KEY_ID);
+  const storageSecretAccessKey = readOptionalString(
+    values.STORAGE_SECRET_ACCESS_KEY,
+  );
 
   if (telegramEnabled && telegramBotToken === undefined) {
     throw new Error('TELEGRAM_BOT_TOKEN is required when Telegram is enabled');
@@ -213,6 +253,26 @@ export function validateEnvironment(
     telegramTransport !== 'webhook'
   ) {
     throw new Error('Production Telegram transport must be webhook');
+  }
+
+  if (nodeEnvironment === 'production' && storageProvider !== 's3') {
+    throw new Error('Production storage provider must be s3');
+  }
+
+  if (
+    storageProvider === 's3' &&
+    (storageBucket === undefined || storageRegion === undefined)
+  ) {
+    throw new Error('STORAGE_BUCKET and STORAGE_REGION are required for s3');
+  }
+
+  if (
+    (storageAccessKeyId === undefined) !==
+    (storageSecretAccessKey === undefined)
+  ) {
+    throw new Error(
+      'S3 static access key credentials must be configured together',
+    );
   }
 
   if (
@@ -242,5 +302,47 @@ export function validateEnvironment(
     TELEGRAM_TRANSPORT: telegramTransport,
     TELEGRAM_WEBHOOK_URL: telegramWebhookUrl,
     TELEGRAM_WEBHOOK_SECRET: telegramWebhookSecret,
+    DOCUMENT_MAX_SIZE_BYTES: readInteger(
+      'DOCUMENT_MAX_SIZE_BYTES',
+      values.DOCUMENT_MAX_SIZE_BYTES,
+      20_000_000,
+      1_024,
+      50_000_000,
+    ),
+    DOCUMENT_MAX_ZIP_ENTRIES: readInteger(
+      'DOCUMENT_MAX_ZIP_ENTRIES',
+      values.DOCUMENT_MAX_ZIP_ENTRIES,
+      2_000,
+      10,
+      10_000,
+    ),
+    DOCUMENT_MAX_UNCOMPRESSED_BYTES: readInteger(
+      'DOCUMENT_MAX_UNCOMPRESSED_BYTES',
+      values.DOCUMENT_MAX_UNCOMPRESSED_BYTES,
+      100_000_000,
+      1_024,
+      500_000_000,
+    ),
+    DOCUMENT_MAX_COMPRESSION_RATIO: readInteger(
+      'DOCUMENT_MAX_COMPRESSION_RATIO',
+      values.DOCUMENT_MAX_COMPRESSION_RATIO,
+      100,
+      1,
+      1_000,
+    ),
+    STORAGE_PROVIDER: storageProvider,
+    STORAGE_BUCKET: storageBucket,
+    STORAGE_REGION: storageRegion,
+    STORAGE_ENDPOINT: storageEndpoint,
+    STORAGE_ACCESS_KEY_ID: storageAccessKeyId,
+    STORAGE_SECRET_ACCESS_KEY: storageSecretAccessKey,
+    LIBREOFFICE_PATH: readOptionalString(values.LIBREOFFICE_PATH) ?? 'soffice',
+    LIBREOFFICE_TIMEOUT_MS: readInteger(
+      'LIBREOFFICE_TIMEOUT_MS',
+      values.LIBREOFFICE_TIMEOUT_MS,
+      90_000,
+      1_000,
+      600_000,
+    ),
   };
 }

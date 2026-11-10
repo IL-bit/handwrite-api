@@ -46,6 +46,8 @@ Archive ─> Orders, Payments, Compiler, Storage
 
 На этапе 2 реализованы только `UsersModule` и `BotModule`. `BotModule` использует публичный `UsersService`, но не выполняет Prisma-запросы пользователя. Техническая идемпотентность Telegram updates находится внутри `BotModule`, так как относится к входному transport. `NotificationsModule` не создан: единственный исходящий канал пока не создаёт дублирования.
 
+На этапе 3 реализованы `OrdersModule`, `DocumentProcessingModule` и `StorageModule`. Публичный `OrdersService` создаёт, настраивает и отменяет принадлежащий пользователю draft, а согласие A3 связывает с текущим analysis. `DocumentProcessingService` принимает ограниченный поток DOCX; PostgreSQL-backed worker выполняет анализ и очистку. `StorageModule` экспортирует потоковый контракт, S3-compatible production adapter и memory fake.
+
 ## Модули последующих этапов
 
 | Модуль | Условие начала реализации |

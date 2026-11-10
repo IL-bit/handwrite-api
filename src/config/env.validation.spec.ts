@@ -19,6 +19,18 @@ describe('validateEnvironment', () => {
       TELEGRAM_TRANSPORT: 'polling',
       TELEGRAM_WEBHOOK_URL: undefined,
       TELEGRAM_WEBHOOK_SECRET: undefined,
+      DOCUMENT_MAX_SIZE_BYTES: 20_000_000,
+      DOCUMENT_MAX_ZIP_ENTRIES: 2_000,
+      DOCUMENT_MAX_UNCOMPRESSED_BYTES: 100_000_000,
+      DOCUMENT_MAX_COMPRESSION_RATIO: 100,
+      STORAGE_PROVIDER: 'memory',
+      STORAGE_BUCKET: undefined,
+      STORAGE_REGION: undefined,
+      STORAGE_ENDPOINT: undefined,
+      STORAGE_ACCESS_KEY_ID: undefined,
+      STORAGE_SECRET_ACCESS_KEY: undefined,
+      LIBREOFFICE_PATH: 'soffice',
+      LIBREOFFICE_TIMEOUT_MS: 90_000,
     });
   });
 
@@ -33,6 +45,9 @@ describe('validateEnvironment', () => {
         TELEGRAM_TRANSPORT: 'webhook',
         TELEGRAM_WEBHOOK_URL: 'https://example.com/telegram/webhook',
         TELEGRAM_WEBHOOK_SECRET: 'a_secure_random_webhook_secret_1234',
+        STORAGE_PROVIDER: 's3',
+        STORAGE_BUCKET: 'handwrite-private',
+        STORAGE_REGION: 'us-east-1',
       }),
     ).toEqual(
       expect.objectContaining({

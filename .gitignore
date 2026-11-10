@@ -8,6 +8,10 @@ coverage/
 src/generated/
 *.log
 *.tsbuildinfo
+*.docx
+*.pdf
+tmp/
+temp/
 .DS_Store
 .idea/
 .vscode/

@@ -2,11 +2,14 @@ import {
   Injectable,
   OnApplicationBootstrap,
   OnApplicationShutdown,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import { Telegraf } from 'telegraf';
 import type { EnvironmentVariables } from '../../config/app.config.js';
+import { TelegramNotificationStatus } from '../../generated/prisma/enums.js';
+import { PrismaService } from '../../database/prisma.service.js';
 import { BOT_MESSAGES } from './bot.constants.js';
 import { BotService, type BotResponse } from './bot.service.js';
 
@@ -75,12 +78,14 @@ export class TelegramTransport
   private readonly transport: 'polling' | 'webhook';
   private readonly bot?: Telegraf;
   private pollingStarted = false;
+  private notificationTimer?: NodeJS.Timeout;
 
   constructor(
     config: ConfigService<EnvironmentVariables, true>,
     private readonly botService: BotService,
     @InjectPinoLogger(TelegramTransport.name)
     private readonly logger: PinoLogger,
+    @Optional() private readonly prisma?: PrismaService,
   ) {
     this.enabled = config.get('TELEGRAM_ENABLED', { infer: true });
     this.transport = config.get('TELEGRAM_TRANSPORT', { infer: true });
@@ -104,29 +109,31 @@ export class TelegramTransport
   }
 
   async onApplicationBootstrap(): Promise<void> {
-    if (
-      !this.enabled ||
-      this.transport !== 'polling' ||
-      this.bot === undefined
-    ) {
-      return;
+    if (!this.enabled || this.bot === undefined) return;
+    if (this.transport === 'polling') {
+      await this.bot.launch({
+        allowedUpdates: ['message', 'callback_query'],
+        dropPendingUpdates: false,
+      });
+      this.pollingStarted = true;
+      this.logger.info({ transport: 'polling' }, 'Telegram transport started');
     }
-
-    await this.bot.launch({
-      allowedUpdates: ['message', 'callback_query'],
-      dropPendingUpdates: false,
-    });
-    this.pollingStarted = true;
-    this.logger.info({ transport: 'polling' }, 'Telegram transport started');
+    this.notificationTimer = setInterval(
+      () => void this.runNotificationDelivery(),
+      2_000,
+    );
+    this.notificationTimer.unref();
+    void this.runNotificationDelivery();
   }
 
   onApplicationShutdown(signal?: string): void {
-    if (!this.pollingStarted || this.bot === undefined) {
-      return;
+    if (this.notificationTimer !== undefined) {
+      clearInterval(this.notificationTimer);
     }
-
-    this.bot.stop(signal ?? 'application shutdown');
-    this.pollingStarted = false;
+    if (this.pollingStarted && this.bot !== undefined) {
+      this.bot.stop(signal ?? 'application shutdown');
+      this.pollingStarted = false;
+    }
   }
 
   isWebhookEnabled(): boolean {
@@ -216,6 +223,88 @@ export class TelegramTransport
           errorCode: 'TELEGRAM_ERROR_RESPONSE_FAILED',
         },
         'Telegram error response delivery failed',
+      );
+    }
+  }
+
+  private async deliverPendingNotification(): Promise<void> {
+    if (this.bot === undefined || this.prisma === undefined) return;
+    const staleBefore = new Date(Date.now() - 5 * 60 * 1_000);
+    const notification = await this.prisma.telegramNotification.findFirst({
+      where: {
+        attempts: { lt: 5 },
+        availableAt: { lte: new Date() },
+        OR: [
+          { status: TelegramNotificationStatus.PENDING },
+          {
+            status: TelegramNotificationStatus.PROCESSING,
+            lockedAt: { lt: staleBefore },
+          },
+        ],
+      },
+      orderBy: { createdAt: 'asc' },
+      include: { user: { select: { telegramId: true } } },
+    });
+    if (notification === null) return;
+    const claimed = await this.prisma.telegramNotification.updateMany({
+      where: {
+        id: notification.id,
+        attempts: notification.attempts,
+        OR: [
+          { status: TelegramNotificationStatus.PENDING },
+          {
+            status: TelegramNotificationStatus.PROCESSING,
+            lockedAt: { lt: staleBefore },
+          },
+        ],
+      },
+      data: {
+        status: TelegramNotificationStatus.PROCESSING,
+        attempts: { increment: 1 },
+        lockedAt: new Date(),
+        lastErrorCode: null,
+      },
+    });
+    if (claimed.count !== 1) return;
+    try {
+      const text =
+        notification.type === 'DOCUMENT_ANALYSIS_COMPLETED'
+          ? 'Анализ DOCX завершён. Откройте заказ, чтобы посмотреть сводку.'
+          : 'DOCX не удалось достоверно проанализировать. Откройте заказ и замените файл.';
+      await this.bot.telegram.sendMessage(
+        notification.user.telegramId.toString(),
+        text,
+      );
+      await this.prisma.telegramNotification.update({
+        where: { id: notification.id },
+        data: {
+          status: TelegramNotificationStatus.SENT,
+          lockedAt: null,
+        },
+      });
+    } catch {
+      const exhausted = notification.attempts + 1 >= 5;
+      await this.prisma.telegramNotification.update({
+        where: { id: notification.id },
+        data: {
+          status: exhausted
+            ? TelegramNotificationStatus.FAILED
+            : TelegramNotificationStatus.PENDING,
+          lockedAt: null,
+          lastErrorCode: 'TELEGRAM_NOTIFICATION_SEND_FAILED',
+          availableAt: new Date(Date.now() + 30_000),
+        },
+      });
+    }
+  }
+
+  private async runNotificationDelivery(): Promise<void> {
+    try {
+      await this.deliverPendingNotification();
+    } catch {
+      this.logger.warn(
+        { errorCode: 'TELEGRAM_NOTIFICATION_WORKER_FAILED' },
+        'Telegram notification worker failed',
       );
     }
   }

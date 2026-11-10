@@ -1,0 +1,96 @@
+import { Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  NotFound,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
+import { Readable } from 'node:stream';
+import type { EnvironmentVariables } from '../../../config/app.config.js';
+import type { StoragePort, StoredObjectStat } from '../storage.port.js';
+
+@Injectable()
+export class S3StorageAdapter implements StoragePort {
+  private readonly client: S3Client;
+  private readonly bucket?: string;
+
+  constructor(config: ConfigService<EnvironmentVariables, true>) {
+    const region = config.get('STORAGE_REGION', { infer: true });
+    const bucket = config.get('STORAGE_BUCKET', { infer: true });
+    this.bucket = bucket;
+    const accessKeyId = config.get('STORAGE_ACCESS_KEY_ID', { infer: true });
+    const secretAccessKey = config.get('STORAGE_SECRET_ACCESS_KEY', {
+      infer: true,
+    });
+    this.client = new S3Client({
+      region: region ?? 'us-east-1',
+      endpoint: config.get('STORAGE_ENDPOINT', { infer: true }),
+      forcePathStyle:
+        config.get('STORAGE_ENDPOINT', { infer: true }) !== undefined,
+      ...(accessKeyId !== undefined && secretAccessKey !== undefined
+        ? { credentials: { accessKeyId, secretAccessKey } }
+        : {}),
+    });
+  }
+
+  async put(
+    stream: Readable,
+    key: string,
+    contentType: string,
+    expectedSize?: number,
+  ): Promise<void> {
+    const bucket = this.requireBucket();
+    await this.client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: stream,
+        ContentType: contentType,
+        ContentLength: expectedSize,
+      }),
+    );
+  }
+
+  async openReadStream(key: string): Promise<Readable> {
+    const bucket = this.requireBucket();
+    const result = await this.client.send(
+      new GetObjectCommand({ Bucket: bucket, Key: key }),
+    );
+    if (result.Body === undefined) throw new Error('STORAGE_OBJECT_NOT_FOUND');
+    return result.Body as Readable;
+  }
+
+  async stat(key: string): Promise<StoredObjectStat | null> {
+    const bucket = this.requireBucket();
+    try {
+      const result = await this.client.send(
+        new HeadObjectCommand({ Bucket: bucket, Key: key }),
+      );
+      return {
+        size: result.ContentLength ?? 0,
+        ...(result.ContentType === undefined
+          ? {}
+          : { contentType: result.ContentType }),
+      };
+    } catch (error) {
+      if (error instanceof NotFound) return null;
+      throw error;
+    }
+  }
+
+  async delete(key: string): Promise<void> {
+    const bucket = this.requireBucket();
+    await this.client.send(
+      new DeleteObjectCommand({ Bucket: bucket, Key: key }),
+    );
+  }
+
+  private requireBucket(): string {
+    if (this.bucket === undefined)
+      throw new Error('S3 storage is not configured');
+    return this.bucket;
+  }
+}

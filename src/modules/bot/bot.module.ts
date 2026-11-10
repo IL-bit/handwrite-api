@@ -5,11 +5,24 @@ import { BotController } from './bot.controller.js';
 import { BotService } from './bot.service.js';
 import { TelegramAdminGuard } from './guards/telegram-admin.guard.js';
 import { TelegramTransport } from './telegram.transport.js';
+import { OrdersModule } from '../orders/orders.module.js';
+import { DocumentProcessingModule } from '../document-processing/document-processing.module.js';
+import { TelegramFileClient } from './telegram-file.client.js';
 
 @Module({
-  imports: [DatabaseModule, UsersModule],
+  imports: [
+    DatabaseModule,
+    UsersModule,
+    OrdersModule,
+    DocumentProcessingModule,
+  ],
   controllers: [BotController],
-  providers: [BotService, TelegramAdminGuard, TelegramTransport],
+  providers: [
+    BotService,
+    TelegramAdminGuard,
+    TelegramTransport,
+    TelegramFileClient,
+  ],
   exports: [BotService],
 })
 export class BotModule {}

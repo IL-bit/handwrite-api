@@ -9,10 +9,12 @@ export const LOG_LEVEL_VALUES = [
   'silent',
 ] as const;
 export const TELEGRAM_TRANSPORT_VALUES = ['polling', 'webhook'] as const;
+export const STORAGE_PROVIDER_VALUES = ['memory', 's3'] as const;
 
 export type NodeEnvironment = (typeof NODE_ENV_VALUES)[number];
 export type LogLevel = (typeof LOG_LEVEL_VALUES)[number];
 export type TelegramTransport = (typeof TELEGRAM_TRANSPORT_VALUES)[number];
+export type StorageProvider = (typeof STORAGE_PROVIDER_VALUES)[number];
 
 export interface EnvironmentVariables {
   NODE_ENV: NodeEnvironment;
@@ -26,6 +28,18 @@ export interface EnvironmentVariables {
   TELEGRAM_TRANSPORT: TelegramTransport;
   TELEGRAM_WEBHOOK_URL?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
+  DOCUMENT_MAX_SIZE_BYTES: number;
+  DOCUMENT_MAX_ZIP_ENTRIES: number;
+  DOCUMENT_MAX_UNCOMPRESSED_BYTES: number;
+  DOCUMENT_MAX_COMPRESSION_RATIO: number;
+  STORAGE_PROVIDER: StorageProvider;
+  STORAGE_BUCKET?: string;
+  STORAGE_REGION?: string;
+  STORAGE_ENDPOINT?: string;
+  STORAGE_ACCESS_KEY_ID?: string;
+  STORAGE_SECRET_ACCESS_KEY?: string;
+  LIBREOFFICE_PATH: string;
+  LIBREOFFICE_TIMEOUT_MS: number;
 }
 
 export const LOGGER_REDACT_PATHS = [
@@ -37,6 +51,10 @@ export const LOGGER_REDACT_PATHS = [
   'TELEGRAM_BOT_TOKEN',
   'TELEGRAM_WEBHOOK_SECRET',
   'telegramWebhookSecret',
+  'STORAGE_ACCESS_KEY_ID',
+  'STORAGE_SECRET_ACCESS_KEY',
+  'storageAccessKeyId',
+  'storageSecretAccessKey',
   'accessToken',
   'refreshToken',
   'DATABASE_URL',

@@ -10,19 +10,31 @@
 
 ## Переменные
 
-| Переменная                |         Обязательна | Значение по умолчанию | Назначение                                                        |
-| ------------------------- | ------------------: | --------------------- | ----------------------------------------------------------------- |
-| `NODE_ENV`                |                 нет | `development`         | `development`, `test` или `production`                            |
-| `HOST`                    |                 нет | `0.0.0.0`             | Адрес, на котором слушает HTTP server                             |
-| `PORT`                    |                 нет | `3000`                | Целое число от 1 до 65535                                         |
-| `DATABASE_URL`            |                  да | —                     | PostgreSQL connection URL                                         |
-| `LOG_LEVEL`               |                 нет | `info`                | `fatal`, `error`, `warn`, `info`, `debug`, `trace` или `silent`   |
-| `TELEGRAM_ENABLED`        |                 нет | `false`               | Явно включает Telegram transport                                  |
-| `TELEGRAM_BOT_TOKEN`      | при включённом боте | —                     | Token из BotFather; не логируется и не хранится в Git             |
-| `TELEGRAM_ADMIN_ID`       | при включённом боте | —                     | Положительный Telegram user ID первоначального администратора     |
-| `TELEGRAM_TRANSPORT`      |                 нет | `polling`             | `polling` для development или `webhook` для production            |
-| `TELEGRAM_WEBHOOK_URL`    |         для webhook | —                     | Полный публичный HTTPS URL `/telegram/webhook`                    |
-| `TELEGRAM_WEBHOOK_SECRET` |         для webhook | —                     | Случайная строка 32–256 символов из `A-Z`, `a-z`, `0-9`, `_`, `-` |
+| Переменная                        |         Обязательна | Значение по умолчанию | Назначение                                                        |
+| --------------------------------- | ------------------: | --------------------- | ----------------------------------------------------------------- |
+| `NODE_ENV`                        |                 нет | `development`         | `development`, `test` или `production`                            |
+| `HOST`                            |                 нет | `0.0.0.0`             | Адрес, на котором слушает HTTP server                             |
+| `PORT`                            |                 нет | `3000`                | Целое число от 1 до 65535                                         |
+| `DATABASE_URL`                    |                  да | —                     | PostgreSQL connection URL                                         |
+| `LOG_LEVEL`                       |                 нет | `info`                | `fatal`, `error`, `warn`, `info`, `debug`, `trace` или `silent`   |
+| `TELEGRAM_ENABLED`                |                 нет | `false`               | Явно включает Telegram transport                                  |
+| `TELEGRAM_BOT_TOKEN`              | при включённом боте | —                     | Token из BotFather; не логируется и не хранится в Git             |
+| `TELEGRAM_ADMIN_ID`               | при включённом боте | —                     | Положительный Telegram user ID первоначального администратора     |
+| `TELEGRAM_TRANSPORT`              |                 нет | `polling`             | `polling` для development или `webhook` для production            |
+| `TELEGRAM_WEBHOOK_URL`            |         для webhook | —                     | Полный публичный HTTPS URL `/telegram/webhook`                    |
+| `TELEGRAM_WEBHOOK_SECRET`         |         для webhook | —                     | Случайная строка 32–256 символов из `A-Z`, `a-z`, `0-9`, `_`, `-` |
+| `DOCUMENT_MAX_SIZE_BYTES`         |                 нет | `20000000`            | Максимальный размер DOCX (1 KiB–50 MB)                            |
+| `DOCUMENT_MAX_ZIP_ENTRIES`        |                 нет | `2000`                | Максимум ZIP entries                                              |
+| `DOCUMENT_MAX_UNCOMPRESSED_BYTES` |                 нет | `100000000`           | Максимальный распакованный размер                                 |
+| `DOCUMENT_MAX_COMPRESSION_RATIO`  |                 нет | `100`                 | Максимальная степень сжатия entry                                 |
+| `STORAGE_PROVIDER`                |      production: да | `memory`              | `memory` для dev/test, `s3` для production                        |
+| `STORAGE_BUCKET`                  |            для `s3` | —                     | Приватный bucket                                                  |
+| `STORAGE_REGION`                  |            для `s3` | —                     | Регион S3-compatible provider                                     |
+| `STORAGE_ENDPOINT`                |                 нет | AWS endpoint          | Endpoint альтернативного provider                                 |
+| `STORAGE_ACCESS_KEY_ID`           |                 нет | credential chain      | Static access key; только вместе с secret                         |
+| `STORAGE_SECRET_ACCESS_KEY`       |                 нет | credential chain      | Static secret; скрывается в логах                                 |
+| `LIBREOFFICE_PATH`                |                 нет | `soffice`             | Путь к LibreOffice CLI                                            |
+| `LIBREOFFICE_TIMEOUT_MS`          |                 нет | `90000`               | Timeout renderer process                                          |
 
 Конфигурация валидируется до запуска приложения. Ошибочные значения останавливают запуск без вывода содержимого `DATABASE_URL`. `.env` игнорируется Git; `.env.example` содержит только placeholders.
 
@@ -60,3 +72,5 @@ Pino пишет структурированные JSON-логи. `x-request-id`
 - Healthcheck path: `/health`
 
 Миграции должны выполняться pre-deploy командой до запуска новой версии. Секреты задаются только в Railway variables и не добавляются в репозиторий или build logs.
+
+Для этапа 3 production обязан использовать `STORAGE_PROVIDER=s3`; memory adapter при `NODE_ENV=production` отклоняется. До deploy нужно проверить LibreOffice и шрифты в Railway image. При отсутствии `soffice` analysis получает `RENDERER_UNAVAILABLE`, приблизительный page count не подставляется.

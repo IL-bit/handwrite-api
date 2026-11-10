@@ -21,6 +21,7 @@
 - [Roadmap](development/roadmap.md)
 - [Задание на этап 1](development/stage-1-foundation.md)
 - [Задание на этап 2](development/stage-2-users-telegram.md)
+- [Задание на этап 3](development/stage-3-orders-docx.md)
 - [Статус реализации](development/implementation-status.md)
 - [Окружение](development/environment.md)
 - [Стратегия тестирования](development/testing.md)
