@@ -115,6 +115,13 @@ PricingConfiguration 1---* PricingConfigurationVersion
 - `ProductionRun` и `ProductionOperation` сохраняют ручной checklist, actor, последовательность и failure history. Partial unique index не допускает два active run одного job.
 - `OrderStatus` расширен состояниями `QUEUED`, `IN_PRODUCTION`, `READY`; terminal delivery status остаётся следующим этапом.
 
+## Реализация этапа 8
+
+- `Archive` версионируется по `(orderId, version)` и хранит source snapshot/checksum, ZIP metadata, первый подтверждённый download и неизменяемый `deleteAfter`. `ArchiveDownload` отделяет начало/завершение stream от явного confirmation; `ArchiveJob` обеспечивает retry generation/delete.
+- `Delivery` уникален по `(orderId, type)` и snapshot-ит `completionPolicy`/версию правила. `DeliveryProposal` append-only по sequence; accepted proposal хранится отдельной ссылкой. `DeliveryJob` привязан к proposal version, поэтому late expiry/reminder не меняет новое предложение.
+- `ProductionJob.mediaAvailable/mediaHoldReason` является явным hold тетради клиента. NC может быть подготовлен, но `READY_TO_PRINT` разрешается только после подтверждённого intake.
+- `OrderStatus.COMPLETED` достигается один раз после admin handover и, для текущей policy, client receipt confirmation. Restrictive foreign keys сохраняют archive/delivery/audit history.
+
 ## Транзакционные границы
 
 В одной транзакции выполняются: переход состояния агрегата, append `OrderEvent` и запись `OutboxMessage`/`Job`. Подтверждение платежа блокирует или условно обновляет invoice/payment rows и не допускает повторного зачисления. Внешний storage и Telegram вызываются после commit через jobs.

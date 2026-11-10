@@ -7,6 +7,8 @@ export function createAdminMenu(): BotInlineKeyboard {
       [{ text: 'Прайс', callback_data: BOT_CALLBACKS.ADMIN_PRICING }],
       [{ text: 'Compiler', callback_data: BOT_CALLBACKS.ADMIN_COMPILER }],
       [{ text: 'Производство', callback_data: BOT_CALLBACKS.ADMIN_PRODUCTION }],
+      [{ text: 'Архивы', callback_data: BOT_CALLBACKS.ADMIN_ARCHIVE }],
+      [{ text: 'Выдача', callback_data: BOT_CALLBACKS.ADMIN_DELIVERY }],
       [{ text: 'Главное меню', callback_data: BOT_CALLBACKS.ADMIN_BACK }],
     ],
   };

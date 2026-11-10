@@ -63,6 +63,38 @@ export class S3StorageAdapter implements StoragePort {
     return result.Body as Readable;
   }
 
+  async readRange(key: string, start: number, length: number): Promise<Buffer> {
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(length) ||
+      start < 0 ||
+      length < 0
+    ) {
+      throw new Error('STORAGE_INVALID_RANGE');
+    }
+    if (length === 0) return Buffer.alloc(0);
+    const result = await this.client.send(
+      new GetObjectCommand({
+        Bucket: this.requireBucket(),
+        Key: key,
+        Range: `bytes=${start}-${start + length - 1}`,
+      }),
+    );
+    if (result.Body === undefined) throw new Error('STORAGE_OBJECT_NOT_FOUND');
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of result.Body as Readable) {
+      const buffer = Buffer.isBuffer(chunk)
+        ? chunk
+        : Buffer.from(chunk as Uint8Array);
+      size += buffer.length;
+      if (size > length) throw new Error('STORAGE_INVALID_RANGE_RESPONSE');
+      chunks.push(buffer);
+    }
+    if (size !== length) throw new Error('STORAGE_INVALID_RANGE_RESPONSE');
+    return Buffer.concat(chunks, size);
+  }
+
   async stat(key: string): Promise<StoredObjectStat | null> {
     const bucket = this.requireBucket();
     try {

@@ -77,7 +77,8 @@ export class ProductionRunService {
             job.status !== ProductionJobStatus.READY_TO_PRINT ||
             job.plotterProfileChecksum === null ||
             job.order.paymentHold ||
-            job.artifacts.length === 0
+            job.artifacts.length === 0 ||
+            !job.mediaAvailable
           ) {
             throw new ConflictException('Validated NC artifacts are required');
           }
@@ -387,6 +388,18 @@ export class ProductionRunService {
             status: OrderStatus.IN_PRODUCTION,
           },
           data: { status: OrderStatus.READY, version: { increment: 1 } },
+        });
+        await transaction.outboxMessage.create({
+          data: {
+            eventType: 'delivery.ready.v1',
+            aggregateType: 'Order',
+            aggregateId: run.productionJob.orderId,
+            idempotencyKey: `outbox:delivery:${run.productionJob.orderId}:ready`,
+            payload: {
+              orderId: run.productionJob.orderId,
+              completedAt: completedAt.toISOString(),
+            },
+          },
         });
       }
       await transaction.orderEvent.create({

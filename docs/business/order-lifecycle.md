@@ -50,6 +50,12 @@ CREATED
 
 `payment.confirmed.v1` создаёт initial job только для `PAID` без hold и переводит заказ в `QUEUED`. Полный operator checklist и старт единственного active run дают `IN_PRODUCTION`. Только completed operations и все mandatory jobs в `FINISHED` дают `READY`. Compile failure не отменяет заказ; reprint всегда является новым job и сохраняет предыдущую историю.
 
+## Реализация archive/delivery переходов
+
+`READY` запускает независимые durable flows архива и финальной выдачи. Создание ZIP или принятие proposal не меняют статус заказа. Admin handover фиксирует физическую передачу; при versioned policy `ADMIN_AND_CLIENT` только последующее подтверждение владельца заказа атомарно создаёт `ORDER_COMPLETED` и переводит `READY -> COMPLETED`. Повторные callbacks не создают второе событие.
+
+Для `CLIENT_NOTEBOOK` initial production job создаётся с явным media hold. Отдельная intake Delivery снимает hold один раз; финальная Delivery не заменяет историю предварительной передачи носителя.
+
 ## Ограничения этапа 5
 
 Пока invoice остаётся `DRAFT`, заказ можно вернуть к конфигурации: quote supersede-ится, draft отменяется. После `ISSUED` изменение заказа запрещено, чтобы не расходились входные данные и immutable snapshot; смена payment method выполняется replacement invoice. Для surcharge заказ остаётся `PAID` с `paymentHold=true`; hold снимается только после оплаты всех pricing adjustments. Production consumer игнорирует payment events, пока этот hold не снят.

@@ -52,9 +52,25 @@ export class ProductionApplicationService {
                   ? ProductionServiceClass.EXPRESS
                   : ProductionServiceClass.STANDARD,
               paymentHold: false,
+              mediaAvailable: order.mediaType !== 'CLIENT_NOTEBOOK',
+              mediaHoldReason:
+                order.mediaType === 'CLIENT_NOTEBOOK'
+                  ? 'CLIENT_NOTEBOOK_INTAKE_REQUIRED'
+                  : null,
               idempotencyKey,
             },
           });
+          if (order.mediaType === 'CLIENT_NOTEBOOK') {
+            await transaction.outboxMessage.create({
+              data: {
+                eventType: 'delivery.notebook-intake-required.v1',
+                aggregateType: 'Order',
+                aggregateId: order.id,
+                idempotencyKey: `outbox:delivery:notebook-intake:${order.id}`,
+                payload: { orderId: order.id },
+              },
+            });
+          }
           await transaction.order.update({
             where: { id: orderId },
             data: { status: OrderStatus.QUEUED, version: { increment: 1 } },

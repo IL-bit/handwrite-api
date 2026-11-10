@@ -12,6 +12,8 @@ import { PricingModule } from '../pricing/pricing.module.js';
 import { CatalogModule } from '../catalog/catalog.module.js';
 import { CompilerModule } from '../compiler/compiler.module.js';
 import { ProductionModule } from '../production/production.module.js';
+import { ArchiveModule } from '../archive/archive.module.js';
+import { DeliveryModule } from '../delivery/delivery.module.js';
 
 @Module({
   imports: [
@@ -23,6 +25,8 @@ import { ProductionModule } from '../production/production.module.js';
     CatalogModule,
     CompilerModule,
     ProductionModule,
+    ArchiveModule,
+    DeliveryModule,
   ],
   controllers: [BotController],
   providers: [

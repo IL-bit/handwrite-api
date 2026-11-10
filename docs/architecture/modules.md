@@ -56,6 +56,8 @@ Archive ─> Orders, Payments, Compiler, Storage
 
 На этапе 7 добавлен `ProductionModule`. Он получает `payment.confirmed.v1`, идемпотентно создаёт initial job, вычисляет объяснимую очередь, хранит versioned plotter profiles, публикует immutable NC/manifest через существующий `StoragePort` и ведёт ручные run/operation transitions. Geometry остаётся в `CompilerModule`; Telegram показывает read-only очередь и вызывает только публичные production services. `PlotterGatewayModule` не создан.
 
+На этапе 8 добавлены `ArchiveModule` и `DeliveryModule`. Archive собирает final ZIP только из immutable snapshot завершённого production, проверяет streams/checksums, владеет версиями, download attempts и retention jobs, но не удаляет source artifacts. Delivery владеет историей предложений, notebook intake/custody и подтверждениями передачи; финальный переход `READY -> COMPLETED` выполняется транзакционно только по зафиксированной completion policy. Оба модуля переиспользуют Database/Storage/outbox и не вводят отдельную jobs-инфраструктуру.
+
 ## Модули последующих этапов
 
 | Модуль | Условие начала реализации |

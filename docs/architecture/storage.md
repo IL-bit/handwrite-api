@@ -13,7 +13,7 @@ orders/{order-id}/source/{file-id}.docx
 orders/{order-id}/payments/{file-id}.pdf
 orders/{order-id}/production/{job-id}/nc/page-001/{tool}.nc
 orders/{order-id}/production/{job-id}/manifest.json
-orders/{order-id}/archives/{archive-id}.zip
+archives/{order-id}/v{version}-{archive-id}.zip
 handwritings/{owner-id}/{profile-id}/{asset-id}
 ```
 
@@ -45,6 +45,14 @@ handwritings/{owner-id}/{profile-id}/{asset-id}
 - Individual handwriting: постоянный пользовательский asset, не связан с cleanup заказа.
 
 Archive является производным файлом. Первичные metadata, финансовый журнал и checksums остаются после его удаления.
+
+## Archive этапа 8
+
+`ArchiveModule` передаёт разрешённые source streams напрямую в `yazl`, а ZIP stream — в существующий private `StoragePort`; весь архив и исходники не буферизуются. Каждый source сверяется по size/SHA-256, entry paths генерируются сервером, collision/Zip Slip блокируются. Snapshot хранит IDs, версии, checksums и ZIP paths, но не storage keys или URL. После upload размер и central directory повторно проверяются независимым `yauzl` через bounded range reads; metadata, manifest checksum и source snapshot остаются после удаления ZIP.
+
+ZIP доступен только через контролируемый admin flow. Завершение stream само по себе не запускает retention: администратор отдельно подтверждает скачивание. Только первое подтверждение фиксирует `deleteAfter = confirmedAt + 48 hours`; повторные скачивания срок не продлевают. Delete job блокирует новые stream, удаляет только точный versioned key и не затрагивает DOCX, NC, receipt или handwriting assets.
+
+PDF-чек не включается: отдельная финансовая retention policy и операционная необходимость владельцем не утверждены. `report.md` содержит только безопасные состояния и события без переписки, storage paths, платёжных реквизитов и идентификаторов Telegram.
 
 ## Receipt этапа 5
 

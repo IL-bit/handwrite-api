@@ -11,6 +11,7 @@ import type { EnvironmentVariables } from '../../config/app.config.js';
 import { TelegramNotificationStatus } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { BOT_MESSAGES } from './bot.constants.js';
+import { formatDeliveryInterval } from '../delivery/delivery-time.js';
 import { BotService, type BotResponse } from './bot.service.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -184,7 +185,15 @@ export class TelegramTransport
       if (response?.document !== undefined) {
         await this.bot.telegram.sendDocument(
           response.chatId,
-          Input.fromBuffer(response.document.body, response.document.filename),
+          Buffer.isBuffer(response.document.body)
+            ? Input.fromBuffer(
+                response.document.body,
+                response.document.filename,
+              )
+            : Input.fromReadableStream(
+                response.document.body,
+                response.document.filename,
+              ),
         );
       }
     } catch {
@@ -307,11 +316,107 @@ export class TelegramTransport
   private async runNotificationDelivery(): Promise<void> {
     try {
       await this.deliverPendingNotification();
+      await this.deliverPendingDeliveryNotification();
     } catch {
       this.logger.warn(
         { errorCode: 'TELEGRAM_NOTIFICATION_WORKER_FAILED' },
         'Telegram notification worker failed',
       );
+    }
+  }
+
+  private async deliverPendingDeliveryNotification(): Promise<void> {
+    if (this.bot === undefined || this.prisma === undefined) return;
+    const message = await this.prisma.outboxMessage.findFirst({
+      where: {
+        eventType: 'delivery.notification-requested.v1',
+        processedAt: null,
+        attempts: { lt: 5 },
+        availableAt: { lte: new Date() },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (message === null) return;
+    const claimed = await this.prisma.outboxMessage.updateMany({
+      where: {
+        id: message.id,
+        processedAt: null,
+        attempts: message.attempts,
+        availableAt: { lte: new Date() },
+      },
+      data: {
+        attempts: { increment: 1 },
+        availableAt: new Date(Date.now() + 5 * 60_000),
+        lastErrorCode: null,
+      },
+    });
+    if (claimed.count !== 1) return;
+    try {
+      const payload = message.payload;
+      if (!isRecord(payload) || typeof payload.deliveryId !== 'string') {
+        throw new Error('INVALID_DELIVERY_NOTIFICATION');
+      }
+      const delivery = await this.prisma.delivery.findUnique({
+        where: { id: payload.deliveryId },
+        include: {
+          order: { include: { user: { select: { telegramId: true } } } },
+          acceptedProposal: true,
+        },
+      });
+      if (delivery === null) throw new Error('DELIVERY_NOT_FOUND');
+      const proposal =
+        typeof payload.proposalId === 'string'
+          ? await this.prisma.deliveryProposal.findUnique({
+              where: { id: payload.proposalId },
+            })
+          : null;
+      const type = typeof payload.type === 'string' ? payload.type : '';
+      let text: string | null = null;
+      if (type === 'SEND_PROPOSAL' && proposal?.status === 'PROPOSED') {
+        text = [
+          'Предложена встреча.',
+          formatDeliveryInterval(proposal),
+          `Место: ${proposal.location}`,
+          `Принять: /delivery_accept ${proposal.id} ${proposal.version}`,
+          `Отклонить: /delivery_decline ${proposal.id} ${proposal.version} <комментарий>`,
+        ].join('\n');
+      } else if (
+        type === 'SEND_REMINDER' &&
+        proposal?.status === 'ACCEPTED' &&
+        delivery.status === 'SCHEDULED'
+      ) {
+        text = [
+          'Напоминание о согласованной встрече.',
+          formatDeliveryInterval(proposal),
+          `Место: ${proposal.location}`,
+        ].join('\n');
+      } else if (
+        type === 'SEND_HANDOVER_CONFIRMATION_REQUEST' &&
+        delivery.status === 'HANDED_OVER'
+      ) {
+        text = `Администратор подтвердил передачу. Подтвердите получение: /delivery_confirm ${delivery.id}`;
+      }
+      if (text !== null) {
+        await this.bot.telegram.sendMessage(
+          delivery.order.user.telegramId.toString(),
+          text,
+        );
+      }
+      await this.prisma.outboxMessage.update({
+        where: { id: message.id },
+        data: { processedAt: new Date(), lastErrorCode: null },
+      });
+    } catch {
+      const exhausted = message.attempts + 1 >= 5;
+      await this.prisma.outboxMessage.update({
+        where: { id: message.id },
+        data: {
+          availableAt: new Date(Date.now() + 30_000),
+          lastErrorCode: exhausted
+            ? 'DELIVERY_NOTIFICATION_EXHAUSTED'
+            : 'DELIVERY_NOTIFICATION_SEND_FAILED',
+        },
+      });
     }
   }
 }

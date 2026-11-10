@@ -517,10 +517,16 @@ export class ProductionCompilerService {
             metadata: artifact.metadata,
           })),
         });
+        const currentJob = await transaction.productionJob.findUniqueOrThrow({
+          where: { id: job.id },
+          select: { mediaAvailable: true },
+        });
         const ready = await transaction.productionJob.updateMany({
           where: { id: job.id, status: ProductionJobStatus.COMPILING },
           data: {
-            status: ProductionJobStatus.READY_TO_PRINT,
+            status: currentJob.mediaAvailable
+              ? ProductionJobStatus.READY_TO_PRINT
+              : ProductionJobStatus.COMPILING,
             compilationId: compilation.id,
             plotterProfileId: profile.id,
             plotterProfileVersion: profile.version,

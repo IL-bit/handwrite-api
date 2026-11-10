@@ -1,6 +1,6 @@
 # Статус реализации
 
-Обновлено: 2026-11-10.
+Обновлено: 2026-11-11.
 
 ## Выполнено
 
@@ -44,6 +44,10 @@
 - Immutable NC artifacts per page/tool, production manifest, checksum-checked admin download service и calibrated duration model.
 - Manual production run/operation state machine с обязательным safety checklist, единственным active run, abort/failure history и aggregate `READY` transition.
 - Telegram admin read-only production queue; backend не содержит Serial/WebSocket/ESP32 transport.
+- `ArchiveModule`: immutable source snapshot, deterministic streaming ZIP через `yazl`, canonical manifest/report, source SHA-256 validation, versioned private objects и regeneration.
+- Admin download attempts отделяют stream completion от явного confirmation; только первое confirmation запускает идемпотентное удаление ZIP через 48 часов. Receipt policy — исключать PDF.
+- `DeliveryModule`: versioned proposals/reminders/expiry, owner/admin authorization, `ADMIN_AND_CLIENT` completion, notebook intake/custody и explicit production media hold.
+- Миграция этапа 8 с Archive/Download/Job, Delivery/Proposal/Job и `OrderStatus.COMPLETED`; PlotterGateway не создан.
 
 ## Проверено
 
@@ -54,7 +58,7 @@
 - Prisma schema generation.
 - Production dependency audit.
 - Pricing table/invariant unit suite с тестовыми decimal rules.
-- Payment state/rate/PDF security, compiler geometry/SVG security и production workspace/G-code/queue suites; всего 85 unit-тестов этапов 1–7.
+- Payment state/rate/PDF security, compiler geometry/SVG security, production workspace/G-code/queue и archive/delivery suites; всего 99 unit-тестов этапов 1–8.
 
 ## Ожидает внешней проверки
 
@@ -70,6 +74,7 @@
 - PostgreSQL compilation job concurrency/storage publication/e2e и clean-database migration этапа 6: `TEST_DATABASE_URL` не задан.
 - Representative benchmark и golden compilation на реальном DOCX/утверждённом handwriting asset ожидают fixtures и production-like runtime.
 - PostgreSQL production migration/concurrency/storage publication/e2e ожидают `TEST_DATABASE_URL`.
+- PostgreSQL archive/download retention и delivery proposal/completion concurrency/e2e ожидают `TEST_DATABASE_URL`; real S3 streaming/delete contract не проверен.
 - Hardware acceptance profile/NC на реальном плоттере не выполнена; безопасные feeds, Z positions, workspace и GRBL settings не подтверждены.
 
 ## Заблокировано последующими решениями
@@ -81,6 +86,7 @@
 - Promo и urgency surcharge намеренно отсутствуют; express возвращает `UNAVAILABLE`/требует manual review.
 - Выбор S3-compatible provider, retention отменённых/заменённых файлов, renderer image и фиксированный набор шрифтов.
 - Payment card/wallet, exchange-rate provider/max age/rounding, TXID/evidence uniqueness, under/overpayment/refund, reissue и receipt/source retention.
+- Включение receipt в ZIP, долгосрочный retention исходных DOCX/NC/receipt, допустимые места/неявка и число уведомлений остаются решениями владельца. Текущий fail-closed состав ZIP receipt не содержит.
 
 Payment code работает fail-closed: bank receipt выключен без явного size/retention, USDT полностью выключен без approved policy/provider, source cleanup/refund не выполняются. Подтверждение полной оплаты создаёт только queue job и не запускает физический плоттер.
 

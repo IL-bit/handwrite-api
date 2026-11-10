@@ -5,11 +5,13 @@ import {
   NODE_ENV_VALUES,
   TELEGRAM_TRANSPORT_VALUES,
   STORAGE_PROVIDER_VALUES,
+  DELIVERY_COMPLETION_POLICY_VALUES,
   type EnvironmentVariables,
   type LogLevel,
   type NodeEnvironment,
   type TelegramTransport,
   type StorageProvider,
+  type DeliveryCompletionPolicy,
 } from './app.config.js';
 
 const DEFAULT_HOST = '0.0.0.0';
@@ -124,6 +126,13 @@ function readBoolean(
   throw new Error(`${name} must be true or false`);
 }
 
+function readRequiredTrue(name: string, value: unknown): true {
+  if (!readBoolean(name, value, true)) {
+    throw new Error(`${name} must remain true`);
+  }
+  return true;
+}
+
 function readOptionalString(value: unknown): string | undefined {
   if (value === undefined || value === null || value === '') {
     return undefined;
@@ -135,6 +144,16 @@ function readOptionalString(value: unknown): string | undefined {
 
   const normalizedValue = value.trim();
   return normalizedValue.length > 0 ? normalizedValue : undefined;
+}
+
+function readTimezone(value: unknown): string {
+  const timezone = readOptionalString(value) ?? 'Asia/Bishkek';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone }).format();
+  } catch {
+    throw new Error('DELIVERY_TIMEZONE must be a valid IANA timezone');
+  }
+  return timezone;
 }
 
 function readTelegramAdminId(value: unknown): string | undefined {
@@ -343,6 +362,17 @@ export function validateEnvironment(
   }
 
   if (
+    nodeEnvironment === 'production' &&
+    (values.DELIVERY_PROPOSAL_TTL_HOURS === undefined ||
+      values.DELIVERY_REMINDER_BEFORE_MINUTES === undefined ||
+      values.DELIVERY_COMPLETION_POLICY === undefined)
+  ) {
+    throw new Error(
+      'Production delivery TTL, reminder and completion policy must be explicitly configured',
+    );
+  }
+
+  if (
     storageProvider === 's3' &&
     (storageBucket === undefined || storageRegion === undefined)
   ) {
@@ -538,6 +568,71 @@ export function validateEnvironment(
       120_000,
       1_000,
       3_600_000,
+    ),
+    ARCHIVE_WORKER_ENABLED: readBoolean(
+      'ARCHIVE_WORKER_ENABLED',
+      values.ARCHIVE_WORKER_ENABLED,
+      true,
+    ),
+    ARCHIVE_MAX_ENTRIES: readInteger(
+      'ARCHIVE_MAX_ENTRIES',
+      values.ARCHIVE_MAX_ENTRIES,
+      500,
+      3,
+      10_000,
+    ),
+    ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES: readInteger(
+      'ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES',
+      values.ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES,
+      250_000_000,
+      1_024,
+      2_000_000_000,
+    ),
+    ARCHIVE_MAX_FILE_SIZE_BYTES: readInteger(
+      'ARCHIVE_MAX_FILE_SIZE_BYTES',
+      values.ARCHIVE_MAX_FILE_SIZE_BYTES,
+      100_000_000,
+      1_024,
+      1_000_000_000,
+    ),
+    ARCHIVE_RETENTION_AFTER_DOWNLOAD_HOURS: readInteger(
+      'ARCHIVE_RETENTION_AFTER_DOWNLOAD_HOURS',
+      values.ARCHIVE_RETENTION_AFTER_DOWNLOAD_HOURS,
+      48,
+      48,
+      48,
+    ),
+    ARCHIVE_DOWNLOAD_CONFIRMATION_REQUIRED: readRequiredTrue(
+      'ARCHIVE_DOWNLOAD_CONFIRMATION_REQUIRED',
+      values.ARCHIVE_DOWNLOAD_CONFIRMATION_REQUIRED,
+    ),
+    ARCHIVE_DOWNLOAD_TIMEOUT_MS: readInteger(
+      'ARCHIVE_DOWNLOAD_TIMEOUT_MS',
+      values.ARCHIVE_DOWNLOAD_TIMEOUT_MS,
+      900_000,
+      10_000,
+      3_600_000,
+    ),
+    DELIVERY_TIMEZONE: readTimezone(values.DELIVERY_TIMEZONE),
+    DELIVERY_PROPOSAL_TTL_HOURS: readInteger(
+      'DELIVERY_PROPOSAL_TTL_HOURS',
+      values.DELIVERY_PROPOSAL_TTL_HOURS,
+      24,
+      1,
+      720,
+    ),
+    DELIVERY_REMINDER_BEFORE_MINUTES: readInteger(
+      'DELIVERY_REMINDER_BEFORE_MINUTES',
+      values.DELIVERY_REMINDER_BEFORE_MINUTES,
+      120,
+      5,
+      10_080,
+    ),
+    DELIVERY_COMPLETION_POLICY: readEnum<DeliveryCompletionPolicy>(
+      'DELIVERY_COMPLETION_POLICY',
+      values.DELIVERY_COMPLETION_POLICY,
+      DELIVERY_COMPLETION_POLICY_VALUES,
+      'ADMIN_AND_CLIENT',
     ),
   };
 }

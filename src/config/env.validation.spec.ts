@@ -51,6 +51,17 @@ describe('validateEnvironment', () => {
       GCODE_MAX_LINES: 1_000_000,
       GCODE_MAX_FILE_SIZE_BYTES: 50_000_000,
       GCODE_GENERATION_TIMEOUT_MS: 120_000,
+      ARCHIVE_WORKER_ENABLED: true,
+      ARCHIVE_MAX_ENTRIES: 500,
+      ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES: 250_000_000,
+      ARCHIVE_MAX_FILE_SIZE_BYTES: 100_000_000,
+      ARCHIVE_RETENTION_AFTER_DOWNLOAD_HOURS: 48,
+      ARCHIVE_DOWNLOAD_CONFIRMATION_REQUIRED: true,
+      ARCHIVE_DOWNLOAD_TIMEOUT_MS: 900_000,
+      DELIVERY_TIMEZONE: 'Asia/Bishkek',
+      DELIVERY_PROPOSAL_TTL_HOURS: 24,
+      DELIVERY_REMINDER_BEFORE_MINUTES: 120,
+      DELIVERY_COMPLETION_POLICY: 'ADMIN_AND_CLIENT',
     });
   });
 
@@ -68,6 +79,9 @@ describe('validateEnvironment', () => {
         STORAGE_PROVIDER: 's3',
         STORAGE_BUCKET: 'handwrite-private',
         STORAGE_REGION: 'us-east-1',
+        DELIVERY_PROPOSAL_TTL_HOURS: '24',
+        DELIVERY_REMINDER_BEFORE_MINUTES: '120',
+        DELIVERY_COMPLETION_POLICY: 'ADMIN_AND_CLIENT',
       }),
     ).toEqual(
       expect.objectContaining({
@@ -153,5 +167,47 @@ describe('validateEnvironment', () => {
         USDT_TRC20_WALLET: 'invalid',
       }),
     ).toThrow('USDT_TRC20_WALLET has an invalid format');
+  });
+
+  it('keeps archive confirmation and 48-hour retention fail-closed', () => {
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        ARCHIVE_DOWNLOAD_CONFIRMATION_REQUIRED: 'false',
+      }),
+    ).toThrow('ARCHIVE_DOWNLOAD_CONFIRMATION_REQUIRED must remain true');
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        ARCHIVE_RETENTION_AFTER_DOWNLOAD_HOURS: '24',
+      }),
+    ).toThrow('ARCHIVE_RETENTION_AFTER_DOWNLOAD_HOURS must be an integer');
+  });
+
+  it('validates delivery timezone and completion policy', () => {
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        DELIVERY_TIMEZONE: 'not/a-zone',
+      }),
+    ).toThrow('DELIVERY_TIMEZONE must be a valid IANA timezone');
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        DELIVERY_COMPLETION_POLICY: 'CLIENT_ONLY',
+      }),
+    ).toThrow('DELIVERY_COMPLETION_POLICY must be one of');
+  });
+
+  it('requires delivery business policy explicitly in production', () => {
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        NODE_ENV: 'production',
+        STORAGE_PROVIDER: 's3',
+        STORAGE_BUCKET: 'private',
+        STORAGE_REGION: 'us-east-1',
+      }),
+    ).toThrow('Production delivery TTL, reminder and completion policy');
   });
 });

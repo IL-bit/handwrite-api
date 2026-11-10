@@ -10,11 +10,17 @@ export const LOG_LEVEL_VALUES = [
 ] as const;
 export const TELEGRAM_TRANSPORT_VALUES = ['polling', 'webhook'] as const;
 export const STORAGE_PROVIDER_VALUES = ['memory', 's3'] as const;
+export const DELIVERY_COMPLETION_POLICY_VALUES = [
+  'ADMIN_ONLY',
+  'ADMIN_AND_CLIENT',
+] as const;
 
 export type NodeEnvironment = (typeof NODE_ENV_VALUES)[number];
 export type LogLevel = (typeof LOG_LEVEL_VALUES)[number];
 export type TelegramTransport = (typeof TELEGRAM_TRANSPORT_VALUES)[number];
 export type StorageProvider = (typeof STORAGE_PROVIDER_VALUES)[number];
+export type DeliveryCompletionPolicy =
+  (typeof DELIVERY_COMPLETION_POLICY_VALUES)[number];
 
 export interface EnvironmentVariables {
   NODE_ENV: NodeEnvironment;
@@ -60,6 +66,17 @@ export interface EnvironmentVariables {
   GCODE_MAX_LINES: number;
   GCODE_MAX_FILE_SIZE_BYTES: number;
   GCODE_GENERATION_TIMEOUT_MS: number;
+  ARCHIVE_WORKER_ENABLED: boolean;
+  ARCHIVE_MAX_ENTRIES: number;
+  ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES: number;
+  ARCHIVE_MAX_FILE_SIZE_BYTES: number;
+  ARCHIVE_RETENTION_AFTER_DOWNLOAD_HOURS: number;
+  ARCHIVE_DOWNLOAD_CONFIRMATION_REQUIRED: boolean;
+  ARCHIVE_DOWNLOAD_TIMEOUT_MS: number;
+  DELIVERY_TIMEZONE: string;
+  DELIVERY_PROPOSAL_TTL_HOURS: number;
+  DELIVERY_REMINDER_BEFORE_MINUTES: number;
+  DELIVERY_COMPLETION_POLICY: DeliveryCompletionPolicy;
 }
 
 export const LOGGER_REDACT_PATHS = [
@@ -95,4 +112,9 @@ export const LOGGER_REDACT_PATHS = [
   'req.body.telegramToken',
   'req.body.accessToken',
   'req.body.refreshToken',
+  'req.body.location',
+  'req.body.clientResponseMessage',
+  'req.body.notebookDescription',
+  'storageKey',
+  'signedUrl',
 ] as const;

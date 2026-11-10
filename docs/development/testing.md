@@ -73,3 +73,9 @@ Unit suite покрывает invoice/payment transitions, TRON hash format, Dec
 ## Production
 
 Перед merge отдельно запускаются golden G-code и workspace suites вместе с `npm test`, PostgreSQL production integration через `TEST_DATABASE_URL`, clean migration и storage checksum flow. Физические corner/Z/feed/tool-change/abort тесты выполняются оператором на расходном листе; measured values, profile checksum, NC checksum, reviewer и timestamp сохраняются в acceptance report.
+
+## Archive и Delivery
+
+Unit suite проверяет canonical manifest round-trip, deterministic ZIP listing/bytes, standard-library extraction, Zip Slip/case collision, Markdown escaping, отсутствие receipt/storage/payment identifiers, source checksum mismatch, size/entry limits и retention fake clock. Delivery suite проверяет terminal state transitions; application/integration coverage должна дополнительно запускаться на выделенном PostgreSQL для proposal/download/confirmation races.
+
+Перед production обязательны clean migration, два archive workers, active-download/delete race, missing-object delete, regeneration, proposal accept/reschedule race, late reminder и единственный `ORDER_COMPLETED`. Реальный private S3 contract должен подтвердить streaming upload/delete semantics. Без `TEST_DATABASE_URL` PostgreSQL concurrency/e2e не считаются пройденными.

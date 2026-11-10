@@ -1,5 +1,6 @@
 import { Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type { Readable } from 'node:stream';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import type { User } from '../../generated/prisma/client.js';
 import {
@@ -25,6 +26,8 @@ import { ProductionApplicationService } from '../production/production-applicati
 import { ProductionCompilerService } from '../production/production-compiler.service.js';
 import { ProductionRunService } from '../production/production-run.service.js';
 import type { OperatorChecklist } from '../production/production.types.js';
+import { ArchiveApplicationService } from '../archive/archive-application.service.js';
+import { DeliveryApplicationService } from '../delivery/delivery-application.service.js';
 import type { EnvironmentVariables } from '../../config/app.config.js';
 import type { TelegramProfileInput } from '../users/users.types.js';
 import { BOT_CALLBACKS, BOT_MESSAGES } from './bot.constants.js';
@@ -66,7 +69,7 @@ export interface BotResponse {
   text?: string;
   keyboard?: BotInlineKeyboard;
   callbackAnswer?: string;
-  document?: { body: Buffer; filename: string };
+  document?: { body: Buffer | Readable; filename: string };
 }
 
 interface RateLimitEntry {
@@ -236,6 +239,8 @@ export class BotService {
     private readonly productionApplication?: ProductionApplicationService,
     @Optional() private readonly productionCompiler?: ProductionCompilerService,
     @Optional() private readonly productionRuns?: ProductionRunService,
+    @Optional() private readonly archives?: ArchiveApplicationService,
+    @Optional() private readonly deliveries?: DeliveryApplicationService,
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
@@ -365,6 +370,28 @@ export class BotService {
         return this.downloadProductionArtifact(update, user);
       case '/production_reprint':
         return this.createProductionReprint(update, user);
+      case '/archive_list':
+        return this.showArchives(update, user);
+      case '/archive_download':
+        return this.downloadArchive(update, user);
+      case '/archive_confirm':
+        return this.confirmArchiveDownload(update, user);
+      case '/archive_regenerate':
+        return this.regenerateArchive(update, user);
+      case '/delivery_list':
+        return this.showDeliveries(update, user);
+      case '/delivery_propose':
+        return this.createDeliveryProposal(update, user);
+      case '/delivery_handover':
+        return this.handOverDelivery(update, user);
+      case '/delivery_accept':
+        return this.respondToDelivery(update, user, 'ACCEPT');
+      case '/delivery_decline':
+        return this.respondToDelivery(update, user, 'DECLINE');
+      case '/delivery_confirm':
+        return this.confirmDeliveryReceipt(update, user);
+      case '/notebook_intake':
+        return this.confirmNotebookIntake(update, user);
       default:
         return this.reply(update, BOT_MESSAGES.UNKNOWN);
     }
@@ -483,6 +510,38 @@ export class BotService {
             '/production_reprint <sourceJobId> <page|full> <pageNumber|0> CONFIRM <reason>',
             '',
             'Все start/finish/abort/reprint требуют явного CONFIRM.',
+          ].join('\n'),
+        );
+      case BOT_CALLBACKS.ADMIN_ARCHIVE:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.reply(
+          update,
+          [
+            'Архивы:',
+            '/archive_list',
+            '/archive_download <archiveId>',
+            '/archive_confirm <downloadId> CONFIRM',
+            '/archive_regenerate <orderId> CONFIRM <reason>',
+            '',
+            'Confirmation запускает неизменяемый 48-часовой срок удаления.',
+          ].join('\n'),
+        );
+      case BOT_CALLBACKS.ADMIN_DELIVERY:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.reply(
+          update,
+          [
+            'Выдача:',
+            '/delivery_list',
+            '/delivery_propose <deliveryId> <version> <startsISO> <endsISO> <expiresISO|default> <location>',
+            '/delivery_handover <deliveryId> <version> CONFIRM',
+            '/notebook_intake <deliveryId> <version> CONFIRM <description>',
+            '',
+            'Клиент: /delivery_accept, /delivery_decline, /delivery_confirm.',
           ].join('\n'),
         );
       default:
@@ -837,6 +896,300 @@ export class BotService {
       },
     );
     return this.reply(update, `Reprint job ${job.id} создан: ${job.status}.`);
+  }
+
+  private async showArchives(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.archives === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const archives = await this.archives.list(user);
+    if (archives.length === 0) return this.reply(update, 'Архивов нет.');
+    return this.reply(
+      update,
+      archives
+        .map(
+          (archive) =>
+            `${archive.id} | order ${archive.order.publicId} | v${archive.version} | ${archive.status} | ${archive.sizeBytes?.toString() ?? '-'} bytes | delete ${archive.deleteAfter?.toISOString() ?? '-'}`,
+        )
+        .join('\n'),
+    );
+  }
+
+  private async downloadArchive(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.archives === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [archiveId] = this.commandArgs(update);
+    if (archiveId === undefined) {
+      return this.reply(update, 'Формат: /archive_download <archiveId>');
+    }
+    const result = await this.archives.startDownload(
+      user,
+      archiveId,
+      `tg:${update.updateId.toString()}:archive-download`,
+    );
+    return {
+      chatId: update.chatId,
+      text: [
+        `Download ID: ${result.download.id}`,
+        `Size: ${result.sizeBytes} bytes`,
+        `SHA-256: ${result.sha256}`,
+        `После проверки файла: /archive_confirm ${result.download.id} CONFIRM`,
+        'Подтверждение один раз запускает 48-часовой срок удаления.',
+      ].join('\n'),
+      document: { body: result.stream, filename: result.fileName },
+    };
+  }
+
+  private async confirmArchiveDownload(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.archives === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [downloadId, confirmation] = this.commandArgs(update);
+    if (downloadId === undefined || confirmation !== 'CONFIRM') {
+      return this.reply(
+        update,
+        'Формат: /archive_confirm <downloadId> CONFIRM',
+      );
+    }
+    const archive = await this.archives.confirmDownload(user, downloadId);
+    return this.reply(
+      update,
+      `Скачивание подтверждено. Удаление ZIP: ${archive.deleteAfter?.toISOString() ?? '-'}.`,
+    );
+  }
+
+  private async regenerateArchive(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.archives === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [orderId, confirmation, ...reason] = this.commandArgs(update);
+    if (
+      orderId === undefined ||
+      confirmation !== 'CONFIRM' ||
+      reason.length === 0
+    ) {
+      return this.reply(
+        update,
+        'Формат: /archive_regenerate <orderId> CONFIRM <reason>',
+      );
+    }
+    const archive = await this.archives.regenerate(
+      user,
+      orderId,
+      reason.join(' '),
+    );
+    return this.reply(
+      update,
+      `Архив ${archive.id}, версия ${archive.version}, поставлен в очередь.`,
+    );
+  }
+
+  private async showDeliveries(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.deliveries === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const deliveries = await this.deliveries.listForAdmin(user);
+    if (deliveries.length === 0) return this.reply(update, 'Выдач нет.');
+    return this.reply(
+      update,
+      deliveries
+        .map(
+          (delivery) =>
+            `${delivery.id} | order ${delivery.order.publicId} | ${delivery.type} | ${delivery.status} | v${delivery.version} | ${delivery.completionPolicy}`,
+        )
+        .join('\n'),
+    );
+  }
+
+  private async createDeliveryProposal(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.deliveries === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [
+      deliveryId,
+      rawVersion,
+      rawStartsAt,
+      rawEndsAt,
+      rawExpiresAt,
+      ...location
+    ] = this.commandArgs(update);
+    const expectedVersion = Number(rawVersion);
+    const startsAt = new Date(rawStartsAt ?? '');
+    const endsAt = new Date(rawEndsAt ?? '');
+    const expiresAt =
+      rawExpiresAt === 'default' ? undefined : new Date(rawExpiresAt ?? '');
+    if (
+      deliveryId === undefined ||
+      !Number.isSafeInteger(expectedVersion) ||
+      Number.isNaN(startsAt.getTime()) ||
+      Number.isNaN(endsAt.getTime()) ||
+      (expiresAt !== undefined && Number.isNaN(expiresAt.getTime())) ||
+      location.length === 0
+    ) {
+      return this.reply(
+        update,
+        'Формат: /delivery_propose <deliveryId> <version> <startsISO> <endsISO> <expiresISO|default> <location>',
+      );
+    }
+    const proposal = await this.deliveries.createProposal(user, deliveryId, {
+      location: location.join(' '),
+      startsAt,
+      endsAt,
+      ...(expiresAt === undefined ? {} : { expiresAt }),
+      expectedVersion,
+    });
+    return this.reply(
+      update,
+      [
+        `Proposal ${proposal.id} создан до ${proposal.expiresAt.toISOString()}.`,
+        `Клиент принимает: /delivery_accept ${proposal.id} ${proposal.version}`,
+        `Отклоняет: /delivery_decline ${proposal.id} ${proposal.version} <message>`,
+      ].join('\n'),
+    );
+  }
+
+  private async respondToDelivery(
+    update: ParsedBotUpdate,
+    user: User,
+    action: 'ACCEPT' | 'DECLINE',
+  ): Promise<BotResponse> {
+    if (this.deliveries === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const [proposalId, rawVersion, ...message] = this.commandArgs(update);
+    const expectedVersion = Number(rawVersion);
+    if (proposalId === undefined || !Number.isSafeInteger(expectedVersion)) {
+      return this.reply(
+        update,
+        `Формат: /delivery_${action === 'ACCEPT' ? 'accept' : 'decline'} <proposalId> <version> [message]`,
+      );
+    }
+    const proposal = await this.deliveries.respond(
+      user,
+      proposalId,
+      expectedVersion,
+      action,
+      message.join(' '),
+    );
+    return this.reply(update, `Предложение: ${proposal.status}.`);
+  }
+
+  private async handOverDelivery(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.deliveries === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [deliveryId, rawVersion, confirmation] = this.commandArgs(update);
+    const expectedVersion = Number(rawVersion);
+    if (
+      deliveryId === undefined ||
+      !Number.isSafeInteger(expectedVersion) ||
+      confirmation !== 'CONFIRM'
+    ) {
+      return this.reply(
+        update,
+        'Формат: /delivery_handover <deliveryId> <version> CONFIRM',
+      );
+    }
+    const delivery = await this.deliveries.handOver(
+      user,
+      deliveryId,
+      expectedVersion,
+    );
+    return this.reply(
+      update,
+      `Передача зафиксирована: ${delivery.status}. Клиент: /delivery_confirm ${delivery.id}`,
+    );
+  }
+
+  private async confirmDeliveryReceipt(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.deliveries === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const [deliveryId] = this.commandArgs(update);
+    if (deliveryId === undefined) {
+      return this.reply(update, 'Формат: /delivery_confirm <deliveryId>');
+    }
+    const delivery = await this.deliveries.confirmReceipt(user, deliveryId);
+    return this.reply(update, `Получение подтверждено: ${delivery.status}.`);
+  }
+
+  private async confirmNotebookIntake(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.deliveries === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [deliveryId, rawVersion, confirmation, ...description] =
+      this.commandArgs(update);
+    const expectedVersion = Number(rawVersion);
+    if (
+      deliveryId === undefined ||
+      !Number.isSafeInteger(expectedVersion) ||
+      confirmation !== 'CONFIRM' ||
+      description.length === 0
+    ) {
+      return this.reply(
+        update,
+        'Формат: /notebook_intake <deliveryId> <version> CONFIRM <description>',
+      );
+    }
+    const delivery = await this.deliveries.confirmNotebookIntake(
+      user,
+      deliveryId,
+      expectedVersion,
+      description.join(' '),
+    );
+    return this.reply(update, `Тетрадь принята: ${delivery.status}.`);
   }
 
   private async installCompilerAsset(

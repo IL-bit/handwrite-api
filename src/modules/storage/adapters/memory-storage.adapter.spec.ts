@@ -22,6 +22,9 @@ describe('MemoryStorageAdapter contract', () => {
       chunks.push(Buffer.from(chunk as Uint8Array));
     }
     expect(Buffer.concat(chunks).toString()).toBe('docx');
+    await expect(
+      storage.readRange('orders/1/source/1.docx', 1, 2),
+    ).resolves.toEqual(Buffer.from('oc'));
 
     await storage.delete('orders/1/source/1.docx');
     await storage.delete('orders/1/source/1.docx');

@@ -15,6 +15,7 @@ export interface StoragePort {
     expectedSize?: number,
   ): Promise<void>;
   openReadStream(key: string): Promise<Readable>;
+  readRange(key: string, start: number, length: number): Promise<Buffer>;
   stat(key: string): Promise<StoredObjectStat | null>;
   delete(key: string): Promise<void>;
 }
