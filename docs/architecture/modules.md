@@ -54,6 +54,8 @@ Archive ─> Orders, Payments, Compiler, Storage
 
 На этапе 6 добавлен `CompilerModule`. `CompilationApplicationService` разрешает запуск только администратору для `PAID` заказа без payment hold и фиксирует immutable input snapshot. `CompilationWorkerService` переиспользует `DocxValidatorService` и `StoragePort`, выполняет framework-independent normalization/layout/vector/toolpath pipeline и публикует private artifacts после проверки checksums. Модуль не импортирует Telegram DTO, pricing/payment logic и не создаёт NC/G-code.
 
+На этапе 7 добавлен `ProductionModule`. Он получает `payment.confirmed.v1`, идемпотентно создаёт initial job, вычисляет объяснимую очередь, хранит versioned plotter profiles, публикует immutable NC/manifest через существующий `StoragePort` и ведёт ручные run/operation transitions. Geometry остаётся в `CompilerModule`; Telegram показывает read-only очередь и вызывает только публичные production services. `PlotterGatewayModule` не создан.
+
 ## Модули последующих этапов
 
 | Модуль | Условие начала реализации |

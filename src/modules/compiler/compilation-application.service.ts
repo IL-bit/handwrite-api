@@ -94,7 +94,13 @@ export class CompilationApplicationService {
           where: { id: orderId },
         });
         if (order === null) throw new NotFoundException('Order not found');
-        if (order.status !== OrderStatus.PAID || order.paymentHold) {
+        if (
+          (order.status !== OrderStatus.PAID &&
+            order.status !== OrderStatus.QUEUED &&
+            order.status !== OrderStatus.IN_PRODUCTION &&
+            order.status !== OrderStatus.READY) ||
+          order.paymentHold
+        ) {
           throw new ConflictException('Order is not eligible for compilation');
         }
         if (order.handwritingProfileId === null) {

@@ -37,7 +37,13 @@
 - `NormalizedDocument v1`, millimeter PageLayout, prototype handwriting asset v1, vector layers, platform-neutral toolpath и deterministic nearest-neighbor optimizer.
 - Safe per-page SVG preview, manifest/result/statistics, simulation estimate и owner/admin artifact checksum verification.
 - Миграция этапа 6 с versioned handwriting/config records, compilation/artifact/job tables, constraints, partial indexes и immutable snapshot triggers.
-- Документированный supported subset; production NC/G-code отсутствует на уровне enum artifact и pipeline.
+- Документированный compiler supported subset; base `CompilationArtifact` по-прежнему не содержит NC, production artifacts отделены.
+- `ProductionModule`: idempotent paid-order queue, explainable deadline/service/aging ordering, manual rank audit и initial/reprint jobs.
+- Versioned `PlotterProfile` schema v1 с admin hardware checklist, checksum, одной active verified version и DB immutability.
+- Rotation/translation placement, pre/post workspace and forbidden-zone validation, deterministic GRBL line generator и independent parser round-trip.
+- Immutable NC artifacts per page/tool, production manifest, checksum-checked admin download service и calibrated duration model.
+- Manual production run/operation state machine с обязательным safety checklist, единственным active run, abort/failure history и aggregate `READY` transition.
+- Telegram admin read-only production queue; backend не содержит Serial/WebSocket/ESP32 transport.
 
 ## Проверено
 
@@ -48,7 +54,7 @@
 - Prisma schema generation.
 - Production dependency audit.
 - Pricing table/invariant unit suite с тестовыми decimal rules.
-- Payment state/rate/PDF security и compiler geometry/SVG security suites; всего 72 unit-теста этапов 1–6.
+- Payment state/rate/PDF security, compiler geometry/SVG security и production workspace/G-code/queue suites; всего 85 unit-тестов этапов 1–7.
 
 ## Ожидает внешней проверки
 
@@ -63,16 +69,19 @@
 - PostgreSQL migration/concurrency suite этапа 5 и Telegram payment e2e: `TEST_DATABASE_URL`/утверждённый transport flow не предоставлены.
 - PostgreSQL compilation job concurrency/storage publication/e2e и clean-database migration этапа 6: `TEST_DATABASE_URL` не задан.
 - Representative benchmark и golden compilation на реальном DOCX/утверждённом handwriting asset ожидают fixtures и production-like runtime.
+- PostgreSQL production migration/concurrency/storage publication/e2e ожидают `TEST_DATABASE_URL`.
+- Hardware acceptance profile/NC на реальном плоттере не выполнена; безопасные feeds, Z positions, workspace и GRBL settings не подтверждены.
 
 ## Заблокировано последующими решениями
 
-- Production G-code и PlotterGateway: нет реальных параметров GRBL/workspace/transport.
+- Production readiness NC: software generator реализован fail-closed, но ни один hardware profile не подтверждён реальными GRBL/workspace/Z/feed измерениями.
+- PlotterGateway и автоматический transport: нет проверенного ESP32/GRBL protocol; этап 9 не начат.
 - Production quote: analyzer этапа 3 ещё не сохраняет утверждённые `contentCategories`; точные правила категорий остаются P0-вопросом.
 - Production pricing publish: кроме `BASIC = 10 KGS/page`, не утверждены округление, срок quote, цены/коэффициенты/скидки/minimum и рисунки. Ни одна версия автоматически не опубликована.
 - Promo и urgency surcharge намеренно отсутствуют; express возвращает `UNAVAILABLE`/требует manual review.
 - Выбор S3-compatible provider, retention отменённых/заменённых файлов, renderer image и фиксированный набор шрифтов.
 - Payment card/wallet, exchange-rate provider/max age/rounding, TXID/evidence uniqueness, under/overpayment/refund, reissue и receipt/source retention.
 
-Payment code работает fail-closed: bank receipt выключен без явного size/retention, USDT полностью выключен без approved policy/provider, source cleanup/refund не выполняются. Подтверждение оплаты не запускает Compiler/production.
+Payment code работает fail-closed: bank receipt выключен без явного size/retention, USDT полностью выключен без approved policy/provider, source cleanup/refund не выполняются. Подтверждение полной оплаты создаёт только queue job и не запускает физический плоттер.
 
-Кодовые границы этапов 4–6 реализованы без выдуманных production defaults. Compiler prototype работает fail-closed; admin Telegram-команды устанавливают asset, запускают compilation, показывают status и отправляют выбранный SVG preview. ProductionModule не реализован.
+Кодовые границы этапов 4–7 реализованы без выдуманных hardware defaults. Compiler и Production работают fail-closed; NC возможен только через явно verified profile, а физическое выполнение остаётся ручным.

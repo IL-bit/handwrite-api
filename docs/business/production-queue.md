@@ -34,3 +34,7 @@ QUEUED -> COMPILING -> READY_TO_PRINT -> PRINTING -> FINISHED
 ```
 
 Повторная печать — новый `ProductionJob`, а не возврат завершённой записи назад. Manual override хранит автора, причину и время.
+
+## Реализация
+
+Read model сортирует только `QUEUED | COMPILING | READY_TO_PRINT` без `paymentHold`. Deadline сначала делится на overdue/at-risk (окно 6 часов)/normal, затем учитываются service class, 24-часовой aging bucket, ограниченный shortest-job tie-breaker, `queuedAt` и public ID. Цена заказа в comparator отсутствует. `manualRank` требует непустую причину и optimistic version; `PRINTING` не пересортируется.

@@ -55,6 +55,11 @@ export interface EnvironmentVariables {
   COMPILER_MAX_POINTS: number;
   COMPILER_MAX_ARTIFACT_SIZE_BYTES: number;
   COMPILER_TEMP_DIRECTORY: string;
+  PRODUCTION_WORKER_ENABLED: boolean;
+  PRODUCTION_WORKER_CONCURRENCY: number;
+  GCODE_MAX_LINES: number;
+  GCODE_MAX_FILE_SIZE_BYTES: number;
+  GCODE_GENERATION_TIMEOUT_MS: number;
 }
 
 export const LOGGER_REDACT_PATHS = [

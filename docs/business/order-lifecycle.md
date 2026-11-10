@@ -46,6 +46,10 @@ CREATED
 
 `OrderEvent` хранит бизнес-аудит, а не копию технических логов. В metadata допускаются ID сущностей и безопасные изменения; содержимое DOCX, токены, реквизиты и полный текст чека не сохраняются.
 
+## Реализация production переходов
+
+`payment.confirmed.v1` создаёт initial job только для `PAID` без hold и переводит заказ в `QUEUED`. Полный operator checklist и старт единственного active run дают `IN_PRODUCTION`. Только completed operations и все mandatory jobs в `FINISHED` дают `READY`. Compile failure не отменяет заказ; reprint всегда является новым job и сохраняет предыдущую историю.
+
 ## Ограничения этапа 5
 
-Пока invoice остаётся `DRAFT`, заказ можно вернуть к конфигурации: quote supersede-ится, draft отменяется. После `ISSUED` изменение заказа запрещено, чтобы не расходились входные данные и immutable snapshot; смена payment method выполняется replacement invoice. После полной оплаты заказ становится `PAID`, но compilation/production job не создаётся. Для surcharge заказ остаётся `PAID` с `paymentHold=true`; hold снимается только после оплаты всех pricing adjustments.
+Пока invoice остаётся `DRAFT`, заказ можно вернуть к конфигурации: quote supersede-ится, draft отменяется. После `ISSUED` изменение заказа запрещено, чтобы не расходились входные данные и immutable snapshot; смена payment method выполняется replacement invoice. Для surcharge заказ остаётся `PAID` с `paymentHold=true`; hold снимается только после оплаты всех pricing adjustments. Production consumer игнорирует payment events, пока этот hold не снят.

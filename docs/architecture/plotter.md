@@ -34,3 +34,11 @@ Backend управляет заданиями и артефактами, но н
 ## Условие реализации
 
 Модуль остаётся документацией, пока не проведён аппаратный spike: инвентаризация прошивки, транспорт, homing, лимиты, единицы, управление Z, потоковая отправка, обработка `ok/error/alarm` и безопасная остановка.
+
+## Реализация этапа 7
+
+`PlotterProfile` хранится в PostgreSQL как versioned JSON schema v1 со snapshot workspace, осей, GRBL settings, Z pen control, feed limits, placements и измеренной calibration. Переход `DRAFT -> VERIFIED` требует admin role и полного hardware checklist; DB trigger делает verified/retired snapshot неизменяемым. Одновременно разрешён один `VERIFIED` профиль на `plotterCode`.
+
+Env не создаёт `VERIFIED` профиль и не содержит выдуманных defaults оборудования. Пока реальный `$`-snapshot, placements, Z и безопасные feeds не измерены, job может находиться в очереди, но `ProductionCompilerService` fail-closed отклоняет NC generation.
+
+Backend по-прежнему не открывает Serial/WebSocket и не отправляет команды ESP32/GRBL. На этапе 7 администратор получает checksum-проверенный NC через server-side authorized service и вручную подтверждает checklist, операции, abort/failure и completion.

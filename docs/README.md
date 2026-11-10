@@ -30,6 +30,7 @@
 - [Задание на этап 8](development/stage-8-archive-delivery.md)
 - [Задание на этап 9](development/stage-9-plotter-gateway.md)
 - [Задание на этап 10](development/stage-10-production-readiness.md)
+- [Финальная проверка этапов 0–10](development/final-verification.md)
 - [Статус реализации](development/implementation-status.md)
 - [Окружение](development/environment.md)
 - [Стратегия тестирования](development/testing.md)

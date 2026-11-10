@@ -20,6 +20,11 @@ import { PricingConfigurationService } from '../pricing/pricing-configuration.se
 import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
 import { CompilationApplicationService } from '../compiler/compilation-application.service.js';
 import { CompilerResourcesService } from '../compiler/compiler-resources.service.js';
+import { ProductionQueueService } from '../production/production-queue.service.js';
+import { ProductionApplicationService } from '../production/production-application.service.js';
+import { ProductionCompilerService } from '../production/production-compiler.service.js';
+import { ProductionRunService } from '../production/production-run.service.js';
+import type { OperatorChecklist } from '../production/production.types.js';
 import type { EnvironmentVariables } from '../../config/app.config.js';
 import type { TelegramProfileInput } from '../users/users.types.js';
 import { BOT_CALLBACKS, BOT_MESSAGES } from './bot.constants.js';
@@ -226,6 +231,11 @@ export class BotService {
     @Optional() private readonly catalogAdmin?: CatalogAdminService,
     @Optional() private readonly compilations?: CompilationApplicationService,
     @Optional() private readonly compilerResources?: CompilerResourcesService,
+    @Optional() private readonly productionQueue?: ProductionQueueService,
+    @Optional()
+    private readonly productionApplication?: ProductionApplicationService,
+    @Optional() private readonly productionCompiler?: ProductionCompilerService,
+    @Optional() private readonly productionRuns?: ProductionRunService,
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
@@ -333,6 +343,28 @@ export class BotService {
         return this.showCompilationStatus(update, user);
       case '/compilation_preview':
         return this.showCompilationPreview(update, user);
+      case '/production_queue':
+        return this.showProductionQueue(update, user);
+      case '/production_generate':
+        return this.generateProductionArtifacts(update, user);
+      case '/production_rank':
+        return this.setProductionRank(update, user);
+      case '/production_start':
+        return this.startProductionRun(update, user);
+      case '/production_operation_start':
+        return this.startProductionOperation(update, user);
+      case '/production_operation_complete':
+        return this.completeProductionOperation(update, user);
+      case '/production_operation_fail':
+        return this.failProductionOperation(update, user);
+      case '/production_finish':
+        return this.finishProductionRun(update, user);
+      case '/production_abort':
+        return this.abortProductionRun(update, user);
+      case '/production_download':
+        return this.downloadProductionArtifact(update, user);
+      case '/production_reprint':
+        return this.createProductionReprint(update, user);
       default:
         return this.reply(update, BOT_MESSAGES.UNKNOWN);
     }
@@ -427,12 +459,384 @@ export class BotService {
             '/compile <orderId>',
             '/compilation_status <compilationId>',
             '/compilation_preview <compilationId> <pageNumber>',
-            'Создаются только JSON/SVG artifacts. NC/G-code отсутствует.',
+            'Base compilation создаёт JSON/SVG; production NC генерируется отдельно и только с VERIFIED profile.',
+          ].join('\n'),
+        );
+      case BOT_CALLBACKS.ADMIN_PRODUCTION:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.reply(
+          update,
+          [
+            'Производство:',
+            '/production_queue',
+            '/production_generate <jobId> <compilationId> <profileId>',
+            '/production_rank <jobId> <version> <rank|clear> <reason>',
+            '/production_start <jobId> CONFIRM',
+            '/production_operation_start <operationId>',
+            '/production_operation_complete <operationId>',
+            '/production_operation_fail <operationId> <PAPER_DAMAGED|TOOL_FAILURE|PLOTTER_ALARM_REPORTED_MANUALLY|OTHER> <note>',
+            '/production_finish <runId> CONFIRM',
+            '/production_abort <runId> CONFIRM <reason>',
+            '/production_download <artifactId>',
+            '/production_reprint <sourceJobId> <page|full> <pageNumber|0> CONFIRM <reason>',
+            '',
+            'Все start/finish/abort/reprint требуют явного CONFIRM.',
           ].join('\n'),
         );
       default:
         return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
     }
+  }
+
+  private async showProductionQueue(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionQueue === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const jobs = await this.productionQueue.list();
+    if (jobs.length === 0) {
+      return this.reply(update, 'Очередь производства пуста.');
+    }
+    const lines = jobs.slice(0, 20).map((job) => {
+      const deadline =
+        job.requestedDeadline?.toISOString().replace('T', ' ').slice(0, 16) ??
+        'без срока';
+      const slack =
+        job.slackSeconds === null
+          ? 'n/a'
+          : `${Math.floor(job.slackSeconds / 60)} мин`;
+      return `${job.position}. ${job.orderPublicId} · ${job.status} · ${job.serviceClass} · срок ${deadline} · slack ${slack}`;
+    });
+    return this.reply(
+      update,
+      [
+        'Очередь производства:',
+        ...lines,
+        '',
+        'NC доступен только после VERIFIED hardware profile и server-side validation.',
+      ].join('\n'),
+    );
+  }
+
+  private async generateProductionArtifacts(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionCompiler === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [jobId, compilationId, profileId] = this.commandArgs(update);
+    if (
+      jobId === undefined ||
+      compilationId === undefined ||
+      profileId === undefined
+    ) {
+      return this.reply(
+        update,
+        'Формат: /production_generate <jobId> <compilationId> <profileId>',
+      );
+    }
+    const job = await this.productionCompiler.generate(
+      user,
+      jobId,
+      compilationId,
+      profileId,
+    );
+    return this.reply(
+      update,
+      [
+        `Production job: ${job.id}`,
+        `Статус: ${job.status}`,
+        ...job.artifacts.map(
+          (artifact) =>
+            `${artifact.kind} ${artifact.id} SHA-256 ${artifact.sha256}`,
+        ),
+      ].join('\n'),
+    );
+  }
+
+  private async setProductionRank(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionApplication === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [jobId, versionLiteral, rankLiteral, ...reasonParts] =
+      this.commandArgs(update);
+    const version = Number(versionLiteral);
+    const rank = rankLiteral === 'clear' ? null : Number(rankLiteral);
+    if (
+      jobId === undefined ||
+      !Number.isSafeInteger(version) ||
+      rankLiteral === undefined ||
+      (rank !== null && !Number.isSafeInteger(rank)) ||
+      reasonParts.length === 0
+    ) {
+      return this.reply(
+        update,
+        'Формат: /production_rank <jobId> <version> <rank|clear> <reason>',
+      );
+    }
+    const job = await this.productionApplication.setManualRank(
+      user,
+      jobId,
+      version,
+      rank,
+      reasonParts.join(' '),
+    );
+    return this.reply(
+      update,
+      `Manual rank обновлён: ${job.manualRank ?? 'clear'}, version ${job.version}.`,
+    );
+  }
+
+  private async startProductionRun(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionRuns === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [jobId, confirmation] = this.commandArgs(update);
+    if (jobId === undefined || confirmation !== 'CONFIRM') {
+      return this.reply(
+        update,
+        [
+          'Перед стартом подтвердите: verified profile, закрепление листа, clamps, origin/homing, инструмент, pen-up, preview, checksum и emergency stop.',
+          'Формат: /production_start <jobId> CONFIRM',
+        ].join('\n'),
+      );
+    }
+    const checklist: OperatorChecklist = {
+      profileVerified: true,
+      mediaSecured: true,
+      clampsClear: true,
+      originAndHomingChecked: true,
+      correctToolInstalled: true,
+      penRaised: true,
+      previewChecked: true,
+      checksumChecked: true,
+      emergencyStopAvailable: true,
+    };
+    const run = await this.productionRuns.start(user, jobId, checklist);
+    return this.reply(
+      update,
+      [
+        `Run ${run.id} запущен вручную.`,
+        ...run.operations.map(
+          (operation) =>
+            `${operation.sequenceNumber}. operation ${operation.id} page ${operation.pageNumber} tool ${operation.toolId} — ${operation.status}`,
+        ),
+      ].join('\n'),
+    );
+  }
+
+  private async startProductionOperation(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionRuns === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [operationId] = this.commandArgs(update);
+    if (operationId === undefined) {
+      return this.reply(
+        update,
+        'Формат: /production_operation_start <operationId>',
+      );
+    }
+    await this.productionRuns.startOperation(user, operationId);
+    return this.reply(
+      update,
+      'Operation отмечена RUNNING. Это ручной статус, не GRBL acknowledgement.',
+    );
+  }
+
+  private async completeProductionOperation(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionRuns === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [operationId] = this.commandArgs(update);
+    if (operationId === undefined) {
+      return this.reply(
+        update,
+        'Формат: /production_operation_complete <operationId>',
+      );
+    }
+    await this.productionRuns.completeOperation(user, operationId);
+    return this.reply(update, 'Operation завершена вручную.');
+  }
+
+  private async failProductionOperation(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionRuns === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [operationId, code, ...note] = this.commandArgs(update);
+    const allowed = [
+      'PAPER_DAMAGED',
+      'TOOL_FAILURE',
+      'PLOTTER_ALARM_REPORTED_MANUALLY',
+      'OTHER',
+    ] as const;
+    if (
+      operationId === undefined ||
+      code === undefined ||
+      !allowed.includes(code as (typeof allowed)[number]) ||
+      note.length === 0
+    ) {
+      return this.reply(
+        update,
+        'Формат: /production_operation_fail <operationId> <failureCode> <note>',
+      );
+    }
+    await this.productionRuns.failOperation(
+      user,
+      operationId,
+      code as (typeof allowed)[number],
+      note.join(' '),
+    );
+    return this.reply(update, 'Operation и run отмечены FAILED.');
+  }
+
+  private async finishProductionRun(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionRuns === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [runId, confirmation] = this.commandArgs(update);
+    if (runId === undefined || confirmation !== 'CONFIRM') {
+      return this.reply(update, 'Формат: /production_finish <runId> CONFIRM');
+    }
+    const run = await this.productionRuns.finish(user, runId);
+    return this.reply(update, `Run ${run.id}: ${run.status}.`);
+  }
+
+  private async abortProductionRun(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionRuns === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [runId, confirmation, ...reason] = this.commandArgs(update);
+    if (
+      runId === undefined ||
+      confirmation !== 'CONFIRM' ||
+      reason.length === 0
+    ) {
+      return this.reply(
+        update,
+        'Формат: /production_abort <runId> CONFIRM <reason>',
+      );
+    }
+    await this.productionRuns.abort(user, runId, reason.join(' '));
+    return this.reply(update, 'Run прерван и сохранён в истории.');
+  }
+
+  private async downloadProductionArtifact(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionCompiler === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [artifactId] = this.commandArgs(update);
+    if (artifactId === undefined) {
+      return this.reply(update, 'Формат: /production_download <artifactId>');
+    }
+    const artifact = await this.productionCompiler.getArtifact(
+      user,
+      artifactId,
+    );
+    return {
+      chatId: update.chatId,
+      text: `SHA-256: ${artifact.sha256}`,
+      document: {
+        body: artifact.body,
+        filename: `production-${artifactId}.${artifact.mediaType === 'application/x-gcode' ? 'nc' : 'json'}`,
+      },
+    };
+  }
+
+  private async createProductionReprint(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionApplication === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const [sourceJobId, scope, pageLiteral, confirmation, ...reason] =
+      this.commandArgs(update);
+    const pageNumber = Number(pageLiteral);
+    if (
+      sourceJobId === undefined ||
+      (scope !== 'page' && scope !== 'full') ||
+      !Number.isSafeInteger(pageNumber) ||
+      confirmation !== 'CONFIRM' ||
+      reason.length === 0
+    ) {
+      return this.reply(
+        update,
+        'Формат: /production_reprint <sourceJobId> <page|full> <pageNumber|0> CONFIRM <reason>',
+      );
+    }
+    const job = await this.productionApplication.createReprint(
+      user,
+      sourceJobId,
+      {
+        kind: scope === 'page' ? 'REPRINT_PAGE' : 'REPRINT_FULL',
+        pageNumber: scope === 'page' ? pageNumber : undefined,
+        reason: reason.join(' '),
+        idempotencyKey: `tg:${update.updateId.toString()}:production-reprint`,
+      },
+    );
+    return this.reply(update, `Reprint job ${job.id} создан: ${job.status}.`);
   }
 
   private async installCompilerAsset(

@@ -11,7 +11,8 @@
 ```text
 orders/{order-id}/source/{file-id}.docx
 orders/{order-id}/payments/{file-id}.pdf
-orders/{order-id}/compilations/{compilation-id}/page-001/{tool}.nc
+orders/{order-id}/production/{job-id}/nc/page-001/{tool}.nc
+orders/{order-id}/production/{job-id}/manifest.json
 orders/{order-id}/archives/{archive-id}.zip
 handwritings/{owner-id}/{profile-id}/{asset-id}
 ```
@@ -21,6 +22,8 @@ handwritings/{owner-id}/{profile-id}/{asset-id}
 На этапе 3 реализован только prefix `orders/{order-id}/source/{file-id}.docx`. Конкретный S3-compatible provider и private bucket должны быть выбраны до production deploy.
 
 На этапе 6 используется prefix `orders/{order-id}/compilations/{compilation-id}/`. В нём хранятся normalized/layout/vector/toolpath JSON, page SVG и manifest. Имена генерирует сервер; записи `CompilationArtifact` содержат SHA-256, size и media type. При failed job созданные objects удаляются best-effort и не публикуются в БД. Artifact read проверяет owner/admin, размер и checksum; public/signed URL не сохраняется.
+
+На этапе 7 production artifacts используют отдельный job-scoped prefix. NC filename строится только из server-side stable tool code; пользовательские имена не участвуют. После upload stream перечитывается и сверяется по size/SHA-256 до DB publication. `ProductionArtifact` неизменяем, а новая генерация/reprint использует новый job/key. Клиентский доступ запрещён; текущий Telegram admin flow скачивает checksum-проверенный stream через backend. Короткоживущий signed URL остаётся не реализован, пока узкий `StoragePort` не получит provider-neutral контракт подписи.
 
 ## Безопасная загрузка
 

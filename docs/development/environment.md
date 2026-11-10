@@ -44,6 +44,11 @@
 | `COMPILER_MAX_POINTS`              |                 нет | `2000000`             | Максимум vector points                                            |
 | `COMPILER_MAX_ARTIFACT_SIZE_BYTES` |                 нет | `10000000`            | Максимальный размер одного artifact                               |
 | `COMPILER_TEMP_DIRECTORY`          |                 нет | system temp           | Root уникальных временных каталогов                               |
+| `PRODUCTION_WORKER_ENABLED`        |                 нет | `true`                | Consumer подтверждённых payment events                            |
+| `PRODUCTION_WORKER_CONCURRENCY`    |                 нет | `1`                   | Зафиксировано в 1 для одного физического плоттера                 |
+| `GCODE_MAX_LINES`                  |                 нет | `1000000`             | Максимальное число строк одного NC                                |
+| `GCODE_MAX_FILE_SIZE_BYTES`        |                 нет | `50000000`            | Максимальный размер одного NC                                     |
+| `GCODE_GENERATION_TIMEOUT_MS`      |                 нет | `120000`              | Timeout генерации/валидации набора NC                             |
 
 Конфигурация валидируется до запуска приложения. Ошибочные значения останавливают запуск без вывода содержимого `DATABASE_URL`. `.env` игнорируется Git; `.env.example` содержит только placeholders.
 
@@ -100,3 +105,7 @@ Bank payment остаётся выключенным без card number и recei
 ## Compiler configuration
 
 Env управляет только deployment limits и worker lifecycle. Layout rules, numeric precision, optimizer budget, supported paper sizes и simulation timings находятся в immutable `CompilerConfigurationVersion` и входят в checksum результата. Миграция этапа 6 создаёт configuration v1. Первый active preset handwriting profile получает prototype asset через явный admin service; production asset автоматически не подменяется.
+
+## Production configuration
+
+Env задаёт только worker lifecycle и технические лимиты NC. Hardware values не берутся из env и не имеют defaults: администратор создаёт versioned `PlotterProfile(DRAFT)`, проводит физические измерения и явно подтверждает checklist перед `VERIFIED`. Production startup не требует профиль, но генерация NC без verified profile блокируется. `PRODUCTION_WORKER_CONCURRENCY` валидируется только как `1`, пока поддерживается один физический плоттер.

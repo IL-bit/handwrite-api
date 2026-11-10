@@ -150,7 +150,12 @@ export class PaymentReviewService {
                 version: { increment: 1 },
               },
             });
-          } else if (attempt.invoice.order.status === OrderStatus.PAID) {
+          } else if (
+            attempt.invoice.order.status === OrderStatus.PAID ||
+            attempt.invoice.order.status === OrderStatus.QUEUED ||
+            attempt.invoice.order.status === OrderStatus.IN_PRODUCTION ||
+            attempt.invoice.order.status === OrderStatus.READY
+          ) {
             await transaction.order.update({
               where: { id: attempt.invoice.orderId },
               data: {

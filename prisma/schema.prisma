@@ -28,30 +28,33 @@ enum TelegramUpdateStatus {
 }
 
 model User {
-  id                    String                        @id @default(cuid())
-  telegramId            BigInt                        @unique @map("telegram_id")
-  username              String?                       @db.VarChar(32)
-  firstName             String?                       @map("first_name") @db.VarChar(64)
-  lastName              String?                       @map("last_name") @db.VarChar(64)
-  languageCode          String?                       @map("language_code") @db.VarChar(35)
-  role                  UserRole                      @default(CLIENT)
-  isBlocked             Boolean                       @default(false) @map("is_blocked")
-  lastSeenAt            DateTime                      @default(now()) @map("last_seen_at")
-  createdAt             DateTime                      @default(now()) @map("created_at")
-  updatedAt             DateTime                      @updatedAt @map("updated_at")
-  orders                Order[]
-  botSession            BotSession?
-  orderEvents           OrderEvent[]                  @relation("OrderEventActor")
-  telegramNotifications TelegramNotification[]
-  tariffVersions        TariffVersion[]               @relation("TariffVersionCreator")
-  pricingConfigurations PricingConfigurationVersion[] @relation("PricingConfigurationCreator")
-  publishedPricing      PricingConfigurationVersion[] @relation("PricingConfigurationPublisher")
-  handwritingProfiles   HandwritingProfile[]
-  drawingAssessments    OrderDrawingAssessment[]      @relation("DrawingAssessmentActor")
-  adminAuditEvents      AdminAuditEvent[]
-  reviewedPayments      PaymentAttempt[]              @relation("PaymentAttemptReviewer")
-  approvedAdjustments   PricingAdjustment[]           @relation("PricingAdjustmentApprover")
-  requestedCompilations Compilation[]                 @relation("CompilationRequester")
+  id                      String                        @id @default(cuid())
+  telegramId              BigInt                        @unique @map("telegram_id")
+  username                String?                       @db.VarChar(32)
+  firstName               String?                       @map("first_name") @db.VarChar(64)
+  lastName                String?                       @map("last_name") @db.VarChar(64)
+  languageCode            String?                       @map("language_code") @db.VarChar(35)
+  role                    UserRole                      @default(CLIENT)
+  isBlocked               Boolean                       @default(false) @map("is_blocked")
+  lastSeenAt              DateTime                      @default(now()) @map("last_seen_at")
+  createdAt               DateTime                      @default(now()) @map("created_at")
+  updatedAt               DateTime                      @updatedAt @map("updated_at")
+  orders                  Order[]
+  botSession              BotSession?
+  orderEvents             OrderEvent[]                  @relation("OrderEventActor")
+  telegramNotifications   TelegramNotification[]
+  tariffVersions          TariffVersion[]               @relation("TariffVersionCreator")
+  pricingConfigurations   PricingConfigurationVersion[] @relation("PricingConfigurationCreator")
+  publishedPricing        PricingConfigurationVersion[] @relation("PricingConfigurationPublisher")
+  handwritingProfiles     HandwritingProfile[]
+  drawingAssessments      OrderDrawingAssessment[]      @relation("DrawingAssessmentActor")
+  adminAuditEvents        AdminAuditEvent[]
+  reviewedPayments        PaymentAttempt[]              @relation("PaymentAttemptReviewer")
+  approvedAdjustments     PricingAdjustment[]           @relation("PricingAdjustmentApprover")
+  requestedCompilations   Compilation[]                 @relation("CompilationRequester")
+  verifiedPlotterProfiles PlotterProfile[]              @relation("PlotterProfileVerifier")
+  startedProductionRuns   ProductionRun[]               @relation("ProductionRunStarter")
+  confirmedOperations     ProductionOperation[]         @relation("ProductionOperationConfirmer")
 
   @@map("users")
 }
@@ -61,6 +64,9 @@ enum OrderStatus {
   CONFIGURING
   AWAITING_PAYMENT
   PAID
+  QUEUED
+  IN_PRODUCTION
+  READY
   EXPIRED
   CANCELLED
 }
@@ -161,6 +167,7 @@ model Order {
   pricingAdjustments       PricingAdjustment[]
   paymentJobs              PaymentJob[]
   compilations             Compilation[]
+  productionJobs           ProductionJob[]
 
   @@index([userId])
   @@map("orders")
@@ -354,18 +361,20 @@ enum ToolType {
 }
 
 model Tool {
-  id          String               @id @default(cuid())
-  code        String               @unique @db.VarChar(64)
-  displayName String               @map("display_name") @db.VarChar(100)
-  type        ToolType
-  color       String               @db.VarChar(64)
-  variant     String?              @db.VarChar(64)
-  isActive    Boolean              @default(false) @map("is_active")
-  sortOrder   Int                  @default(0) @map("sort_order")
-  createdAt   DateTime             @default(now()) @map("created_at")
-  updatedAt   DateTime             @updatedAt @map("updated_at")
-  selections  OrderToolSelection[]
+  id                   String                @id @default(cuid())
+  code                 String                @unique @db.VarChar(64)
+  displayName          String                @map("display_name") @db.VarChar(100)
+  type                 ToolType
+  color                String                @db.VarChar(64)
+  variant              String?               @db.VarChar(64)
+  isActive             Boolean               @default(false) @map("is_active")
+  sortOrder            Int                   @default(0) @map("sort_order")
+  createdAt            DateTime              @default(now()) @map("created_at")
+  updatedAt            DateTime              @updatedAt @map("updated_at")
+  selections           OrderToolSelection[]
   compilationArtifacts CompilationArtifact[]
+  productionArtifacts  ProductionArtifact[]
+  productionOperations ProductionOperation[]
 
   @@index([isActive, sortOrder])
   @@map("tools")
@@ -763,16 +772,16 @@ enum HandwritingAssetStatus {
 }
 
 model HandwritingAsset {
-  id              String                 @id @default(cuid())
-  profileId       String                 @map("profile_id")
-  profile         HandwritingProfile     @relation(fields: [profileId], references: [id], onDelete: Restrict)
-  version         Int
-  schemaVersion   Int                    @map("schema_version")
-  status          HandwritingAssetStatus @default(ACTIVE)
-  data            Json
-  sha256          String                 @db.Char(64)
-  createdAt       DateTime               @default(now()) @map("created_at")
-  compilations    Compilation[]
+  id            String                 @id @default(cuid())
+  profileId     String                 @map("profile_id")
+  profile       HandwritingProfile     @relation(fields: [profileId], references: [id], onDelete: Restrict)
+  version       Int
+  schemaVersion Int                    @map("schema_version")
+  status        HandwritingAssetStatus @default(ACTIVE)
+  data          Json
+  sha256        String                 @db.Char(64)
+  createdAt     DateTime               @default(now()) @map("created_at")
+  compilations  Compilation[]
 
   @@unique([profileId, version])
   @@index([profileId, status, version])
@@ -785,14 +794,14 @@ enum CompilerConfigurationStatus {
 }
 
 model CompilerConfigurationVersion {
-  id           String                      @id @default(cuid())
-  version      Int                         @unique
-  schemaVersion Int                        @map("schema_version")
-  status       CompilerConfigurationStatus @default(ACTIVE)
+  id            String                      @id @default(cuid())
+  version       Int                         @unique
+  schemaVersion Int                         @map("schema_version")
+  status        CompilerConfigurationStatus @default(ACTIVE)
   configuration Json
-  checksum     String                      @db.Char(64)
-  createdAt    DateTime                    @default(now()) @map("created_at")
-  compilations Compilation[]
+  checksum      String                      @db.Char(64)
+  createdAt     DateTime                    @default(now()) @map("created_at")
+  compilations  Compilation[]
 
   @@index([status, version])
   @@map("compiler_configuration_versions")
@@ -824,37 +833,39 @@ enum CompilationJobStatus {
 }
 
 model Compilation {
-  id                       String                       @id @default(cuid())
-  orderId                  String                       @map("order_id")
-  order                    Order                        @relation(fields: [orderId], references: [id], onDelete: Restrict)
-  sourceFileId             String                       @map("source_file_id")
-  sourceFile               OrderFile                    @relation(fields: [sourceFileId], references: [id], onDelete: Restrict)
-  documentAnalysisId       String                       @map("document_analysis_id")
-  documentAnalysis         DocumentAnalysis             @relation(fields: [documentAnalysisId], references: [id], onDelete: Restrict)
-  handwritingProfileId     String                       @map("handwriting_profile_id")
-  handwritingProfile       HandwritingProfile           @relation(fields: [handwritingProfileId], references: [id], onDelete: Restrict)
-  handwritingAssetId       String                       @map("handwriting_asset_id")
-  handwritingAsset         HandwritingAsset             @relation(fields: [handwritingAssetId], references: [id], onDelete: Restrict)
-  compilerConfigurationId  String                       @map("compiler_configuration_id")
-  compilerConfiguration    CompilerConfigurationVersion @relation(fields: [compilerConfigurationId], references: [id], onDelete: Restrict)
-  requestedByUserId        String                       @map("requested_by_user_id")
-  requestedBy              User                         @relation("CompilationRequester", fields: [requestedByUserId], references: [id], onDelete: Restrict)
-  status                   CompilationStatus            @default(QUEUED)
-  inputSnapshot            Json                         @map("input_snapshot")
-  inputChecksum            String                       @map("input_checksum") @db.Char(64)
-  compilerVersion          String                       @map("compiler_version") @db.VarChar(64)
-  configurationVersion     Int                          @map("configuration_version")
-  statistics               Json?
-  warnings                 Json?
-  result                   Json?
-  failureCode              String?                      @map("failure_code") @db.VarChar(64)
-  failureDetails           Json?                        @map("failure_details")
-  startedAt                DateTime?                    @map("started_at")
-  completedAt              DateTime?                    @map("completed_at")
-  createdAt                DateTime                     @default(now()) @map("created_at")
-  updatedAt                DateTime                     @updatedAt @map("updated_at")
-  artifacts                CompilationArtifact[]
-  job                      CompilationJob?
+  id                      String                       @id @default(cuid())
+  orderId                 String                       @map("order_id")
+  order                   Order                        @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  sourceFileId            String                       @map("source_file_id")
+  sourceFile              OrderFile                    @relation(fields: [sourceFileId], references: [id], onDelete: Restrict)
+  documentAnalysisId      String                       @map("document_analysis_id")
+  documentAnalysis        DocumentAnalysis             @relation(fields: [documentAnalysisId], references: [id], onDelete: Restrict)
+  handwritingProfileId    String                       @map("handwriting_profile_id")
+  handwritingProfile      HandwritingProfile           @relation(fields: [handwritingProfileId], references: [id], onDelete: Restrict)
+  handwritingAssetId      String                       @map("handwriting_asset_id")
+  handwritingAsset        HandwritingAsset             @relation(fields: [handwritingAssetId], references: [id], onDelete: Restrict)
+  compilerConfigurationId String                       @map("compiler_configuration_id")
+  compilerConfiguration   CompilerConfigurationVersion @relation(fields: [compilerConfigurationId], references: [id], onDelete: Restrict)
+  requestedByUserId       String                       @map("requested_by_user_id")
+  requestedBy             User                         @relation("CompilationRequester", fields: [requestedByUserId], references: [id], onDelete: Restrict)
+  status                  CompilationStatus            @default(QUEUED)
+  inputSnapshot           Json                         @map("input_snapshot")
+  inputChecksum           String                       @map("input_checksum") @db.Char(64)
+  compilerVersion         String                       @map("compiler_version") @db.VarChar(64)
+  configurationVersion    Int                          @map("configuration_version")
+  statistics              Json?
+  warnings                Json?
+  result                  Json?
+  failureCode             String?                      @map("failure_code") @db.VarChar(64)
+  failureDetails          Json?                        @map("failure_details")
+  startedAt               DateTime?                    @map("started_at")
+  completedAt             DateTime?                    @map("completed_at")
+  createdAt               DateTime                     @default(now()) @map("created_at")
+  updatedAt               DateTime                     @updatedAt @map("updated_at")
+  artifacts               CompilationArtifact[]
+  job                     CompilationJob?
+  productionJobs          ProductionJob[]
+  productionArtifacts     ProductionArtifact[]
 
   @@index([orderId, createdAt])
   @@index([status, createdAt])
@@ -898,4 +909,183 @@ model CompilationJob {
 
   @@index([status, availableAt])
   @@map("compilation_jobs")
+}
+
+enum PlotterProfileStatus {
+  DRAFT
+  VERIFIED
+  RETIRED
+}
+
+model PlotterProfile {
+  id                    String               @id @default(cuid())
+  plotterCode           String               @map("plotter_code") @db.VarChar(64)
+  version               Int
+  status                PlotterProfileStatus @default(DRAFT)
+  firmwareName          String               @map("firmware_name") @db.VarChar(64)
+  firmwareVersion       String               @map("firmware_version") @db.VarChar(64)
+  configuration         Json
+  configurationChecksum String               @map("configuration_checksum") @db.Char(64)
+  verifiedByUserId      String?              @map("verified_by_user_id")
+  verifiedBy            User?                @relation("PlotterProfileVerifier", fields: [verifiedByUserId], references: [id], onDelete: Restrict)
+  verifiedAt            DateTime?            @map("verified_at")
+  createdAt             DateTime             @default(now()) @map("created_at")
+  updatedAt             DateTime             @updatedAt @map("updated_at")
+  productionJobs        ProductionJob[]
+
+  @@unique([plotterCode, version])
+  @@unique([plotterCode, firmwareName, firmwareVersion, configurationChecksum], map: "plotter_profiles_identity_configuration_checksum_key")
+  @@index([plotterCode, status, version])
+  @@map("plotter_profiles")
+}
+
+enum ProductionJobKind {
+  INITIAL
+  REPRINT_PAGE
+  REPRINT_FULL
+}
+
+enum ProductionJobStatus {
+  QUEUED
+  COMPILING
+  READY_TO_PRINT
+  PRINTING
+  FINISHED
+  FAILED
+  CANCELLED
+}
+
+enum ProductionServiceClass {
+  STANDARD
+  EXPRESS
+}
+
+model ProductionJob {
+  id                       String                 @id @default(cuid())
+  publicId                 String                 @unique @default(uuid()) @map("public_id") @db.Uuid
+  orderId                  String                 @map("order_id")
+  order                    Order                  @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  kind                     ProductionJobKind      @default(INITIAL)
+  status                   ProductionJobStatus    @default(QUEUED)
+  compilationId            String?                @map("compilation_id")
+  compilation              Compilation?           @relation(fields: [compilationId], references: [id], onDelete: Restrict)
+  plotterProfileId         String?                @map("plotter_profile_id")
+  plotterProfile           PlotterProfile?        @relation(fields: [plotterProfileId], references: [id], onDelete: Restrict)
+  plotterProfileVersion    Int?                   @map("plotter_profile_version")
+  plotterProfileChecksum   String?                @map("plotter_profile_checksum") @db.Char(64)
+  requestedDeadline        DateTime?              @map("requested_deadline")
+  serviceClass             ProductionServiceClass @map("service_class")
+  estimatedDurationSeconds Int?                   @map("estimated_duration_seconds")
+  paymentHold              Boolean                @default(false) @map("payment_hold")
+  manualRank               Int?                   @map("manual_rank")
+  manualRankReason         String?                @map("manual_rank_reason") @db.VarChar(500)
+  reprintPageNumber        Int?                   @map("reprint_page_number")
+  reprintReason            String?                @map("reprint_reason") @db.VarChar(500)
+  isMandatory              Boolean                @default(true) @map("is_mandatory")
+  failureCode              String?                @map("failure_code") @db.VarChar(64)
+  failureReason            String?                @map("failure_reason") @db.VarChar(500)
+  idempotencyKey           String                 @unique @map("idempotency_key") @db.VarChar(191)
+  queuedAt                 DateTime               @default(now()) @map("queued_at")
+  startedAt                DateTime?              @map("started_at")
+  completedAt              DateTime?              @map("completed_at")
+  cancelledAt              DateTime?              @map("cancelled_at")
+  version                  Int                    @default(1)
+  createdAt                DateTime               @default(now()) @map("created_at")
+  updatedAt                DateTime               @updatedAt @map("updated_at")
+  artifacts                ProductionArtifact[]
+  runs                     ProductionRun[]
+
+  @@index([status, queuedAt])
+  @@index([orderId, createdAt])
+  @@map("production_jobs")
+}
+
+enum ProductionArtifactKind {
+  NC
+  MANIFEST
+}
+
+model ProductionArtifact {
+  id               String                 @id @default(cuid())
+  productionJobId  String                 @map("production_job_id")
+  productionJob    ProductionJob          @relation(fields: [productionJobId], references: [id], onDelete: Restrict)
+  compilationId    String                 @map("compilation_id")
+  compilation      Compilation            @relation(fields: [compilationId], references: [id], onDelete: Restrict)
+  kind             ProductionArtifactKind
+  pageNumber       Int?                   @map("page_number")
+  toolId           String?                @map("tool_id")
+  tool             Tool?                  @relation(fields: [toolId], references: [id], onDelete: Restrict)
+  storageKey       String                 @unique @map("storage_key") @db.VarChar(512)
+  sha256           String                 @db.Char(64)
+  sizeBytes        BigInt                 @map("size_bytes")
+  lineCount        Int                    @map("line_count")
+  mediaType        String                 @map("media_type") @db.VarChar(127)
+  generatorVersion String                 @map("generator_version") @db.VarChar(64)
+  metadata         Json
+  createdAt        DateTime               @default(now()) @map("created_at")
+  operations       ProductionOperation[]
+
+  @@unique([productionJobId, kind, pageNumber, toolId], map: "production_artifacts_job_kind_page_tool_key")
+  @@index([productionJobId, kind, pageNumber], map: "production_artifacts_job_kind_page_idx")
+  @@map("production_artifacts")
+}
+
+enum ProductionRunStatus {
+  READY
+  RUNNING
+  PAUSED
+  COMPLETED
+  FAILED
+  ABORTED
+}
+
+model ProductionRun {
+  id                     String                @id @default(cuid())
+  productionJobId        String                @map("production_job_id")
+  productionJob          ProductionJob         @relation(fields: [productionJobId], references: [id], onDelete: Restrict)
+  attemptNumber          Int                   @map("attempt_number")
+  status                 ProductionRunStatus   @default(READY)
+  checklistSnapshot      Json                  @map("checklist_snapshot")
+  plotterProfileChecksum String                @map("plotter_profile_checksum") @db.Char(64)
+  startedByUserId        String                @map("started_by_user_id")
+  startedBy              User                  @relation("ProductionRunStarter", fields: [startedByUserId], references: [id], onDelete: Restrict)
+  startedAt              DateTime              @default(now()) @map("started_at")
+  completedAt            DateTime?             @map("completed_at")
+  failureCode            String?               @map("failure_code") @db.VarChar(64)
+  failureNote            String?               @map("failure_note") @db.VarChar(500)
+  operations             ProductionOperation[]
+
+  @@unique([productionJobId, attemptNumber], map: "production_runs_job_attempt_key")
+  @@index([productionJobId, status], map: "production_runs_job_status_idx")
+  @@map("production_runs")
+}
+
+enum ProductionOperationStatus {
+  PENDING
+  READY
+  RUNNING
+  COMPLETED
+  FAILED
+  SKIPPED
+}
+
+model ProductionOperation {
+  id                String                    @id @default(cuid())
+  productionRunId   String                    @map("production_run_id")
+  productionRun     ProductionRun             @relation(fields: [productionRunId], references: [id], onDelete: Restrict)
+  sequenceNumber    Int                       @map("sequence_number")
+  pageNumber        Int                       @map("page_number")
+  toolId            String                    @map("tool_id")
+  tool              Tool                      @relation(fields: [toolId], references: [id], onDelete: Restrict)
+  ncArtifactId      String                    @map("nc_artifact_id")
+  ncArtifact        ProductionArtifact        @relation(fields: [ncArtifactId], references: [id], onDelete: Restrict)
+  status            ProductionOperationStatus @default(PENDING)
+  startedAt         DateTime?                 @map("started_at")
+  completedAt       DateTime?                 @map("completed_at")
+  confirmedByUserId String?                   @map("confirmed_by_user_id")
+  confirmedBy       User?                     @relation("ProductionOperationConfirmer", fields: [confirmedByUserId], references: [id], onDelete: Restrict)
+
+  @@unique([productionRunId, sequenceNumber], map: "production_operations_run_sequence_key")
+  @@index([productionRunId, status], map: "production_operations_run_status_idx")
+  @@map("production_operations")
 }

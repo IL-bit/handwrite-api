@@ -506,5 +506,38 @@ export function validateEnvironment(
     ),
     COMPILER_TEMP_DIRECTORY:
       readOptionalString(values.COMPILER_TEMP_DIRECTORY) ?? tmpdir(),
+    PRODUCTION_WORKER_ENABLED: readBoolean(
+      'PRODUCTION_WORKER_ENABLED',
+      values.PRODUCTION_WORKER_ENABLED,
+      true,
+    ),
+    PRODUCTION_WORKER_CONCURRENCY: readInteger(
+      'PRODUCTION_WORKER_CONCURRENCY',
+      values.PRODUCTION_WORKER_CONCURRENCY,
+      1,
+      1,
+      1,
+    ),
+    GCODE_MAX_LINES: readInteger(
+      'GCODE_MAX_LINES',
+      values.GCODE_MAX_LINES,
+      1_000_000,
+      10,
+      5_000_000,
+    ),
+    GCODE_MAX_FILE_SIZE_BYTES: readInteger(
+      'GCODE_MAX_FILE_SIZE_BYTES',
+      values.GCODE_MAX_FILE_SIZE_BYTES,
+      50_000_000,
+      1_024,
+      250_000_000,
+    ),
+    GCODE_GENERATION_TIMEOUT_MS: readInteger(
+      'GCODE_GENERATION_TIMEOUT_MS',
+      values.GCODE_GENERATION_TIMEOUT_MS,
+      120_000,
+      1_000,
+      3_600_000,
+    ),
   };
 }

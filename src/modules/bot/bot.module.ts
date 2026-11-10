@@ -11,6 +11,7 @@ import { TelegramFileClient } from './telegram-file.client.js';
 import { PricingModule } from '../pricing/pricing.module.js';
 import { CatalogModule } from '../catalog/catalog.module.js';
 import { CompilerModule } from '../compiler/compiler.module.js';
+import { ProductionModule } from '../production/production.module.js';
 
 @Module({
   imports: [
@@ -21,6 +22,7 @@ import { CompilerModule } from '../compiler/compiler.module.js';
     PricingModule,
     CatalogModule,
     CompilerModule,
+    ProductionModule,
   ],
   controllers: [BotController],
   providers: [

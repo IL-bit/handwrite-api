@@ -1,0 +1,251 @@
+import {
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma, type User } from '../../generated/prisma/client.js';
+import {
+  OrderStatus,
+  ProductionJobKind,
+  ProductionJobStatus,
+  ProductionServiceClass,
+  UserRole,
+} from '../../generated/prisma/enums.js';
+import { PrismaService } from '../../database/prisma.service.js';
+
+function isConcurrentWrite(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error.code === 'P2002' || error.code === 'P2034')
+  );
+}
+
+@Injectable()
+export class ProductionApplicationService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async ensureInitialForPaidOrder(orderId: string) {
+    const idempotencyKey = `initial:${orderId}`;
+    try {
+      return await this.prisma.$transaction(
+        async (transaction) => {
+          const existing = await transaction.productionJob.findUnique({
+            where: { idempotencyKey },
+          });
+          if (existing !== null) return existing;
+          const order = await transaction.order.findUnique({
+            where: { id: orderId },
+          });
+          if (order === null) throw new NotFoundException('Order not found');
+          if (order.status !== OrderStatus.PAID || order.paymentHold) {
+            throw new ConflictException('Paid order without hold is required');
+          }
+          const job = await transaction.productionJob.create({
+            data: {
+              orderId,
+              requestedDeadline: order.requestedDeadline,
+              serviceClass:
+                order.urgency === 'EXPRESS'
+                  ? ProductionServiceClass.EXPRESS
+                  : ProductionServiceClass.STANDARD,
+              paymentHold: false,
+              idempotencyKey,
+            },
+          });
+          await transaction.order.update({
+            where: { id: orderId },
+            data: { status: OrderStatus.QUEUED, version: { increment: 1 } },
+          });
+          await transaction.orderEvent.create({
+            data: {
+              orderId,
+              type: 'PRODUCTION_JOB_QUEUED',
+              actorKind: 'SYSTEM',
+              idempotencyKey: `production:${job.id}:queued`,
+              metadata: { productionJobId: job.id },
+            },
+          });
+          return job;
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      );
+    } catch (error) {
+      if (isConcurrentWrite(error)) {
+        const existing = await this.prisma.productionJob.findUnique({
+          where: { idempotencyKey },
+        });
+        if (existing !== null) return existing;
+      }
+      throw error;
+    }
+  }
+
+  async setManualRank(
+    admin: User,
+    jobId: string,
+    expectedVersion: number,
+    rank: number | null,
+    reason: string,
+  ) {
+    this.assertAdmin(admin);
+    const normalizedReason = reason.trim();
+    if (
+      (rank !== null && (!Number.isSafeInteger(rank) || rank < 1)) ||
+      normalizedReason.length === 0 ||
+      normalizedReason.length > 500
+    ) {
+      throw new ConflictException('Valid rank and reason are required');
+    }
+    return this.prisma.$transaction(async (transaction) => {
+      const updated = await transaction.productionJob.updateMany({
+        where: {
+          id: jobId,
+          version: expectedVersion,
+          status: {
+            in: [
+              ProductionJobStatus.QUEUED,
+              ProductionJobStatus.COMPILING,
+              ProductionJobStatus.READY_TO_PRINT,
+            ],
+          },
+        },
+        data: {
+          manualRank: rank,
+          manualRankReason: normalizedReason,
+          version: { increment: 1 },
+        },
+      });
+      if (updated.count !== 1) {
+        throw new ConflictException('Production job was changed');
+      }
+      await transaction.adminAuditEvent.create({
+        data: {
+          actorUserId: admin.id,
+          action: 'SET_PRODUCTION_MANUAL_RANK',
+          entityType: 'ProductionJob',
+          entityId: jobId,
+          metadata: { rank, reason: normalizedReason },
+        },
+      });
+      return transaction.productionJob.findUniqueOrThrow({
+        where: { id: jobId },
+      });
+    });
+  }
+
+  async createReprint(
+    admin: User,
+    sourceJobId: string,
+    input: {
+      kind: 'REPRINT_PAGE' | 'REPRINT_FULL';
+      pageNumber?: number;
+      reason: string;
+      idempotencyKey: string;
+    },
+  ) {
+    this.assertAdmin(admin);
+    const reason = input.reason.trim();
+    if (
+      reason.length === 0 ||
+      reason.length > 500 ||
+      input.idempotencyKey.length === 0 ||
+      input.idempotencyKey.length > 191 ||
+      (input.kind === 'REPRINT_PAGE' &&
+        (!Number.isSafeInteger(input.pageNumber) ||
+          (input.pageNumber ?? 0) < 1))
+    ) {
+      throw new ConflictException(
+        'Valid reprint scope and reason are required',
+      );
+    }
+    return this.prisma.$transaction(async (transaction) => {
+      const existing = await transaction.productionJob.findUnique({
+        where: { idempotencyKey: input.idempotencyKey },
+      });
+      if (existing !== null) return existing;
+      const source = await transaction.productionJob.findUnique({
+        where: { id: sourceJobId },
+      });
+      if (
+        source === null ||
+        source.compilationId === null ||
+        source.plotterProfileId === null
+      ) {
+        throw new ConflictException(
+          'Prepared source production job is required',
+        );
+      }
+      const job = await transaction.productionJob.create({
+        data: {
+          orderId: source.orderId,
+          kind:
+            input.kind === 'REPRINT_PAGE'
+              ? ProductionJobKind.REPRINT_PAGE
+              : ProductionJobKind.REPRINT_FULL,
+          serviceClass: source.serviceClass,
+          requestedDeadline: source.requestedDeadline,
+          reprintPageNumber:
+            input.kind === 'REPRINT_PAGE' ? input.pageNumber : null,
+          reprintReason: reason,
+          idempotencyKey: input.idempotencyKey,
+        },
+      });
+      if (source.status === ProductionJobStatus.FAILED && source.isMandatory) {
+        await transaction.productionJob.update({
+          where: { id: source.id },
+          data: { isMandatory: false, version: { increment: 1 } },
+        });
+      }
+      await transaction.adminAuditEvent.create({
+        data: {
+          actorUserId: admin.id,
+          action: 'CREATE_PRODUCTION_REPRINT',
+          entityType: 'ProductionJob',
+          entityId: job.id,
+          metadata: {
+            sourceJobId,
+            kind: input.kind,
+            pageNumber: input.pageNumber,
+            reason,
+          },
+        },
+      });
+      return job;
+    });
+  }
+
+  async cancel(admin: User, jobId: string, expectedVersion: number) {
+    this.assertAdmin(admin);
+    const cancelledAt = new Date();
+    const cancelled = await this.prisma.productionJob.updateMany({
+      where: {
+        id: jobId,
+        version: expectedVersion,
+        status: {
+          in: [
+            ProductionJobStatus.QUEUED,
+            ProductionJobStatus.COMPILING,
+            ProductionJobStatus.READY_TO_PRINT,
+          ],
+        },
+      },
+      data: {
+        status: ProductionJobStatus.CANCELLED,
+        cancelledAt,
+        version: { increment: 1 },
+      },
+    });
+    if (cancelled.count !== 1) {
+      throw new ConflictException('Production job cannot be cancelled');
+    }
+  }
+
+  private assertAdmin(user: User): void {
+    if (user.role !== UserRole.ADMIN || user.isBlocked) {
+      throw new ForbiddenException('Administrator access required');
+    }
+  }
+}

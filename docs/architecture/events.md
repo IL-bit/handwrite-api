@@ -40,3 +40,7 @@ Worker выбирает задания через PostgreSQL locking (`FOR UPDAT
 ## Компиляция этапа 6
 
 `CompilationJob` создаётся в одной транзакции с `Compilation(QUEUED)` и audit event. Worker использует lease, attempts и heartbeat; late completion проверяет `RUNNING` status перед публикацией. После commit результата создаётся `compilation.completed.v1` с внутренними compilation/order IDs и временем. Текст документа, geometry, storage keys и signed URL в outbox отсутствуют.
+
+## Производство этапа 7
+
+Production worker обрабатывает только `payment.confirmed.v1`. Если заказ уже полностью `PAID` и hold снят, создаётся ровно один job с key `initial:{orderId}` и заказ переходит в `QUEUED`; событие частичной оплаты помечается обработанным без запуска производства. `PRODUCTION_NC_READY` фиксирует profile/manifest checksums. Завершение всех ручных операций атомарно создаёт `production.completed.v1` и переводит агрегат в `READY` только при отсутствии других mandatory jobs.

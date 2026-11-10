@@ -33,6 +33,10 @@ Unit DOCX fixtures генерируются во временном катало
 
 Compiler unit suite использует in-memory validated OOXML parts и фиксированный polyline asset. Она проверяет normalization, heading/format categories, explicit page break, A4 bounds, deterministic vectorization, missing glyph/unsupported table, optimizer geometry/draw-distance invariants, toolpath state machine и SVG escaping/security. PostgreSQL compilation lease/idempotency, storage publication/cleanup и full worker e2e требуют `TEST_DATABASE_URL` и отдельного integration fixture.
 
+Production unit suite проверяет profile cross-field validation/checksum, rotation `0/90/180/270`, inclusive workspace и forbidden-segment rejection, deterministic golden GRBL lines, parser allowlist, rejection `$`/arcs/exponent notation, round-trip draw geometry, final pen-up, queue aging/stability и state machines. `production.integration-spec.ts` на PostgreSQL проверяет concurrent initial job idempotency и DB trigger неизменяемости verified profile.
+
+`production.e2e-spec.ts` проверяет, что оплаченный заказ появляется в объяснимой Telegram admin queue, а клиент не получает production data.
+
 `pricing.service.spec.ts` использует только явно названные `TEST_*` rules и покрывает Decimal base price, drawing allowance, фактически присутствующие tool categories, handwriting/media, границы скидок, minimum order, округление, determinism, immutability и monotonic base amount. PostgreSQL migration/concurrency проверки publish и quote acceptance должны выполняться на чистой выделенной database; без неё этап 4 не считается полностью проверенным.
 
 Без `TEST_DATABASE_URL` DB-dependent suites намеренно завершаются ошибкой с понятным сообщением, поэтому их нельзя принять за успешно пропущенные.
@@ -54,7 +58,7 @@ git diff --check
 
 Перед merge также проверяются отсутствие `.env`, `dist`, `coverage`, `.jest-cache` и generated Prisma Client в Git.
 
-Fake transport вызывает тот же `BotService`, который используется Telegraf-адаптером, и сохраняет ответы в памяти. Настоящий bot token и production bucket в automated tests не используются. Pricing admin-команды используют draft/checksum confirmation. Hardware acceptance остаётся отдельным набором для будущего plotter/GRBL этапа.
+Fake transport вызывает тот же `BotService`, который используется Telegraf-адаптером, и сохраняет ответы в памяти. Настоящий bot token и production bucket в automated tests не используются. Pricing admin-команды используют draft/checksum confirmation. Hardware acceptance выполняется по `docs/operations/hardware-acceptance-report.md`; без заполненного отчёта software tests не разрешают считать NC production-ready.
 
 ## Payments
 
@@ -65,3 +69,7 @@ Unit suite покрывает invoice/payment transitions, TRON hash format, Dec
 ## Compiler
 
 Целевой unit suite запускается вместе с `npm test`. Перед production обязательны clean-database migration, два конкурентных worker-а, restart/late worker, artifact cleanup, private S3 contract и повторная компиляция одного input в двух чистых запусках. Benchmark фиксирует normalization/layout/vector/optimization/preview time, strokes/points throughput, peak memory и artifact sizes; без утверждённого representative DOCX его результаты не считаются production limits.
+
+## Production
+
+Перед merge отдельно запускаются golden G-code и workspace suites вместе с `npm test`, PostgreSQL production integration через `TEST_DATABASE_URL`, clean migration и storage checksum flow. Физические corner/Z/feed/tool-change/abort тесты выполняются оператором на расходном листе; measured values, profile checksum, NC checksum, reviewer и timestamp сохраняются в acceptance report.

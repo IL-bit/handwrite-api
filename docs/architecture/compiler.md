@@ -66,3 +66,14 @@ DOCX
 - Manifest не содержит public URL и строится без изменчивых storage keys, поэтому checksum воспроизводим для одинаковой геометрии и версий.
 
 Точный supported subset зафиксирован в [compiler-supported-features.md](compiler-supported-features.md).
+
+## Production extension этапа 7
+
+Production не изменяет `CompilationResult` этапа 6. `ProductionCompilerService` читает checksum-проверенный `TOOLPATH`, применяет одну rotation/translation матрицу подтверждённого `MediaPlacement` и публикует отдельные immutable `ProductionArtifact`.
+
+Перед публикацией NC выполняются две независимые проверки:
+
+1. typed geometry проверяется на finite coordinates, printable/workspace bounds и пересечение profile/clamp forbidden zones;
+2. готовый ASCII NC заново разбирается минимальным parser-ом, после чего проверяются allowlist, units, absolute mode, X/Y/Z/feed, final pen-up и совпадение draw geometry в tolerance `0.001 mm`.
+
+Поддерживается только line subset `G21`, `G90`, `G0 X Y`, `G1 Z F`, `G1 X Y F`. `$`-команды, arcs, relative positioning, смена units, `M` commands, comments и exponent notation отклоняются. Один `(page, tool)` создаёт один `.nc`; production manifest связывает NC с compilation/profile/generator checksums и ручной последовательностью оператора.

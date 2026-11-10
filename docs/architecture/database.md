@@ -107,6 +107,14 @@ PricingConfiguration 1---* PricingConfigurationVersion
 - `CompilationArtifact` допускает только normalized/layout/vector/toolpath/SVG/manifest kinds. Storage key уникален, размер положителен, NC kind отсутствует.
 - Partial unique index запрещает две active compilation одного заказа. SQL trigger запрещает изменение snapshot после insert.
 
+## Реализация этапа 7
+
+- `PlotterProfile` версионируется по `(plotterCode, version)` и checksum; partial unique index допускает один `VERIFIED` профиль, trigger запрещает изменение verified/retired snapshot.
+- `ProductionJob` хранит deadline/service/manual rank snapshots, optimistic `version`, точные compilation/profile version/checksum и отдельные initial/reprint records.
+- `ProductionArtifact` отделён от preview artifacts: один NC на `(job, page, tool)`, один manifest на job, положительные size/line count и DB-level immutability.
+- `ProductionRun` и `ProductionOperation` сохраняют ручной checklist, actor, последовательность и failure history. Partial unique index не допускает два active run одного job.
+- `OrderStatus` расширен состояниями `QUEUED`, `IN_PRODUCTION`, `READY`; terminal delivery status остаётся следующим этапом.
+
 ## Транзакционные границы
 
 В одной транзакции выполняются: переход состояния агрегата, append `OrderEvent` и запись `OutboxMessage`/`Job`. Подтверждение платежа блокирует или условно обновляет invoice/payment rows и не допускает повторного зачисления. Внешний storage и Telegram вызываются после commit через jobs.
