@@ -38,6 +38,7 @@
 - [Открытые вопросы](development/open-questions.md)
 - [Owner ENV checklist](deployment/owner-env-checklist.md)
 - [Railway deployment](deployment/railway-deployment.md)
+- [Администрирование Telegram-бота](operations/telegram.md)
 - [Release checklist](deployment/release-checklist.md)
 - [Rollback](deployment/rollback.md)
 - [Monitoring and alerts](operations/monitoring-and-alerts.md)
