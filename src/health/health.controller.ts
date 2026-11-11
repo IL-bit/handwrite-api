@@ -6,7 +6,7 @@ import {
   type StoragePort,
 } from '../modules/storage/storage.port.js';
 
-export const REQUIRED_MIGRATION = '20261111010000_plotter_gateway';
+export const REQUIRED_MIGRATION = '20261112120000_bot_ui_navigation';
 
 interface ReadinessResponse {
   status: 'ok' | 'error';

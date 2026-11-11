@@ -129,6 +129,9 @@ enum BotSessionState {
   UPLOADING_DOCUMENT
   AWAITING_A3_CONFIRMATION
   AWAITING_CANCEL_CONFIRMATION
+  ADMIN_TARIFF_WIZARD
+  ADMIN_PRICING_INPUT
+  ADMIN_PRICING_PUBLISH_CONFIRMATION
 }
 
 enum TelegramNotificationStatus {
@@ -291,15 +294,17 @@ model DocumentJob {
 }
 
 model BotSession {
-  userId      String           @id @map("user_id")
-  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  state       BotSessionState  @default(IDLE)
-  orderId     String?          @map("order_id")
-  order       Order?           @relation(fields: [orderId], references: [id], onDelete: SetNull)
-  returnState BotSessionState? @map("return_state")
-  expiresAt   DateTime         @map("expires_at")
-  version     Int              @default(1)
-  updatedAt   DateTime         @updatedAt @map("updated_at")
+  userId          String           @id @map("user_id")
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  state           BotSessionState  @default(IDLE)
+  orderId         String?          @map("order_id")
+  order           Order?           @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  returnState     BotSessionState? @map("return_state")
+  flowData        Json?            @map("flow_data")
+  screenMessageId Int?             @map("screen_message_id")
+  expiresAt       DateTime         @map("expires_at")
+  version         Int              @default(1)
+  updatedAt       DateTime         @updatedAt @map("updated_at")
 
   @@index([expiresAt])
   @@map("bot_sessions")

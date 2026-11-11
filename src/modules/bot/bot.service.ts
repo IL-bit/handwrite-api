@@ -1,11 +1,19 @@
-import { Injectable, Optional } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Readable } from 'node:stream';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
-import type { User } from '../../generated/prisma/client.js';
+import { Prisma, type User } from '../../generated/prisma/client.js';
 import {
   BotSessionState,
   HandwritingProfileStatus,
+  IncludedDrawingType,
   OrderMediaType,
   OrderUrgency,
   TelegramUpdateStatus,
@@ -19,6 +27,7 @@ import { OrdersService } from '../orders/orders.service.js';
 import { DocumentProcessingService } from '../document-processing/document-processing.service.js';
 import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
 import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
+import { CatalogQueryService } from '../catalog/catalog-query.service.js';
 import { CompilationApplicationService } from '../compiler/compilation-application.service.js';
 import { CompilerResourcesService } from '../compiler/compiler-resources.service.js';
 import { ProductionQueueService } from '../production/production-queue.service.js';
@@ -38,6 +47,13 @@ import {
   createMainMenu,
   type BotInlineKeyboard,
 } from './keyboards/main-menu.keyboard.js';
+import {
+  copyButton,
+  escapeHtml,
+  formatBishkekDate,
+  formatKgs,
+  navigationKeyboard,
+} from './telegram-ui.js';
 
 const PROCESSING_LEASE_MS = 5 * 60 * 1000;
 const MAX_PROCESSING_ATTEMPTS = 5;
@@ -60,6 +76,7 @@ type IncomingBotAction =
 interface ParsedBotUpdate {
   updateId: bigint;
   chatId: string;
+  sourceMessageId?: number;
   profile: TelegramProfileInput;
   action: IncomingBotAction;
 }
@@ -70,6 +87,27 @@ export interface BotResponse {
   keyboard?: BotInlineKeyboard;
   callbackAnswer?: string;
   document?: { body: Buffer | Readable; filename: string };
+  parseMode?: 'HTML';
+  presentation?: 'screen' | 'new-screen' | 'event';
+  deactivateSource?: boolean;
+}
+
+interface TariffWizardData {
+  step:
+    | 'name'
+    | 'description'
+    | 'price'
+    | 'drawings'
+    | 'drawingCount'
+    | 'validFrom'
+    | 'preview';
+  code: TariffCode;
+  displayName?: string;
+  description?: string;
+  pricePerPageKgs?: string;
+  includedDrawingType?: IncludedDrawingType;
+  includedDrawingCount?: number;
+  validFrom?: string;
 }
 
 interface RateLimitEntry {
@@ -180,9 +218,14 @@ function parseUpdate(update: unknown): ParsedBotUpdate {
       action = { kind: 'text', text };
     }
 
+    const sourceMessageId = message.message_id;
     return {
       updateId,
       chatId: String(chatId),
+      ...(typeof sourceMessageId === 'number' &&
+      Number.isSafeInteger(sourceMessageId)
+        ? { sourceMessageId }
+        : {}),
       profile: parseProfile(message.from),
       action,
     };
@@ -197,9 +240,30 @@ function parseUpdate(update: unknown): ParsedBotUpdate {
 
     const profile = parseProfile(callback.from);
 
+    const callbackMessage = isRecord(callback.message)
+      ? callback.message
+      : null;
+    const callbackChat =
+      callbackMessage !== null && isRecord(callbackMessage.chat)
+        ? callbackMessage.chat
+        : null;
+    const callbackChatId = callbackChat?.id;
+
     return {
       updateId,
-      chatId: profile.telegramId.toString(),
+      chatId:
+        typeof callbackChatId === 'number' &&
+        Number.isSafeInteger(callbackChatId)
+          ? String(callbackChatId)
+          : profile.telegramId.toString(),
+      ...(callbackMessage === null
+        ? {}
+        : {
+            sourceMessageId: readSafeInteger(
+              callbackMessage.message_id,
+              'callback message ID',
+            ),
+          }),
       profile,
       action: {
         kind: 'callback',
@@ -232,6 +296,7 @@ export class BotService {
     @Optional()
     private readonly pricingConfiguration?: PricingConfigurationService,
     @Optional() private readonly catalogAdmin?: CatalogAdminService,
+    @Optional() private readonly catalogQuery?: CatalogQueryService,
     @Optional() private readonly compilations?: CompilationApplicationService,
     @Optional() private readonly compilerResources?: CompilerResourcesService,
     @Optional() private readonly productionQueue?: ProductionQueueService,
@@ -258,7 +323,14 @@ export class BotService {
     try {
       const parsed = parseUpdate(update);
       const user = await this.users.upsertTelegramUser(parsed.profile);
-      const response = await this.createResponse(parsed, user);
+      let response: BotResponse;
+      try {
+        response = await this.createResponse(parsed, user);
+      } catch (error) {
+        const known = this.knownErrorResponse(parsed, user, error);
+        if (known === null) throw error;
+        response = known;
+      }
 
       await this.markProcessed(updateId);
       return response;
@@ -275,6 +347,38 @@ export class BotService {
       );
       throw error;
     }
+  }
+
+  async getActiveScreen(telegramId: bigint): Promise<number | null> {
+    const session = await this.prisma.botSession.findFirst({
+      where: {
+        user: { telegramId },
+        expiresAt: { gt: new Date() },
+      },
+      select: { screenMessageId: true },
+    });
+    return session?.screenMessageId ?? null;
+  }
+
+  async rememberScreen(telegramId: bigint, messageId: number): Promise<void> {
+    const user = await this.prisma.user.findUnique({
+      where: { telegramId },
+      select: { id: true },
+    });
+    if (user === null) return;
+    await this.prisma.botSession.upsert({
+      where: { userId: user.id },
+      create: {
+        userId: user.id,
+        state: BotSessionState.IDLE,
+        screenMessageId: messageId,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      },
+      update: {
+        screenMessageId: messageId,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      },
+    });
   }
 
   private async createResponse(
@@ -303,13 +407,13 @@ export class BotService {
 
     switch (update.action.command) {
       case '/start':
-        return {
-          chatId: update.chatId,
-          text: BOT_MESSAGES.START,
-          keyboard: createMainMenu(user.role),
-        };
+        return this.screen(
+          update,
+          BOT_MESSAGES.START,
+          createMainMenu(user.role),
+        );
       case '/help':
-        return this.reply(update, BOT_MESSAGES.HELP);
+        return this.showHelp(update, user);
       case '/cancel':
         return this.handleCancel(update, user);
       case '/pricing_draft':
@@ -404,11 +508,104 @@ export class BotService {
     const callback =
       update.action.kind === 'callback' ? update.action.data : '';
 
+    const persistentEventCallback =
+      callback.startsWith('delivery:') || callback.startsWith('event:');
+    if (update.sourceMessageId !== undefined && !persistentEventCallback) {
+      const session = await this.getSession(user.id);
+      if (
+        session?.screenMessageId !== null &&
+        session?.screenMessageId !== undefined &&
+        session.screenMessageId !== update.sourceMessageId
+      ) {
+        return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+      }
+    }
+
+    const ordersPage = /^orders:p:(\d{1,4})$/u.exec(callback);
+    if (ordersPage !== null) {
+      return this.showOrders(update, user, Number(ordersPage[1]));
+    }
+    const orderCard = /^order:v:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (orderCard !== null) {
+      return this.showOrderCard(update, user, orderCard[1] ?? '');
+    }
+    const eventOrderCard = /^event:order:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (eventOrderCard !== null) {
+      const response = await this.showOrderCard(
+        update,
+        user,
+        eventOrderCard[1] ?? '',
+      );
+      return { ...response, presentation: 'new-screen' };
+    }
+    if (callback === 'event:home') {
+      return {
+        ...this.screen(update, BOT_MESSAGES.START, createMainMenu(user.role)),
+        presentation: 'new-screen',
+      };
+    }
+    const deliveryResponse =
+      /^delivery:(accept|decline):([a-z0-9-]{1,40}):(\d{1,10})$/u.exec(
+        callback,
+      );
+    if (deliveryResponse !== null) {
+      return this.respondToDeliveryFromUi(
+        update,
+        user,
+        deliveryResponse[2] ?? '',
+        Number(deliveryResponse[3]),
+        deliveryResponse[1] === 'accept' ? 'ACCEPT' : 'DECLINE',
+      );
+    }
+    const deliveryConfirmation = /^delivery:confirm:([a-z0-9-]{1,40})$/u.exec(
+      callback,
+    );
+    if (deliveryConfirmation !== null) {
+      return this.confirmDeliveryReceiptFromUi(
+        update,
+        user,
+        deliveryConfirmation[1] ?? '',
+      );
+    }
+    const dynamicAdminCallback =
+      callback.startsWith('admin:tariff:') ||
+      callback.startsWith('admin:pricing:add:') ||
+      callback.startsWith('admin:pricing:round:') ||
+      callback === BOT_CALLBACKS.ADMIN_PRICING_TARIFFS ||
+      callback === BOT_CALLBACKS.ADMIN_PRICING_VALIDITY ||
+      callback === BOT_CALLBACKS.ADMIN_PRICING_PREVIEW ||
+      callback === BOT_CALLBACKS.ADMIN_PRICING_PUBLISH ||
+      callback.startsWith('admin:catalog:');
+    if (dynamicAdminCallback) {
+      if (!(await this.isPricingAdmin(user))) {
+        return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+      }
+      const adminDynamic = await this.handleAdminDynamicCallback(
+        update,
+        user,
+        callback,
+      );
+      if (adminDynamic !== null) return adminDynamic;
+    }
+
     switch (callback) {
       case BOT_CALLBACKS.SERVICES:
-        return this.reply(update, BOT_MESSAGES.SERVICES);
+        return this.screen(
+          update,
+          BOT_MESSAGES.SERVICES,
+          navigationKeyboard([
+            [
+              {
+                text: '✍️ Начать заказ',
+                callback_data: BOT_CALLBACKS.NEW_ORDER,
+              },
+            ],
+          ]),
+        );
       case BOT_CALLBACKS.PRICING:
-        return this.reply(update, BOT_MESSAGES.PRICING);
+        return this.showPublishedTariffs(update);
+      case BOT_CALLBACKS.MY_ORDERS:
+        return this.showOrders(update, user, 0);
       case BOT_CALLBACKS.NEW_ORDER:
         return this.startOrder(update, user);
       case BOT_CALLBACKS.ORDER_URGENCY_STANDARD:
@@ -425,128 +622,928 @@ export class BotService {
         return this.acceptA3(update, user);
       case BOT_CALLBACKS.ORDER_CANCEL_CONFIRM:
         return this.confirmCancel(update, user);
+      case BOT_CALLBACKS.ORDER_CANCEL:
+        return this.handleCancel(update, user);
       case BOT_CALLBACKS.ORDER_CANCEL_KEEP:
         await this.restoreSessionAfterCancel(user.id);
         return this.reply(update, BOT_MESSAGES.CANCEL);
+      case BOT_CALLBACKS.ORDER_BACK_DEADLINE:
+        return this.backToDeadline(update, user);
+      case BOT_CALLBACKS.ORDER_BACK_URGENCY:
+        return this.backToUrgency(update, user);
+      case BOT_CALLBACKS.ORDER_BACK_MEDIA:
+        return this.backToMedia(update, user);
       case BOT_CALLBACKS.HELP:
-        return this.reply(update, BOT_MESSAGES.HELP);
+        return this.showHelp(update, user);
+      case BOT_CALLBACKS.HOME:
+        return this.screen(
+          update,
+          BOT_MESSAGES.START,
+          createMainMenu(user.role),
+        );
       case BOT_CALLBACKS.ADMIN_OPEN:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
 
-        return {
-          chatId: update.chatId,
-          text: BOT_MESSAGES.ADMIN,
-          keyboard: createAdminMenu(),
-        };
+        return this.screen(update, BOT_MESSAGES.ADMIN, createAdminMenu());
       case BOT_CALLBACKS.ADMIN_BACK:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
 
-        return {
-          chatId: update.chatId,
-          text: BOT_MESSAGES.START,
-          keyboard: createMainMenu(UserRole.ADMIN),
-        };
+        return this.screen(
+          update,
+          BOT_MESSAGES.START,
+          createMainMenu(UserRole.ADMIN),
+        );
       case BOT_CALLBACKS.ADMIN_PRICING:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
-        return this.reply(
+        return this.screen(
           update,
-          [
-            'Управление прайсом:',
-            '/pricing_draft',
-            '/pricing_set_tariff <draftId> <tariffVersionId> <KGS>',
-            '/pricing_set_validity <draftId> <minutes>',
-            '/pricing_set_rounding <draftId> <HALF_UP|UP> <0|2>',
-            '/pricing_preview <draftId>',
-            '/pricing_publish <draftId> <checksum>',
-            '/catalog_tariff_create <code> <KGS> <ISO-date> <name_with_underscores>',
-            '/catalog_tariff_active <id> <on|off>',
-            '/catalog_tool_create <code> <PEN|PENCIL> <color> <name_with_underscores>',
-            '/catalog_tool_active <id> <on|off>',
-            '/catalog_media_create <code> <true|false> <name_with_underscores>',
-            '/catalog_media_active <id> <on|off>',
-            '/catalog_handwriting_create <formatVersion> <name_with_underscores>',
-            '/catalog_handwriting_status <id> <DRAFT|ACTIVE|INACTIVE>',
-          ].join('\n'),
+          '<b>💳 Тарифы и прайс</b>\n\nКаталог хранит версии тарифов. Черновик прайса определяет, какие версии участвуют в расчёте. Публикация всегда требует отдельной проверки.',
+          navigationKeyboard(
+            [
+              [
+                {
+                  text: '📋 Тарифы каталога',
+                  callback_data: BOT_CALLBACKS.ADMIN_TARIFFS,
+                },
+              ],
+              [
+                {
+                  text: '🧾 Открыть черновик прайса',
+                  callback_data: BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+                },
+              ],
+            ],
+            BOT_CALLBACKS.ADMIN_OPEN,
+          ),
+        );
+      case BOT_CALLBACKS.ADMIN_CATALOG:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.showCatalogMenu(update);
+      case BOT_CALLBACKS.ADMIN_TARIFFS:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.showAdminTariffs(update);
+      case BOT_CALLBACKS.ADMIN_PRICING_DRAFT:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.showPricingDraft(update, user);
+      case BOT_CALLBACKS.ADMIN_ORDERS:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.showAdminPlaceholder(
+          update,
+          '📦 Заказы',
+          'Используйте клиентские карточки заказов для просмотра состояния. Массовые административные действия пока не включены.',
         );
       case BOT_CALLBACKS.ADMIN_COMPILER:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
-        return this.reply(
+        return this.showAdminPlaceholder(
           update,
-          [
-            'Compiler prototype:',
-            '/compiler_install_asset <handwritingProfileId>',
-            '/compile <orderId>',
-            '/compilation_status <compilationId>',
-            '/compilation_preview <compilationId> <pageNumber>',
-            'Base compilation создаёт JSON/SVG; production NC генерируется отдельно и только с VERIFIED profile.',
-          ].join('\n'),
+          '✍️ Компиляция',
+          'Компиляция доступна только для подготовленного заказа. Запуск и просмотр результата выполняются из карточки сущности с повторной проверкой статуса.',
         );
       case BOT_CALLBACKS.ADMIN_PRODUCTION:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
-        return this.reply(
-          update,
-          [
-            'Производство:',
-            '/production_queue',
-            '/production_generate <jobId> <compilationId> <profileId>',
-            '/production_rank <jobId> <version> <rank|clear> <reason>',
-            '/production_start <jobId> CONFIRM',
-            '/production_operation_start <operationId>',
-            '/production_operation_complete <operationId>',
-            '/production_operation_fail <operationId> <PAPER_DAMAGED|TOOL_FAILURE|PLOTTER_ALARM_REPORTED_MANUALLY|OTHER> <note>',
-            '/production_finish <runId> CONFIRM',
-            '/production_abort <runId> CONFIRM <reason>',
-            '/production_download <artifactId>',
-            '/production_reprint <sourceJobId> <page|full> <pageNumber|0> CONFIRM <reason>',
-            '',
-            'Все start/finish/abort/reprint требуют явного CONFIRM.',
-          ].join('\n'),
-        );
+        return this.showProductionQueue(update, user);
       case BOT_CALLBACKS.ADMIN_ARCHIVE:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
-        return this.reply(
-          update,
-          [
-            'Архивы:',
-            '/archive_list',
-            '/archive_download <archiveId>',
-            '/archive_confirm <downloadId> CONFIRM',
-            '/archive_regenerate <orderId> CONFIRM <reason>',
-            '',
-            'Confirmation запускает неизменяемый 48-часовой срок удаления.',
-          ].join('\n'),
-        );
+        return this.showArchives(update, user);
       case BOT_CALLBACKS.ADMIN_DELIVERY:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
-        return this.reply(
-          update,
-          [
-            'Выдача:',
-            '/delivery_list',
-            '/delivery_propose <deliveryId> <version> <startsISO> <endsISO> <expiresISO|default> <location>',
-            '/delivery_handover <deliveryId> <version> CONFIRM',
-            '/notebook_intake <deliveryId> <version> CONFIRM <description>',
-            '',
-            'Клиент: /delivery_accept, /delivery_decline, /delivery_confirm.',
-          ].join('\n'),
-        );
+        return this.showDeliveries(update, user);
+      case BOT_CALLBACKS.ADMIN_SYSTEM:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.showSystemStatus(update);
       default:
         return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
     }
+  }
+
+  private showHelp(update: ParsedBotUpdate, user: User): BotResponse {
+    return this.screen(
+      update,
+      BOT_MESSAGES.HELP,
+      navigationKeyboard([
+        [
+          {
+            text: '✍️ Начать заказ',
+            callback_data: BOT_CALLBACKS.NEW_ORDER,
+          },
+        ],
+        [
+          {
+            text: '💳 Посмотреть тарифы',
+            callback_data: BOT_CALLBACKS.PRICING,
+          },
+        ],
+        ...(user.role === UserRole.ADMIN
+          ? [
+              [
+                {
+                  text: '⚙️ Администрирование',
+                  callback_data: BOT_CALLBACKS.ADMIN_OPEN,
+                },
+              ],
+            ]
+          : []),
+      ]),
+    );
+  }
+
+  private async showPublishedTariffs(
+    update: ParsedBotUpdate,
+  ): Promise<BotResponse> {
+    const tariffs = (await this.catalogQuery?.listPublishedTariffs()) ?? [];
+    if (tariffs.length === 0) {
+      return this.screen(
+        update,
+        `<b>💳 Тарифы и цены</b>\n\n${BOT_MESSAGES.PRICING}\n\nТочная цена появляется только после анализа DOCX и выбора доступных параметров.`,
+        navigationKeyboard([
+          [
+            {
+              text: '🔄 Обновить',
+              callback_data: BOT_CALLBACKS.PRICING,
+            },
+          ],
+        ]),
+      );
+    }
+    const text = [
+      '<b>💳 Действующие тарифы</b>',
+      '',
+      ...tariffs.flatMap((version) => [
+        `<b>${escapeHtml(version.displayName)}</b> · ${formatKgs(version.pricePerPageKgs)}/страница`,
+        escapeHtml(version.description),
+        version.includedDrawingCount > 0
+          ? `Включено чертежей: ${version.includedDrawingCount}`
+          : 'Чертежи рассчитываются отдельно, если доступны в прайсе.',
+        '',
+      ]),
+      'Итог зависит от анализа DOCX, носителя и выбранных параметров. Цена на экране не является финальным счётом.',
+    ].join('\n');
+    return this.screen(
+      update,
+      text,
+      navigationKeyboard([
+        [
+          {
+            text: '✍️ Рассчитать заказ',
+            callback_data: BOT_CALLBACKS.NEW_ORDER,
+          },
+        ],
+      ]),
+    );
+  }
+
+  private async showOrders(
+    update: ParsedBotUpdate,
+    user: User,
+    page: number,
+  ): Promise<BotResponse> {
+    const pageSize = 5;
+    const safePage = Number.isSafeInteger(page) && page >= 0 ? page : 0;
+    const [orders, count] = await Promise.all([
+      this.prisma.order.findMany({
+        where: { userId: user.id },
+        orderBy: { createdAt: 'desc' },
+        skip: safePage * pageSize,
+        take: pageSize,
+        include: {
+          invoices: { orderBy: { createdAt: 'desc' }, take: 1 },
+        },
+      }),
+      this.prisma.order.count({ where: { userId: user.id } }),
+    ]);
+    if (orders.length === 0 && safePage === 0) {
+      return this.screen(
+        update,
+        '<b>📦 Мои заказы</b>\n\nУ вас пока нет заказов. Создайте черновик, укажите параметры и загрузите DOCX.',
+        navigationKeyboard([
+          [
+            {
+              text: '✍️ Начать заказ',
+              callback_data: BOT_CALLBACKS.NEW_ORDER,
+            },
+          ],
+        ]),
+      );
+    }
+    const rows = orders.map((order) => [
+      {
+        text: `${this.orderStatus(order.status)} · ${order.publicId.slice(0, 8)}`,
+        callback_data: `order:v:${order.id}`,
+      },
+    ]);
+    const pages = Math.max(1, Math.ceil(count / pageSize));
+    const pager = [];
+    if (safePage > 0) {
+      pager.push({ text: '⬅️', callback_data: `orders:p:${safePage - 1}` });
+    }
+    if (safePage + 1 < pages) {
+      pager.push({ text: '➡️', callback_data: `orders:p:${safePage + 1}` });
+    }
+    if (pager.length > 0) rows.push(pager);
+    return this.screen(
+      update,
+      `<b>📦 Мои заказы</b>\n\nСтраница ${safePage + 1} из ${pages}. Откройте заказ, чтобы увидеть актуальное состояние и следующий шаг.`,
+      navigationKeyboard(rows),
+    );
+  }
+
+  private async showOrderCard(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    if (this.orders === undefined)
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    const summary = await this.orders.getSummary(user, orderId);
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, userId: user.id },
+      include: { invoices: { orderBy: { createdAt: 'desc' }, take: 1 } },
+    });
+    if (order === null) throw new ForbiddenException();
+    const invoice = order.invoices[0];
+    const text = [
+      '<b>📦 Заказ</b>',
+      '',
+      `Номер: <code>${escapeHtml(summary.publicId)}</code>`,
+      `Создан: ${formatBishkekDate(order.createdAt)}`,
+      `Статус: ${this.orderStatus(summary.status)}`,
+      `Файл: ${summary.fileName === null ? 'ещё не загружен' : escapeHtml(summary.fileName)}`,
+      `Объём: ${summary.pageCount === null ? 'ещё не определён' : `${summary.pageCount} стр.`}`,
+      `Сумма: ${invoice === undefined ? 'ещё не рассчитана' : formatKgs(invoice.amountKgs)}`,
+      ...(invoice === undefined
+        ? []
+        : [`Счёт: <code>${escapeHtml(invoice.publicId)}</code>`]),
+      '',
+      this.orderNextStep(summary),
+    ].join('\n');
+    const action =
+      summary.status === 'CREATED' || summary.status === 'CONFIGURING'
+        ? [
+            {
+              text:
+                summary.fileName === null
+                  ? 'Продолжить оформление'
+                  : 'Обновить статус',
+              callback_data:
+                summary.fileName === null
+                  ? BOT_CALLBACKS.NEW_ORDER
+                  : BOT_CALLBACKS.ORDER_STATUS,
+            },
+          ]
+        : [];
+    return this.screen(
+      update,
+      text,
+      navigationKeyboard(
+        [
+          [copyButton('📋 Скопировать номер заказа', summary.publicId)],
+          ...(invoice === undefined
+            ? []
+            : [[copyButton('📋 Скопировать номер счёта', invoice.publicId)]]),
+          ...(action.length === 0 ? [] : [action]),
+        ],
+        BOT_CALLBACKS.MY_ORDERS,
+      ),
+    );
+  }
+
+  private showCatalogMenu(update: ParsedBotUpdate): BotResponse {
+    return this.screen(
+      update,
+      '<b>🧰 Каталог</b>\n\nВыберите тип сущности. Сейчас кнопочный мастер доступен для тарифов; остальные разделы остаются защищёнными операторскими функциями до отдельной UX-приёмки.',
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '💳 Тарифы',
+              callback_data: BOT_CALLBACKS.ADMIN_TARIFFS,
+            },
+          ],
+          [
+            {
+              text: '🖊 Инструменты — скоро',
+              callback_data: 'admin:catalog:tools',
+            },
+          ],
+          [
+            {
+              text: '📄 Носители — скоро',
+              callback_data: 'admin:catalog:media',
+            },
+          ],
+          [
+            {
+              text: '✍️ Профили почерка — скоро',
+              callback_data: 'admin:catalog:handwriting',
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
+    );
+  }
+
+  private async showAdminTariffs(
+    update: ParsedBotUpdate,
+  ): Promise<BotResponse> {
+    const tariffs = (await this.catalogQuery?.listAdminTariffs()) ?? [];
+    const rows = tariffs.map((tariff) => {
+      const version = tariff.versions[0];
+      return [
+        {
+          text: `${tariff.isActive ? '🟢' : '⚪'} ${tariff.code}${version === undefined ? '' : ` · v${version.version}`}`,
+          callback_data: `admin:tariff:view:${tariff.id}`,
+        },
+      ];
+    });
+    return this.screen(
+      update,
+      tariffs.length === 0
+        ? '<b>💳 Тарифы каталога</b>\n\nТарифов пока нет. Создайте первую версию через мастер.'
+        : '<b>💳 Тарифы каталога</b>\n\n🟢 активен · ⚪ неактивен. Откройте карточку для просмотра двух разных ID и допустимых действий.',
+      navigationKeyboard(
+        [
+          ...rows,
+          [
+            {
+              text: '➕ Создать версию тарифа',
+              callback_data: BOT_CALLBACKS.ADMIN_TARIFF_CREATE,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_PRICING,
+      ),
+    );
+  }
+
+  private async showAdminTariffCard(
+    update: ParsedBotUpdate,
+    tariffId: string,
+  ): Promise<BotResponse> {
+    const tariff = await this.catalogQuery?.getAdminTariff(tariffId);
+    if (tariff === null || tariff === undefined) {
+      throw new NotFoundException('Tariff not found');
+    }
+    const version = tariff.versions[0];
+    const configs =
+      version === undefined
+        ? []
+        : await this.prisma.pricingConfigurationVersion.findMany({
+            where: { status: { in: ['DRAFT', 'PUBLISHED'] } },
+            select: { status: true, rules: true },
+          });
+    const pricingStatuses = configs
+      .filter((config) => this.pricingContains(config.rules, version?.id ?? ''))
+      .map((config) =>
+        config.status === 'PUBLISHED' ? 'опубликован' : 'черновик',
+      );
+    const text = [
+      `<b>💳 ${version === undefined ? tariff.code : escapeHtml(version.displayName)}</b>`,
+      '',
+      `Код: ${tariff.code}`,
+      `Статус тарифа: ${tariff.isActive ? 'Активен' : 'Неактивен'}`,
+      `ID тарифа: <code>${escapeHtml(tariff.id)}</code>`,
+      ...(version === undefined
+        ? ['Текущей версии нет.']
+        : [
+            `Версия: ${version.version}`,
+            `Цена: ${formatKgs(version.pricePerPageKgs)}/страница`,
+            `Действует с: ${formatBishkekDate(version.validFrom)}`,
+            `Действует до: ${version.validTo === null ? 'без указанной даты' : formatBishkekDate(version.validTo)}`,
+            `ID версии: <code>${escapeHtml(version.id)}</code>`,
+            `В прайсе: ${pricingStatuses.length === 0 ? 'Нет' : pricingStatuses.join(', ')}`,
+          ]),
+    ].join('\n');
+    const rows = [
+      [copyButton('📋 Скопировать ID тарифа', tariff.id)],
+      ...(version === undefined
+        ? []
+        : [
+            [copyButton('📋 Скопировать ID версии', version.id)],
+            [
+              {
+                text: '➕ Добавить версию в черновик прайса',
+                callback_data: `admin:pricing:add:${version.id}`,
+              },
+            ],
+          ]),
+      [
+        {
+          text: tariff.isActive
+            ? '⏸ Деактивировать тариф'
+            : '✅ Активировать тариф',
+          callback_data: `admin:tariff:${tariff.isActive ? 'off' : 'on'}:${tariff.id}`,
+        },
+      ],
+      [
+        {
+          text: '✏️ Создать новую версию',
+          callback_data: `admin:tariff:version:${tariff.code}`,
+        },
+      ],
+    ];
+    return this.screen(
+      update,
+      text,
+      navigationKeyboard(rows, BOT_CALLBACKS.ADMIN_TARIFFS),
+    );
+  }
+
+  private async showPricingDraft(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.pricingConfiguration === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const draft = await this.pricingConfiguration.createDraft(user);
+    const rules = this.record(draft.rules);
+    const prices = this.record(rules?.tariffPricesByVersion);
+    const hasValidity = Number.isSafeInteger(rules?.quoteValidityMinutes);
+    const hasRounding = this.record(rules?.roundingPolicy) !== null;
+    const text = [
+      `<b>🧾 Черновик прайса v${draft.version}</b>`,
+      '',
+      `Статус: Черновик`,
+      `Версий тарифов: ${Object.keys(prices ?? {}).length}`,
+      `Срок действия расчёта: ${hasValidity ? `${String(rules?.quoteValidityMinutes)} мин.` : 'не настроен'}`,
+      `Округление: ${hasRounding ? 'настроено' : 'не настроено'}`,
+      '',
+      'Checksum используется системой автоматически и не требует ручного ввода.',
+    ].join('\n');
+    return this.screen(
+      update,
+      text,
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '➕ Добавить версию тарифа',
+              callback_data: BOT_CALLBACKS.ADMIN_PRICING_TARIFFS,
+            },
+          ],
+          [
+            {
+              text: '⏱ Настроить срок расчёта',
+              callback_data: BOT_CALLBACKS.ADMIN_PRICING_VALIDITY,
+            },
+          ],
+          [
+            {
+              text: 'Округление HALF_UP · 0',
+              callback_data: 'admin:pricing:round:HALF_UP:0',
+            },
+            {
+              text: 'HALF_UP · 2',
+              callback_data: 'admin:pricing:round:HALF_UP:2',
+            },
+          ],
+          [
+            {
+              text: 'Округление UP · 0',
+              callback_data: 'admin:pricing:round:UP:0',
+            },
+            { text: 'UP · 2', callback_data: 'admin:pricing:round:UP:2' },
+          ],
+          [
+            {
+              text: '🔎 Проверить и показать diff',
+              callback_data: BOT_CALLBACKS.ADMIN_PRICING_PREVIEW,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_PRICING,
+      ),
+    );
+  }
+
+  private showAdminPlaceholder(
+    update: ParsedBotUpdate,
+    title: string,
+    description: string,
+  ): BotResponse {
+    return this.screen(
+      update,
+      `<b>${title}</b>\n\n${description}`,
+      navigationKeyboard([], BOT_CALLBACKS.ADMIN_OPEN),
+    );
+  }
+
+  private async showSystemStatus(
+    update: ParsedBotUpdate,
+  ): Promise<BotResponse> {
+    const [pendingDocuments, failedNotifications, draftPricing] =
+      await Promise.all([
+        this.prisma.documentJob.count({ where: { status: 'PENDING' } }),
+        this.prisma.telegramNotification.count({ where: { status: 'FAILED' } }),
+        this.prisma.pricingConfigurationVersion.findFirst({
+          where: { status: 'DRAFT' },
+          orderBy: { version: 'desc' },
+          select: { version: true },
+        }),
+      ]);
+    return this.screen(
+      update,
+      [
+        '<b>📊 Состояние системы</b>',
+        '',
+        `DOCX ожидают обработки: ${pendingDocuments}`,
+        `Ошибок Telegram-уведомлений: ${failedNotifications}`,
+        `Черновик прайса: ${draftPricing === null ? 'нет' : `v${draftPricing.version}`}`,
+      ].join('\n'),
+      navigationKeyboard([], BOT_CALLBACKS.ADMIN_OPEN),
+    );
+  }
+
+  private async handleAdminDynamicCallback(
+    update: ParsedBotUpdate,
+    user: User,
+    callback: string,
+  ): Promise<BotResponse | null> {
+    if (callback === BOT_CALLBACKS.ADMIN_TARIFF_CREATE) {
+      return this.startTariffWizard(update, user);
+    }
+    const tariffCard = /^admin:tariff:view:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (tariffCard !== null) {
+      return this.showAdminTariffCard(update, tariffCard[1] ?? '');
+    }
+    const tariffToggle = /^admin:tariff:(on|off):([a-z0-9-]{1,40})$/u.exec(
+      callback,
+    );
+    if (tariffToggle !== null && this.catalogAdmin !== undefined) {
+      const tariffId = tariffToggle[2] ?? '';
+      await this.catalogAdmin.setTariffActive(
+        user,
+        tariffId,
+        tariffToggle[1] === 'on',
+      );
+      return this.showAdminTariffCard(update, tariffId);
+    }
+    const tariffVersion =
+      /^admin:tariff:version:(BASIC|MEDICAL|DRAFTING)$/u.exec(callback);
+    if (tariffVersion !== null) {
+      return this.startTariffWizard(
+        update,
+        user,
+        tariffVersion[1] as TariffCode,
+      );
+    }
+    const tariffCode = /^admin:tariff:code:(BASIC|MEDICAL|DRAFTING)$/u.exec(
+      callback,
+    );
+    if (tariffCode !== null) {
+      return this.beginTariffDetails(update, user, tariffCode[1] as TariffCode);
+    }
+    const drawing = /^admin:tariff:draw:(none|SKETCH|DRAWING)$/u.exec(callback);
+    if (drawing !== null) {
+      return this.chooseTariffDrawing(update, user, drawing[1] ?? 'none');
+    }
+    if (callback === 'admin:tariff:confirm') {
+      return this.confirmTariffCreation(update, user);
+    }
+    if (callback === BOT_CALLBACKS.ADMIN_PRICING_TARIFFS) {
+      return this.showPricingTariffChoices(update);
+    }
+    const addTariff = /^admin:pricing:add:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (addTariff !== null && this.pricingConfiguration !== undefined) {
+      const draft = await this.pricingConfiguration.createDraft(user);
+      await this.pricingConfiguration.addTariffVersion(
+        user,
+        draft.id,
+        addTariff[1] ?? '',
+      );
+      return this.showPricingDraft(update, user);
+    }
+    if (callback === BOT_CALLBACKS.ADMIN_PRICING_VALIDITY) {
+      const draft = await this.pricingConfiguration?.createDraft(user);
+      if (draft === undefined)
+        return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+        step: 'validity',
+        draftId: draft.id,
+      });
+      return this.screen(
+        update,
+        '<b>⏱ Срок действия расчёта</b>\n\nВведите целое количество минут от 1 до 43200. Это бизнес-решение администратора: бот не подставляет неутверждённое значение.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_PRICING_DRAFT),
+      );
+    }
+    const rounding = /^admin:pricing:round:(HALF_UP|UP):(0|2)$/u.exec(callback);
+    if (rounding !== null && this.pricingConfiguration !== undefined) {
+      const draft = await this.pricingConfiguration.createDraft(user);
+      await this.pricingConfiguration.setRoundingPolicy(
+        user,
+        draft.id,
+        rounding[1] as 'HALF_UP' | 'UP',
+        Number(rounding[2]) as 0 | 2,
+      );
+      return this.showPricingDraft(update, user);
+    }
+    if (callback === BOT_CALLBACKS.ADMIN_PRICING_PREVIEW) {
+      return this.previewPricingFromUi(update, user);
+    }
+    if (callback === BOT_CALLBACKS.ADMIN_PRICING_PUBLISH) {
+      return this.publishPricingFromUi(update, user);
+    }
+    if (
+      callback === 'admin:catalog:tools' ||
+      callback === 'admin:catalog:media' ||
+      callback === 'admin:catalog:handwriting'
+    ) {
+      return this.showAdminPlaceholder(
+        update,
+        '🧰 Каталог',
+        'Для этого раздела кнопочный мастер ещё не принят. Защищённые операторские команды сохранены как временный аварийный интерфейс.',
+      );
+    }
+    return null;
+  }
+
+  private async startTariffWizard(
+    update: ParsedBotUpdate,
+    user: User,
+    code?: TariffCode,
+  ): Promise<BotResponse> {
+    if (code !== undefined) return this.beginTariffDetails(update, user, code);
+    return this.screen(
+      update,
+      '<b>Новая версия тарифа · шаг 1 из 7</b>\n\nВыберите бизнес-код. Если тариф с таким кодом уже существует, будет создана новая immutable-версия после preview.',
+      navigationKeyboard(
+        Object.values(TariffCode).map((item) => [
+          {
+            text: item,
+            callback_data: `admin:tariff:code:${item}`,
+          },
+        ]),
+        BOT_CALLBACKS.ADMIN_TARIFFS,
+      ),
+    );
+  }
+
+  private async beginTariffDetails(
+    update: ParsedBotUpdate,
+    user: User,
+    code: TariffCode,
+  ): Promise<BotResponse> {
+    await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, {
+      step: 'name',
+      code,
+    } satisfies TariffWizardData);
+    return this.screen(
+      update,
+      `<b>Новая версия тарифа · шаг 2 из 7</b>\n\nКод: ${code}\n\nВведите понятное клиенту название, например «Базовый».`,
+      navigationKeyboard([], BOT_CALLBACKS.ADMIN_TARIFFS),
+    );
+  }
+
+  private async chooseTariffDrawing(
+    update: ParsedBotUpdate,
+    user: User,
+    value: string,
+  ): Promise<BotResponse> {
+    const session = await this.requireTariffWizard(user.id, 'drawings');
+    const data = this.tariffWizardData(session.flowData);
+    if (value === 'none') {
+      const next: TariffWizardData = {
+        ...data,
+        step: 'validFrom',
+        includedDrawingCount: 0,
+      };
+      delete next.includedDrawingType;
+      await this.setAdminFlow(
+        user.id,
+        BotSessionState.ADMIN_TARIFF_WIZARD,
+        next,
+      );
+      return this.tariffValidFromScreen(update);
+    }
+    const next: TariffWizardData = {
+      ...data,
+      step: 'drawingCount',
+      includedDrawingType: value as IncludedDrawingType,
+    };
+    await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, next);
+    return this.screen(
+      update,
+      '<b>Новая версия тарифа · шаг 5 из 7</b>\n\nВведите целое количество включённых чертежей больше нуля.',
+      navigationKeyboard([], BOT_CALLBACKS.ADMIN_TARIFFS),
+    );
+  }
+
+  private tariffValidFromScreen(update: ParsedBotUpdate): BotResponse {
+    return this.screen(
+      update,
+      '<b>Новая версия тарифа · шаг 6 из 7</b>\n\nВведите будущую дату начала действия по времени Бишкека.\nПример: <code>13.11.2026 09:00</code>',
+      navigationKeyboard([], BOT_CALLBACKS.ADMIN_TARIFFS),
+    );
+  }
+
+  private async showTariffPreview(
+    update: ParsedBotUpdate,
+    userId: string,
+    data: TariffWizardData,
+  ): Promise<BotResponse> {
+    const validFrom = new Date(data.validFrom ?? '');
+    const preview: TariffWizardData = { ...data, step: 'preview' };
+    await this.setAdminFlow(
+      userId,
+      BotSessionState.ADMIN_TARIFF_WIZARD,
+      preview,
+    );
+    return this.screen(
+      update,
+      [
+        '<b>Новая версия тарифа · шаг 7 из 7</b>',
+        '',
+        `Код: ${preview.code}`,
+        `Название: ${escapeHtml(preview.displayName ?? '')}`,
+        `Описание: ${escapeHtml(preview.description ?? '')}`,
+        `Цена: ${formatKgs(preview.pricePerPageKgs ?? '')}/страница`,
+        `Чертежи: ${preview.includedDrawingCount === 0 ? 'не входят' : `${preview.includedDrawingCount} · ${preview.includedDrawingType}`}`,
+        `Действует с: ${formatBishkekDate(validFrom)}`,
+        '',
+        'Проверьте данные. Создание версии не активирует тариф и не публикует прайс.',
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '✅ Создать версию',
+              callback_data: 'admin:tariff:confirm',
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_TARIFFS,
+      ),
+    );
+  }
+
+  private async confirmTariffCreation(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.catalogAdmin === undefined)
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    const session = await this.requireTariffWizard(user.id, 'preview');
+    const data = this.tariffWizardData(session.flowData);
+    const claimed = await this.prisma.botSession.updateMany({
+      where: {
+        userId: user.id,
+        state: BotSessionState.ADMIN_TARIFF_WIZARD,
+        version: session.version,
+      },
+      data: {
+        state: BotSessionState.IDLE,
+        flowData: Prisma.JsonNull,
+        version: { increment: 1 },
+      },
+    });
+    if (claimed.count !== 1) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    try {
+      const version = await this.catalogAdmin.createTariffVersion(user, {
+        code: data.code,
+        displayName: data.displayName ?? '',
+        description: data.description ?? '',
+        pricePerPageKgs: data.pricePerPageKgs ?? '',
+        includedDrawingType: data.includedDrawingType,
+        includedDrawingCount: data.includedDrawingCount ?? 0,
+        validFrom: new Date(data.validFrom ?? ''),
+      });
+      return this.showAdminTariffCard(update, version.tariff.id);
+    } catch (error) {
+      await this.setAdminFlow(
+        user.id,
+        BotSessionState.ADMIN_TARIFF_WIZARD,
+        data,
+      );
+      throw error;
+    }
+  }
+
+  private async showPricingTariffChoices(
+    update: ParsedBotUpdate,
+  ): Promise<BotResponse> {
+    const tariffs =
+      (await this.catalogQuery?.listPricingTariffVersions()) ?? [];
+    return this.screen(
+      update,
+      tariffs.length === 0
+        ? '<b>Добавить тариф в прайс</b>\n\nНет активных действующих версий. Сначала откройте карточку тарифа и активируйте сам тариф.'
+        : '<b>Добавить тариф в прайс</b>\n\nЦена берётся из immutable-версии автоматически. ID и сумму вводить не нужно.',
+      navigationKeyboard(
+        tariffs.map((version) => [
+          {
+            text: `${version.displayName} · ${formatKgs(version.pricePerPageKgs)}`,
+            callback_data: `admin:pricing:add:${version.id}`,
+          },
+        ]),
+        BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+      ),
+    );
+  }
+
+  private async previewPricingFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.pricingConfiguration === undefined)
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    const draft = await this.pricingConfiguration.createDraft(user);
+    const preview = await this.pricingConfiguration.preview(draft.id);
+    await this.pricingConfiguration.validateDraft(draft.id);
+    await this.setAdminFlow(
+      user.id,
+      BotSessionState.ADMIN_PRICING_PUBLISH_CONFIRMATION,
+      {
+        draftId: draft.id,
+        checksum: preview.checksum,
+        expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      },
+    );
+    return this.screen(
+      update,
+      [
+        `<b>🔎 Проверка прайса v${preview.version}</b>`,
+        '',
+        `Изменения относительно опубликованной версии: ${preview.changed ? 'есть' : 'нет'}.`,
+        'Все обязательные поля заполнены, ссылки на каталог и immutable-цены проверены.',
+        '',
+        'Публикация заменит текущую опубликованную версию. Подтверждение действует 10 минут и привязано к текущему checksum.',
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '🚀 Опубликовать прайс',
+              callback_data: BOT_CALLBACKS.ADMIN_PRICING_PUBLISH,
+            },
+          ],
+          [
+            {
+              text: '🔄 Проверить заново',
+              callback_data: BOT_CALLBACKS.ADMIN_PRICING_PREVIEW,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+      ),
+    );
+  }
+
+  private async publishPricingFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.pricingConfiguration === undefined)
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    const session = await this.getSession(user.id);
+    const flow = this.record(session?.flowData);
+    if (
+      session?.state !== BotSessionState.ADMIN_PRICING_PUBLISH_CONFIRMATION ||
+      typeof flow?.draftId !== 'string' ||
+      typeof flow.checksum !== 'string' ||
+      typeof flow.expiresAt !== 'string' ||
+      new Date(flow.expiresAt).getTime() <= Date.now()
+    ) {
+      throw new ConflictException('Pricing confirmation expired');
+    }
+    const published = await this.pricingConfiguration.publish(
+      user,
+      flow.draftId,
+      flow.checksum,
+    );
+    await this.clearFlow(user.id);
+    return this.screen(
+      update,
+      `<b>✅ Прайс v${published.version} опубликован</b>\n\nСтатус перечитан из базы. Checksum сохранён в журнале аудита и не показывается как поле ручного ввода.`,
+      navigationKeyboard([], BOT_CALLBACKS.ADMIN_PRICING),
+    );
   }
 
   private async showProductionQueue(
@@ -1111,6 +2108,38 @@ export class BotService {
     return this.reply(update, `Предложение: ${proposal.status}.`);
   }
 
+  private async respondToDeliveryFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    proposalId: string,
+    expectedVersion: number,
+    action: 'ACCEPT' | 'DECLINE',
+  ): Promise<BotResponse> {
+    if (this.deliveries === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const proposal = await this.deliveries.respond(
+      user,
+      proposalId,
+      expectedVersion,
+      action,
+      '',
+    );
+    return {
+      ...this.screen(
+        update,
+        `<b>${action === 'ACCEPT' ? '✅ Встреча принята' : 'Предложение отклонено'}</b>\n\nАктуальный статус: ${escapeHtml(proposal.status)}.`,
+        {
+          inline_keyboard: [
+            [{ text: '🏠 Главное меню', callback_data: 'event:home' }],
+          ],
+        },
+      ),
+      presentation: 'event',
+      deactivateSource: true,
+    };
+  }
+
   private async handOverDelivery(
     update: ParsedBotUpdate,
     user: User,
@@ -1157,6 +2186,30 @@ export class BotService {
     }
     const delivery = await this.deliveries.confirmReceipt(user, deliveryId);
     return this.reply(update, `Получение подтверждено: ${delivery.status}.`);
+  }
+
+  private async confirmDeliveryReceiptFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    deliveryId: string,
+  ): Promise<BotResponse> {
+    if (this.deliveries === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const delivery = await this.deliveries.confirmReceipt(user, deliveryId);
+    return {
+      ...this.screen(
+        update,
+        `<b>✅ Получение подтверждено</b>\n\nСтатус: ${escapeHtml(delivery.status)}.`,
+        {
+          inline_keyboard: [
+            [{ text: '🏠 Главное меню', callback_data: 'event:home' }],
+          ],
+        },
+      ),
+      presentation: 'event',
+      deactivateSource: true,
+    };
   }
 
   private async confirmNotebookIntake(
@@ -1348,7 +2401,7 @@ export class BotService {
         BotSessionState.AWAITING_DEADLINE,
         order.id,
       );
-      return this.reply(update, BOT_MESSAGES.NEW_ORDER);
+      return this.deadlineResponse(update);
     }
     if (summary.urgency === null) {
       await this.setSession(
@@ -1364,6 +2417,69 @@ export class BotService {
     }
     await this.setSession(user.id, BotSessionState.AWAITING_DOCUMENT, order.id);
     return this.showOrderStatus(update, user);
+  }
+
+  private deadlineResponse(update: ParsedBotUpdate): BotResponse {
+    return this.screen(
+      update,
+      `<b>Оформление · шаг 1 из 5</b>\n\n${BOT_MESSAGES.NEW_ORDER}\n\nЭтот срок нужен для проверки доступности и пока не является гарантированным.`,
+      navigationKeyboard([
+        [
+          {
+            text: '✖️ Отменить',
+            callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+          },
+        ],
+      ]),
+    );
+  }
+
+  private async backToDeadline(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (session?.orderId === null || session?.orderId === undefined) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_DEADLINE,
+      session.orderId,
+    );
+    return this.deadlineResponse(update);
+  }
+
+  private async backToUrgency(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (session?.orderId === null || session?.orderId === undefined) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_URGENCY,
+      session.orderId,
+    );
+    return this.urgencyResponse(update);
+  }
+
+  private async backToMedia(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (session?.orderId === null || session?.orderId === undefined) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_MEDIA,
+      session.orderId,
+    );
+    return this.mediaResponse(update);
   }
 
   private async createPricingDraft(
@@ -1716,6 +2832,15 @@ export class BotService {
   ): Promise<BotResponse> {
     const session = await this.getSession(user.id);
     if (
+      session?.state === BotSessionState.ADMIN_TARIFF_WIZARD ||
+      session?.state === BotSessionState.ADMIN_PRICING_INPUT
+    ) {
+      if (!(await this.isPricingAdmin(user))) {
+        return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+      }
+      return this.handleAdminText(update, user, session);
+    }
+    if (
       session?.state !== BotSessionState.AWAITING_DEADLINE ||
       session.orderId === null ||
       this.orders === undefined ||
@@ -1737,24 +2862,158 @@ export class BotService {
       BotSessionState.AWAITING_URGENCY,
       session.orderId,
     );
-    return {
-      chatId: update.chatId,
-      text: BOT_MESSAGES.ORDER_URGENCY,
-      keyboard: {
-        inline_keyboard: [
+    return this.urgencyResponse(update);
+  }
+
+  private async handleAdminText(
+    update: ParsedBotUpdate,
+    user: User,
+    session: Awaited<ReturnType<BotService['getSession']>>,
+  ): Promise<BotResponse> {
+    if (update.action.kind !== 'text' || session === null) {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    const text = update.action.text.trim();
+    if (session.state === BotSessionState.ADMIN_PRICING_INPUT) {
+      const flow = this.record(session.flowData);
+      const minutes = Number(text);
+      if (
+        flow?.step !== 'validity' ||
+        typeof flow.draftId !== 'string' ||
+        !Number.isSafeInteger(minutes) ||
+        minutes < 1 ||
+        minutes > 43_200
+      ) {
+        return this.screen(
+          update,
+          '<b>⚠️ Некорректный срок</b>\n\nВведите целое число от 1 до 43200, например <code>1440</code>.',
+          navigationKeyboard([], BOT_CALLBACKS.ADMIN_PRICING_DRAFT),
+        );
+      }
+      await this.pricingConfiguration?.setQuoteValidityMinutes(
+        user,
+        flow.draftId,
+        minutes,
+      );
+      await this.clearFlow(user.id);
+      return this.showPricingDraft(update, user);
+    }
+    const data = this.tariffWizardData(session.flowData);
+    if (data.step === 'name') {
+      if ([...text].length < 1 || [...text].length > 100) {
+        return this.invalidTariffInput(
+          update,
+          'Название должно содержать от 1 до 100 символов.',
+        );
+      }
+      const next: TariffWizardData = {
+        ...data,
+        step: 'description',
+        displayName: text,
+      };
+      await this.setAdminFlow(
+        user.id,
+        BotSessionState.ADMIN_TARIFF_WIZARD,
+        next,
+      );
+      return this.screen(
+        update,
+        '<b>Новая версия тарифа · шаг 3 из 7</b>\n\nВведите короткое описание: кому подходит тариф и что получает клиент.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_TARIFFS),
+      );
+    }
+    if (data.step === 'description') {
+      if ([...text].length < 1 || [...text].length > 1000) {
+        return this.invalidTariffInput(
+          update,
+          'Описание должно содержать от 1 до 1000 символов.',
+        );
+      }
+      const next: TariffWizardData = {
+        ...data,
+        step: 'price',
+        description: text,
+      };
+      await this.setAdminFlow(
+        user.id,
+        BotSessionState.ADMIN_TARIFF_WIZARD,
+        next,
+      );
+      return this.screen(
+        update,
+        '<b>Новая версия тарифа · шаг 4 из 7</b>\n\nВведите цену за страницу в сомах. Допустимы точка или запятая и не более двух знаков: <code>15</code> или <code>15,50</code>.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_TARIFFS),
+      );
+    }
+    if (data.step === 'price') {
+      const price = text.replace(',', '.');
+      if (
+        !/^(0|[1-9]\d{0,15})(\.\d{1,2})?$/u.test(price) ||
+        Number(price) <= 0
+      ) {
+        return this.invalidTariffInput(
+          update,
+          'Цена должна быть больше нуля и иметь не более двух знаков после запятой.',
+        );
+      }
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, {
+        ...data,
+        step: 'drawings',
+        pricePerPageKgs: price,
+      } satisfies TariffWizardData);
+      return this.screen(
+        update,
+        '<b>Новая версия тарифа · шаг 5 из 7</b>\n\nВключены ли чертежи в цену?',
+        navigationKeyboard(
           [
-            {
-              text: 'Обычная',
-              callback_data: BOT_CALLBACKS.ORDER_URGENCY_STANDARD,
-            },
-            {
-              text: 'Срочная',
-              callback_data: BOT_CALLBACKS.ORDER_URGENCY_EXPRESS,
-            },
+            [{ text: 'Не входят', callback_data: 'admin:tariff:draw:none' }],
+            [{ text: 'Эскизы', callback_data: 'admin:tariff:draw:SKETCH' }],
+            [{ text: 'Чертежи', callback_data: 'admin:tariff:draw:DRAWING' }],
           ],
-        ],
-      },
-    };
+          BOT_CALLBACKS.ADMIN_TARIFFS,
+        ),
+      );
+    }
+    if (data.step === 'drawingCount') {
+      const count = Number(text);
+      if (!Number.isSafeInteger(count) || count < 1 || count > 10_000) {
+        return this.invalidTariffInput(
+          update,
+          'Количество должно быть целым числом от 1 до 10000.',
+        );
+      }
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, {
+        ...data,
+        step: 'validFrom',
+        includedDrawingCount: count,
+      } satisfies TariffWizardData);
+      return this.tariffValidFromScreen(update);
+    }
+    if (data.step === 'validFrom') {
+      const validFrom = this.parseBishkekDeadline(text);
+      if (validFrom === null) {
+        return this.invalidTariffInput(
+          update,
+          'Введите будущую существующую дату в формате ДД.ММ.ГГГГ ЧЧ:ММ по времени Бишкека.',
+        );
+      }
+      return this.showTariffPreview(update, user.id, {
+        ...data,
+        validFrom: validFrom.toISOString(),
+      });
+    }
+    return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+  }
+
+  private invalidTariffInput(
+    update: ParsedBotUpdate,
+    message: string,
+  ): BotResponse {
+    return this.screen(
+      update,
+      `<b>⚠️ Проверьте значение</b>\n\n${message}\n\nДанные предыдущих шагов сохранены.`,
+      navigationKeyboard([], BOT_CALLBACKS.ADMIN_TARIFFS),
+    );
   }
 
   private async chooseUrgency(
@@ -1781,25 +3040,7 @@ export class BotService {
       BotSessionState.AWAITING_MEDIA,
       session.orderId,
     );
-    return {
-      chatId: update.chatId,
-      callbackAnswer: '',
-      text: BOT_MESSAGES.ORDER_MEDIA,
-      keyboard: {
-        inline_keyboard: [
-          [
-            {
-              text: 'Отдельные листы',
-              callback_data: BOT_CALLBACKS.ORDER_MEDIA_SHEETS,
-            },
-            {
-              text: 'Тетрадь клиента',
-              callback_data: BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK,
-            },
-          ],
-        ],
-      },
-    };
+    return this.mediaResponse(update);
   }
 
   private async chooseMedia(
@@ -1826,7 +3067,21 @@ export class BotService {
       BotSessionState.AWAITING_DOCUMENT,
       session.orderId,
     );
-    return this.reply(update, BOT_MESSAGES.ORDER_DOCUMENT);
+    return this.screen(
+      update,
+      `<b>Оформление · шаг 4 из 5</b>\n\n${BOT_MESSAGES.ORDER_DOCUMENT}\n\nПосле загрузки бот проверит структуру и количество страниц. Оплата на этом шаге не требуется.`,
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '✖️ Отменить',
+              callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ORDER_BACK_MEDIA,
+      ),
+    );
   }
 
   private async handleDocument(
@@ -1889,20 +3144,24 @@ export class BotService {
         session.orderId,
       );
     }
-    return {
-      chatId: update.chatId,
-      text: BOT_MESSAGES.ORDER_ANALYZING,
-      keyboard: {
-        inline_keyboard: [
-          [
-            {
-              text: 'Проверить результат',
-              callback_data: BOT_CALLBACKS.ORDER_STATUS,
-            },
-          ],
+    return this.screen(
+      update,
+      `<b>Оформление · шаг 5 из 5</b>\n\n${BOT_MESSAGES.ORDER_ANALYZING}`,
+      navigationKeyboard([
+        [
+          {
+            text: '🔄 Проверить статус',
+            callback_data: BOT_CALLBACKS.ORDER_STATUS,
+          },
         ],
-      },
-    };
+        [
+          {
+            text: '✖️ Отменить',
+            callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+          },
+        ],
+      ]),
+    );
   }
 
   private async showOrderStatus(
@@ -1923,7 +3182,18 @@ export class BotService {
       summary.analysisStatus === 'PENDING' ||
       summary.analysisStatus === 'PROCESSING'
     ) {
-      return this.reply(update, BOT_MESSAGES.ORDER_ANALYZING);
+      return this.screen(
+        update,
+        `<b>Документ анализируется</b>\n\n${BOT_MESSAGES.ORDER_ANALYZING}`,
+        navigationKeyboard([
+          [
+            {
+              text: '🔄 Проверить статус',
+              callback_data: BOT_CALLBACKS.ORDER_STATUS,
+            },
+          ],
+        ]),
+      );
     }
     if (summary.analysisStatus === 'FAILED') {
       return this.reply(
@@ -1939,23 +3209,24 @@ export class BotService {
           BotSessionState.AWAITING_A3_CONFIRMATION,
           orderId,
         );
-        return {
-          chatId: update.chatId,
-          callbackAnswer: update.action.kind === 'callback' ? '' : undefined,
-          text: `${text}\n${BOT_MESSAGES.ORDER_A3_WARNING}`,
-          keyboard: {
-            inline_keyboard: [
-              [
-                {
-                  text: 'Принимаю риск A3',
-                  callback_data: BOT_CALLBACKS.ORDER_A3_ACCEPT,
-                },
-              ],
+        return this.screen(
+          update,
+          `<b>🧾 Проверка документа</b>\n\n${escapeHtml(text)}\n${BOT_MESSAGES.ORDER_A3_WARNING}`,
+          navigationKeyboard([
+            [
+              {
+                text: 'Принимаю риск A3',
+                callback_data: BOT_CALLBACKS.ORDER_A3_ACCEPT,
+              },
             ],
-          },
-        };
+          ]),
+        );
       }
-      return this.reply(update, text);
+      return this.screen(
+        update,
+        `<b>🧾 Документ проанализирован</b>\n\n${escapeHtml(text)}\n\nСледующие настройки и точная цена появятся только при наличии полного опубликованного прайса.`,
+        navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS),
+      );
     }
     return this.reply(update, BOT_MESSAGES.ORDER_DOCUMENT);
   }
@@ -2012,24 +3283,22 @@ export class BotService {
         order.id,
         current?.state ?? BotSessionState.AWAITING_DOCUMENT,
       );
-      return {
-        chatId: update.chatId,
-        text: BOT_MESSAGES.ORDER_CANCEL_CONFIRM,
-        keyboard: {
-          inline_keyboard: [
-            [
-              {
-                text: 'Отменить заказ',
-                callback_data: BOT_CALLBACKS.ORDER_CANCEL_CONFIRM,
-              },
-              {
-                text: 'Оставить',
-                callback_data: BOT_CALLBACKS.ORDER_CANCEL_KEEP,
-              },
-            ],
+      return this.screen(
+        update,
+        `<b>✖️ Отменить черновик?</b>\n\n${BOT_MESSAGES.ORDER_CANCEL_CONFIRM}`,
+        navigationKeyboard([
+          [
+            {
+              text: 'Отменить заказ',
+              callback_data: BOT_CALLBACKS.ORDER_CANCEL_CONFIRM,
+            },
+            {
+              text: 'Оставить',
+              callback_data: BOT_CALLBACKS.ORDER_CANCEL_KEEP,
+            },
           ],
-        },
-      };
+        ]),
+      );
     }
     await this.orders?.cancel(
       user,
@@ -2037,7 +3306,11 @@ export class BotService {
       `tg:${update.updateId.toString()}:cancel`,
     );
     await this.clearSession(user.id);
-    return this.reply(update, BOT_MESSAGES.ORDER_CANCELLED);
+    return this.screen(
+      update,
+      BOT_MESSAGES.ORDER_CANCELLED,
+      navigationKeyboard(),
+    );
   }
 
   private async confirmCancel(
@@ -2058,7 +3331,11 @@ export class BotService {
       `tg:${update.updateId.toString()}:cancel`,
     );
     await this.clearSession(user.id);
-    return this.reply(update, BOT_MESSAGES.ORDER_CANCELLED);
+    return this.screen(
+      update,
+      BOT_MESSAGES.ORDER_CANCELLED,
+      navigationKeyboard(),
+    );
   }
 
   private parseBishkekDeadline(value: string): Date | null {
@@ -2119,6 +3396,7 @@ export class BotService {
         state,
         orderId,
         returnState: returnState ?? null,
+        flowData: Prisma.JsonNull,
         expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
         version: { increment: 1 },
       },
@@ -2139,6 +3417,196 @@ export class BotService {
     );
   }
 
+  private async setAdminFlow(
+    userId: string,
+    state:
+      | typeof BotSessionState.ADMIN_TARIFF_WIZARD
+      | typeof BotSessionState.ADMIN_PRICING_INPUT
+      | typeof BotSessionState.ADMIN_PRICING_PUBLISH_CONFIRMATION,
+    flowData: Record<string, unknown> | TariffWizardData,
+  ): Promise<void> {
+    await this.prisma.botSession.upsert({
+      where: { userId },
+      create: {
+        userId,
+        state,
+        flowData: flowData as Prisma.InputJsonValue,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      },
+      update: {
+        state,
+        orderId: null,
+        returnState: null,
+        flowData: flowData as Prisma.InputJsonValue,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        version: { increment: 1 },
+      },
+    });
+  }
+
+  private async clearFlow(userId: string): Promise<void> {
+    await this.prisma.botSession.updateMany({
+      where: { userId },
+      data: {
+        state: BotSessionState.IDLE,
+        orderId: null,
+        returnState: null,
+        flowData: Prisma.JsonNull,
+        version: { increment: 1 },
+      },
+    });
+  }
+
+  private async requireTariffWizard(
+    userId: string,
+    step: TariffWizardData['step'],
+  ) {
+    const session = await this.getSession(userId);
+    if (session?.state !== BotSessionState.ADMIN_TARIFF_WIZARD) {
+      throw new ConflictException('Tariff wizard is stale');
+    }
+    const data = this.tariffWizardData(session.flowData);
+    if (data.step !== step)
+      throw new ConflictException('Tariff wizard is stale');
+    return session;
+  }
+
+  private tariffWizardData(value: unknown): TariffWizardData {
+    const data = this.record(value);
+    const code = Object.values(TariffCode).find((item) => item === data?.code);
+    const steps = new Set<TariffWizardData['step']>([
+      'name',
+      'description',
+      'price',
+      'drawings',
+      'drawingCount',
+      'validFrom',
+      'preview',
+    ]);
+    if (
+      code === undefined ||
+      typeof data?.step !== 'string' ||
+      !steps.has(data.step as TariffWizardData['step'])
+    ) {
+      throw new ConflictException('Tariff wizard is stale');
+    }
+    return data as unknown as TariffWizardData;
+  }
+
+  private record(value: unknown): Record<string, unknown> | null {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  }
+
+  private pricingContains(rules: unknown, tariffVersionId: string): boolean {
+    const value = this.record(rules);
+    const prices = this.record(value?.tariffPricesByVersion);
+    return prices !== null && tariffVersionId in prices;
+  }
+
+  private orderStatus(status: string): string {
+    return (
+      (
+        {
+          CREATED: 'Черновик',
+          CONFIGURING: 'Настраивается',
+          AWAITING_PAYMENT: 'Ожидает оплату',
+          PAID: 'Оплачен',
+          QUEUED: 'В очереди',
+          IN_PRODUCTION: 'В работе',
+          READY: 'Готов',
+          COMPLETED: 'Завершён',
+          EXPIRED: 'Истёк',
+          CANCELLED: 'Отменён',
+        } as Record<string, string>
+      )[status] ?? 'Статус обновляется'
+    );
+  }
+
+  private orderNextStep(summary: {
+    status: string;
+    fileName: string | null;
+    analysisStatus: string | null;
+  }): string {
+    if (summary.status === 'CANCELLED') return 'Заказ отменён.';
+    if (summary.status === 'COMPLETED') return 'Заказ завершён.';
+    if (summary.status === 'READY')
+      return 'Заказ готов к согласованной выдаче.';
+    if (summary.status === 'AWAITING_PAYMENT')
+      return 'Следующий шаг: оплатить выставленный счёт.';
+    if (summary.fileName === null)
+      return 'Следующий шаг: продолжить оформление и загрузить DOCX.';
+    if (
+      summary.analysisStatus === 'PENDING' ||
+      summary.analysisStatus === 'PROCESSING'
+    ) {
+      return 'Следующий шаг: дождаться анализа DOCX и обновить статус.';
+    }
+    return 'Откройте актуальный статус перед следующим действием.';
+  }
+
+  private knownErrorResponse(
+    update: ParsedBotUpdate,
+    user: User,
+    error: unknown,
+  ): BotResponse | null {
+    let errorCode: string;
+    let title: string;
+    let description: string;
+    if (error instanceof BadRequestException) {
+      errorCode = 'BOT_INVALID_INPUT';
+      title = 'Проверьте введённые данные';
+      description =
+        'Значение не прошло проверку. Исправьте его и повторите действие.';
+    } else if (error instanceof NotFoundException) {
+      errorCode = 'BOT_ENTITY_NOT_FOUND';
+      title = 'Объект уже недоступен';
+      description =
+        'Экран устарел или объект был изменён. Откройте актуальный список.';
+    } else if (error instanceof ConflictException) {
+      errorCode = 'BOT_STATE_CONFLICT';
+      title = 'Состояние изменилось';
+      description =
+        'Действие не выполнено. Обновите экран и проверьте актуальные данные.';
+    } else if (error instanceof ForbiddenException) {
+      errorCode = 'BOT_ACCESS_DENIED';
+      title = 'Недостаточно прав';
+      description = 'Запрошенное действие недоступно.';
+    } else {
+      return null;
+    }
+    const requestId = `HW-${update.updateId.toString(36).toUpperCase().slice(-6)}`;
+    this.logger.warn(
+      { updateId: update.updateId.toString(), errorCode, requestId },
+      'Telegram action rejected',
+    );
+    const adminReference =
+      user.role === UserRole.ADMIN
+        ? `\n\nКод обращения: <code>${requestId}</code>`
+        : '';
+    return this.screen(
+      update,
+      `<b>⚠️ ${title}</b>\n\n${description}${adminReference}`,
+      navigationKeyboard(),
+    );
+  }
+
+  private screen(
+    update: ParsedBotUpdate,
+    text: string,
+    keyboard?: BotInlineKeyboard,
+  ): BotResponse {
+    return {
+      chatId: update.chatId,
+      text,
+      keyboard,
+      parseMode: 'HTML',
+      presentation: 'screen',
+      ...(update.action.kind === 'callback' ? { callbackAnswer: '' } : {}),
+    };
+  }
+
   private reply(update: ParsedBotUpdate, text: string): BotResponse {
     return {
       chatId: update.chatId,
@@ -2148,12 +3616,11 @@ export class BotService {
   }
 
   private urgencyResponse(update: ParsedBotUpdate): BotResponse {
-    return {
-      chatId: update.chatId,
-      text: BOT_MESSAGES.ORDER_URGENCY,
-      ...(update.action.kind === 'callback' ? { callbackAnswer: '' } : {}),
-      keyboard: {
-        inline_keyboard: [
+    return this.screen(
+      update,
+      `<b>Оформление · шаг 2 из 5</b>\n\n${BOT_MESSAGES.ORDER_URGENCY}`,
+      navigationKeyboard(
+        [
           [
             {
               text: 'Обычная',
@@ -2164,18 +3631,24 @@ export class BotService {
               callback_data: BOT_CALLBACKS.ORDER_URGENCY_EXPRESS,
             },
           ],
+          [
+            {
+              text: '✖️ Отменить',
+              callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+            },
+          ],
         ],
-      },
-    };
+        BOT_CALLBACKS.ORDER_BACK_DEADLINE,
+      ),
+    );
   }
 
   private mediaResponse(update: ParsedBotUpdate): BotResponse {
-    return {
-      chatId: update.chatId,
-      text: BOT_MESSAGES.ORDER_MEDIA,
-      ...(update.action.kind === 'callback' ? { callbackAnswer: '' } : {}),
-      keyboard: {
-        inline_keyboard: [
+    return this.screen(
+      update,
+      `<b>Оформление · шаг 3 из 5</b>\n\n${BOT_MESSAGES.ORDER_MEDIA}\n\nТетрадь клиента требует отдельного согласования передачи.`,
+      navigationKeyboard(
+        [
           [
             {
               text: 'Отдельные листы',
@@ -2186,9 +3659,16 @@ export class BotService {
               callback_data: BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK,
             },
           ],
+          [
+            {
+              text: '✖️ Отменить',
+              callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+            },
+          ],
         ],
-      },
-    };
+        BOT_CALLBACKS.ORDER_BACK_URGENCY,
+      ),
+    );
   }
 
   private acknowledge(update: ParsedBotUpdate, text: string): BotResponse {

@@ -82,6 +82,7 @@ export class CatalogAdminService {
             validFrom: input.validFrom,
             createdByUserId: actor.id,
           },
+          include: { tariff: true },
         });
         await transaction.adminAuditEvent.create({
           data: {

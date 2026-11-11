@@ -32,6 +32,7 @@
 - [Задание на этап 10](development/stage-10-production-readiness.md)
 - [Отчёт проверки этапа 10](development/stage-10-verification-report.md)
 - [Финальная проверка этапов 0–10](development/final-verification.md)
+- [Доработка Telegram-бота: UI/UX, навигация и тарифы](development/bot-uiux-tariff-fix.md)
 - [Статус реализации](development/implementation-status.md)
 - [Окружение](development/environment.md)
 - [Стратегия тестирования](development/testing.md)

@@ -95,6 +95,30 @@ export class PricingConfigurationService {
     });
   }
 
+  async addTariffVersion(
+    actor: User,
+    draftId: string,
+    tariffVersionId: string,
+  ) {
+    this.assertAdmin(actor);
+    const tariff = await this.prisma.tariffVersion.findFirst({
+      where: {
+        id: tariffVersionId,
+        tariff: { isActive: true },
+        validTo: null,
+      },
+    });
+    if (tariff === null) {
+      throw new NotFoundException('Active tariff version not found');
+    }
+    return this.setTariffPrice(
+      actor,
+      draftId,
+      tariff.id,
+      tariff.pricePerPageKgs.toString(),
+    );
+  }
+
   setQuoteValidityMinutes(actor: User, draftId: string, minutes: number) {
     if (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > 43_200) {
       throw new BadRequestException('Quote validity is invalid');

@@ -52,4 +52,71 @@ describe('TelegramTransport', () => {
       internalMessage,
     );
   });
+
+  it('edits the current screen and records its message id', async () => {
+    const values = {
+      TELEGRAM_ENABLED: true,
+      TELEGRAM_TRANSPORT: 'webhook',
+      TELEGRAM_BOT_TOKEN: 'placeholder',
+    } as const;
+    const config = { get: jest.fn((key: keyof typeof values) => values[key]) };
+    const botService = {
+      getActiveScreen: jest.fn().mockResolvedValue(77),
+      rememberScreen: jest.fn().mockResolvedValue(undefined),
+      process: jest.fn().mockResolvedValue({
+        chatId: '42',
+        text: '<b>Новый экран</b>',
+        parseMode: 'HTML',
+        presentation: 'screen',
+        callbackAnswer: '',
+        keyboard: {
+          inline_keyboard: [
+            [{ text: 'Скопировать', copy_text: { text: 'full-id' } }],
+          ],
+        },
+      }),
+    };
+    const transport = new TelegramTransport(
+      config as never,
+      botService as never,
+      { info: jest.fn(), warn: jest.fn() } as never,
+    );
+    const telegram = (
+      transport as unknown as { bot: { telegram: Record<string, jest.Mock> } }
+    ).bot.telegram;
+    telegram.answerCbQuery = jest.fn().mockResolvedValue(true);
+    telegram.editMessageText = jest.fn().mockResolvedValue(true);
+    telegram.sendMessage = jest.fn().mockResolvedValue({ message_id: 88 });
+
+    await transport.handleWebhookUpdate({
+      update_id: 11,
+      callback_query: {
+        id: 'callback-11',
+        from: { id: 42, is_bot: false, first_name: 'User' },
+        message: { message_id: 77, chat: { id: 42, type: 'private' } },
+        data: 'menu:pricing',
+      },
+    });
+
+    expect(telegram.answerCbQuery).toHaveBeenCalledWith(
+      'callback-11',
+      undefined,
+    );
+    expect(telegram.editMessageText).toHaveBeenCalledWith(
+      '42',
+      77,
+      undefined,
+      '<b>Новый экран</b>',
+      expect.objectContaining({
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: 'Скопировать', copy_text: { text: 'full-id' } }],
+          ],
+        },
+      }),
+    );
+    expect(telegram.sendMessage).not.toHaveBeenCalled();
+    expect(botService.rememberScreen).toHaveBeenCalledWith(BigInt(42), 77);
+  });
 });

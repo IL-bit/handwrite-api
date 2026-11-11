@@ -139,4 +139,126 @@ describe('BotService', () => {
     expect(first?.text).toBe(BOT_MESSAGES.CANCEL);
     expect(duplicate).toBeNull();
   });
+
+  it('uses Tariff.id for activation and exposes separate copy buttons', async () => {
+    const processedTelegramUpdate = {
+      create: jest.fn().mockResolvedValue({}),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    };
+    const prisma = {
+      processedTelegramUpdate,
+      botSession: { findFirst: jest.fn().mockResolvedValue(null) },
+      pricingConfigurationVersion: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+    };
+    const user = {
+      id: 'admin-user',
+      telegramId: BigInt(TELEGRAM_ID),
+      role: UserRole.ADMIN,
+      isBlocked: false,
+    };
+    const catalogAdmin = {
+      setTariffActive: jest.fn().mockResolvedValue({}),
+    };
+    const catalogQuery = {
+      getAdminTariff: jest.fn().mockResolvedValue({
+        id: 'tariff-id',
+        code: 'BASIC',
+        isActive: true,
+        versions: [
+          {
+            id: 'tariff-version-id',
+            version: 1,
+            displayName: 'Базовый <тариф>',
+            pricePerPageKgs: '10.00',
+            validFrom: new Date('2026-11-13T03:00:00.000Z'),
+            validTo: null,
+          },
+        ],
+      }),
+    };
+    const service = new BotService(
+      prisma as never,
+      { upsertTelegramUser: jest.fn().mockResolvedValue(user) } as never,
+      { canActivate: jest.fn().mockResolvedValue(true) } as never,
+      { warn: jest.fn() } as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      catalogAdmin as never,
+      catalogQuery as never,
+    );
+
+    const response = await service.process(
+      callbackUpdate(7, 'admin:tariff:on:tariff-id'),
+    );
+
+    expect(catalogAdmin.setTariffActive).toHaveBeenCalledWith(
+      user,
+      'tariff-id',
+      true,
+    );
+    expect(response?.text).toContain('ID тарифа: <code>tariff-id</code>');
+    expect(response?.text).toContain(
+      'ID версии: <code>tariff-version-id</code>',
+    );
+    expect(JSON.stringify(response?.keyboard)).toContain(
+      '"copy_text":{"text":"tariff-id"}',
+    );
+    expect(JSON.stringify(response?.keyboard)).toContain(
+      '"copy_text":{"text":"tariff-version-id"}',
+    );
+    expect(response?.text).toContain('Базовый &lt;тариф&gt;');
+  });
+
+  it('adds TariffVersion.id to pricing without asking for its price', async () => {
+    const prisma = {
+      processedTelegramUpdate: {
+        create: jest.fn().mockResolvedValue({}),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      botSession: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+    const user = {
+      id: 'admin-user',
+      telegramId: BigInt(TELEGRAM_ID),
+      role: UserRole.ADMIN,
+      isBlocked: false,
+    };
+    const pricing = {
+      createDraft: jest.fn().mockResolvedValue({
+        id: 'draft-id',
+        version: 2,
+        rules: {
+          schemaVersion: 1,
+          tariffPricesByVersion: { 'tariff-version-id': '10' },
+        },
+      }),
+      addTariffVersion: jest.fn().mockResolvedValue({}),
+    };
+    const service = new BotService(
+      prisma as never,
+      { upsertTelegramUser: jest.fn().mockResolvedValue(user) } as never,
+      { canActivate: jest.fn().mockResolvedValue(true) } as never,
+      { warn: jest.fn() } as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      pricing as never,
+    );
+
+    await service.process(
+      callbackUpdate(8, 'admin:pricing:add:tariff-version-id'),
+    );
+
+    expect(pricing.addTariffVersion).toHaveBeenCalledWith(
+      user,
+      'draft-id',
+      'tariff-version-id',
+    );
+  });
 });

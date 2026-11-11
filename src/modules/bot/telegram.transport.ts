@@ -7,6 +7,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import { Input, Telegraf } from 'telegraf';
+import type { InlineKeyboardMarkup } from 'telegraf/types';
 import type { EnvironmentVariables } from '../../config/app.config.js';
 import { TelegramNotificationStatus } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
@@ -18,6 +19,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isMessageNotModified(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  const response = isRecord(error.response) ? error.response : null;
+  const description =
+    typeof error.description === 'string'
+      ? error.description
+      : typeof response?.description === 'string'
+        ? response.description
+        : '';
+  return description.toLowerCase().includes('message is not modified');
+}
+
 function getCallbackId(update: unknown): string | null {
   if (!isRecord(update) || !isRecord(update.callback_query)) {
     return null;
@@ -25,6 +38,35 @@ function getCallbackId(update: unknown): string | null {
 
   return typeof update.callback_query.id === 'string'
     ? update.callback_query.id
+    : null;
+}
+
+function getActorTelegramId(update: unknown): bigint | null {
+  if (!isRecord(update)) return null;
+  const from = isRecord(update.message)
+    ? update.message.from
+    : isRecord(update.callback_query)
+      ? update.callback_query.from
+      : null;
+  if (
+    !isRecord(from) ||
+    typeof from.id !== 'number' ||
+    !Number.isSafeInteger(from.id)
+  ) {
+    return null;
+  }
+  return BigInt(from.id);
+}
+
+function getSourceMessageId(update: unknown): number | null {
+  if (!isRecord(update)) return null;
+  const source = isRecord(update.callback_query)
+    ? update.callback_query.message
+    : update.message;
+  if (!isRecord(source)) return null;
+  return typeof source.message_id === 'number' &&
+    Number.isSafeInteger(source.message_id)
+    ? source.message_id
     : null;
 }
 
@@ -157,6 +199,12 @@ export class TelegramTransport
     }
 
     let response: BotResponse | null = null;
+    const telegramId = getActorTelegramId(update);
+    const previousScreenMessageId =
+      telegramId === null ||
+      typeof this.botService.getActiveScreen !== 'function'
+        ? null
+        : await this.botService.getActiveScreen(telegramId).catch(() => null);
 
     try {
       response = await this.botService.process(update);
@@ -175,12 +223,79 @@ export class TelegramTransport
         );
       }
 
+      const responseSourceMessageId = getSourceMessageId(update);
+      if (
+        response?.deactivateSource === true &&
+        responseSourceMessageId !== null
+      ) {
+        await this.deactivateKeyboard(response.chatId, responseSourceMessageId);
+      }
+
       if (response?.text !== undefined) {
-        await this.bot.telegram.sendMessage(response.chatId, response.text, {
+        const options = {
+          ...(response.parseMode === undefined
+            ? {}
+            : { parse_mode: response.parseMode }),
           ...(response.keyboard === undefined
             ? {}
-            : { reply_markup: response.keyboard }),
-        });
+            : {
+                reply_markup:
+                  response.keyboard as unknown as InlineKeyboardMarkup,
+              }),
+        };
+        let deliveredMessageId: number | null = null;
+        const sourceMessageId = responseSourceMessageId;
+        if (
+          response.presentation === 'screen' &&
+          callbackId !== null &&
+          sourceMessageId !== null
+        ) {
+          try {
+            await this.bot.telegram.editMessageText(
+              response.chatId,
+              sourceMessageId,
+              undefined,
+              response.text,
+              options,
+            );
+            deliveredMessageId = sourceMessageId;
+          } catch (error) {
+            if (isMessageNotModified(error)) {
+              deliveredMessageId = sourceMessageId;
+            } else {
+              await this.deactivateKeyboard(response.chatId, sourceMessageId);
+            }
+          }
+        } else if (
+          (response.presentation === 'screen' ||
+            response.presentation === 'new-screen') &&
+          previousScreenMessageId !== null &&
+          previousScreenMessageId !== sourceMessageId
+        ) {
+          await this.removeReplaceableScreen(
+            response.chatId,
+            previousScreenMessageId,
+          );
+        }
+        if (deliveredMessageId === null) {
+          const message = await this.bot.telegram.sendMessage(
+            response.chatId,
+            response.text,
+            options,
+          );
+          deliveredMessageId = message.message_id;
+        }
+        if (
+          (response.presentation === 'screen' ||
+            response.presentation === 'new-screen') &&
+          telegramId !== null &&
+          deliveredMessageId !== null &&
+          typeof this.botService.rememberScreen === 'function'
+        ) {
+          await this.botService
+            .rememberScreen(telegramId, deliveredMessageId)
+            .catch(() => undefined);
+        }
       }
       if (response?.document !== undefined) {
         await this.bot.telegram.sendDocument(
@@ -204,6 +319,35 @@ export class TelegramTransport
         },
         'Telegram response delivery failed',
       );
+    }
+  }
+
+  private async deactivateKeyboard(
+    chatId: string,
+    messageId: number,
+  ): Promise<void> {
+    if (this.bot === undefined) return;
+    try {
+      await this.bot.telegram.editMessageReplyMarkup(
+        chatId,
+        messageId,
+        undefined,
+        { inline_keyboard: [] },
+      );
+    } catch {
+      // Cleanup is best-effort and must not affect a completed business action.
+    }
+  }
+
+  private async removeReplaceableScreen(
+    chatId: string,
+    messageId: number,
+  ): Promise<void> {
+    if (this.bot === undefined) return;
+    try {
+      await this.bot.telegram.deleteMessage(chatId, messageId);
+    } catch {
+      await this.deactivateKeyboard(chatId, messageId);
     }
   }
 
@@ -258,7 +402,10 @@ export class TelegramTransport
         ],
       },
       orderBy: { createdAt: 'asc' },
-      include: { user: { select: { telegramId: true } } },
+      include: {
+        user: { select: { telegramId: true } },
+        documentAnalysis: { select: { orderId: true } },
+      },
     });
     if (notification === null) return;
     const claimed = await this.prisma.telegramNotification.updateMany({
@@ -289,6 +436,24 @@ export class TelegramTransport
       await this.bot.telegram.sendMessage(
         notification.user.telegramId.toString(),
         text,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [
+                {
+                  text: '📦 Открыть заказ',
+                  callback_data: `event:order:${notification.documentAnalysis.orderId}`,
+                },
+              ],
+              [
+                {
+                  text: '🏠 Главное меню',
+                  callback_data: 'event:home',
+                },
+              ],
+            ],
+          },
+        },
       );
       await this.prisma.telegramNotification.update({
         where: { id: notification.id },
@@ -372,14 +537,28 @@ export class TelegramTransport
           : null;
       const type = typeof payload.type === 'string' ? payload.type : '';
       let text: string | null = null;
+      let replyMarkup: InlineKeyboardMarkup | undefined;
       if (type === 'SEND_PROPOSAL' && proposal?.status === 'PROPOSED') {
         text = [
           'Предложена встреча.',
           formatDeliveryInterval(proposal),
           `Место: ${proposal.location}`,
-          `Принять: /delivery_accept ${proposal.id} ${proposal.version}`,
-          `Отклонить: /delivery_decline ${proposal.id} ${proposal.version} <комментарий>`,
         ].join('\n');
+        replyMarkup = {
+          inline_keyboard: [
+            [
+              {
+                text: '✅ Принять',
+                callback_data: `delivery:accept:${proposal.id}:${proposal.version}`,
+              },
+              {
+                text: 'Отклонить',
+                callback_data: `delivery:decline:${proposal.id}:${proposal.version}`,
+              },
+            ],
+            [{ text: '🏠 Главное меню', callback_data: 'event:home' }],
+          ],
+        };
       } else if (
         type === 'SEND_REMINDER' &&
         proposal?.status === 'ACCEPTED' &&
@@ -394,12 +573,25 @@ export class TelegramTransport
         type === 'SEND_HANDOVER_CONFIRMATION_REQUEST' &&
         delivery.status === 'HANDED_OVER'
       ) {
-        text = `Администратор подтвердил передачу. Подтвердите получение: /delivery_confirm ${delivery.id}`;
+        text =
+          'Администратор подтвердил передачу. Подтвердите получение кнопкой ниже.';
+        replyMarkup = {
+          inline_keyboard: [
+            [
+              {
+                text: '✅ Подтвердить получение',
+                callback_data: `delivery:confirm:${delivery.id}`,
+              },
+            ],
+            [{ text: '🏠 Главное меню', callback_data: 'event:home' }],
+          ],
+        };
       }
       if (text !== null) {
         await this.bot.telegram.sendMessage(
           delivery.order.user.telegramId.toString(),
           text,
+          replyMarkup === undefined ? {} : { reply_markup: replyMarkup },
         );
       }
       await this.prisma.outboxMessage.update({
