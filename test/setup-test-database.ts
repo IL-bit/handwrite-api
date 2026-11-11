@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { validateTestDatabaseUrl } from './test-database-target.js';
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -9,7 +10,7 @@ if (!testDatabaseUrl) {
   );
 }
 
-process.env.DATABASE_URL = testDatabaseUrl;
+process.env.DATABASE_URL = validateTestDatabaseUrl(testDatabaseUrl);
 process.env.NODE_ENV = 'test';
 process.env.LOG_LEVEL = 'silent';
 process.env.TELEGRAM_ENABLED = 'false';

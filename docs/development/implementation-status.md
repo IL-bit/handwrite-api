@@ -83,7 +83,7 @@
 
 - Production readiness NC: software generator реализован fail-closed, но ни один hardware profile не подтверждён реальными GRBL/workspace/Z/feed измерениями.
 - Production PlotterGateway transport: protocol/simulator 9A реализован, но Serial/TCP, firmware handshake и stages 9B–9E заблокированы hardware spike/acceptance.
-- Production quote: analyzer этапа 3 ещё не сохраняет утверждённые `contentCategories`; точные правила категорий остаются P0-вопросом.
+- Production quote: analyzer сохраняет поддержанные `MAIN_TEXT`, `HEADINGS` и `EMPHASIS`; правила автоматического определения `LABELS` и `DRAWINGS` остаются неутверждёнными.
 - Production pricing publish: кроме `BASIC = 10 KGS/page`, не утверждены округление, срок quote, цены/коэффициенты/скидки/minimum и рисунки. Ни одна версия автоматически не опубликована.
 - Promo и urgency surcharge намеренно отсутствуют; express возвращает `UNAVAILABLE`/требует manual review.
 - Выбор S3-compatible provider, retention отменённых/заменённых файлов, renderer image и фиксированный набор шрифтов.

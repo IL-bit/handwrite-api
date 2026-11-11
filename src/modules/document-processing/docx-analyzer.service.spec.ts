@@ -20,6 +20,7 @@ describe('DocxAnalyzerService', () => {
     );
     expect(result.contentSummary).toEqual(
       expect.objectContaining({
+        contentCategories: ['MAIN_TEXT', 'HEADINGS', 'EMPHASIS'],
         paragraphs: 2,
         tables: 1,
         embeddedImages: 1,

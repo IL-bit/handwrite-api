@@ -21,12 +21,12 @@ Jest запускается через Node.js VM modules, потому что N
 
 ## PostgreSQL tests
 
-Integration и e2e требуют `TEST_DATABASE_URL`, указывающий только на выделенную тестовую PostgreSQL database. Test setup переносит его в `DATABASE_URL` и выполняет `prisma migrate deploy` перед suite. Команды не очищают database автоматически и не должны указывать на development или production данные.
+Integration и e2e требуют `TEST_DATABASE_URL`, указывающий только на локальную выделенную PostgreSQL database `handwrite_test`. Test setup fail-closed проверяет PostgreSQL protocol, host allowlist (`127.0.0.1`, `localhost`, `::1`) и точное имя database, затем переносит URL в `DATABASE_URL` и выполняет `prisma migrate deploy` перед suite. Команды не очищают database автоматически.
 
 PowerShell:
 
 ```powershell
-$env:TEST_DATABASE_URL='postgresql://USER:PASSWORD@HOST:5432/handwrite_test?schema=public'
+$env:TEST_DATABASE_URL='postgresql://USER:PASSWORD@127.0.0.1:5432/handwrite_test?schema=public'
 npm run test:integration
 npm run test:e2e
 ```

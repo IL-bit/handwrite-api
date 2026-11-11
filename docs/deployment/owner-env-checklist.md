@@ -12,7 +12,7 @@
 8. Confirmed hardware transport and COM port/baud; these are not accepted by Stage 9A yet.
 9. Dedicated Windows user and data directory for the agent.
 
-The backend generates the webhook secret, enrollment token, agent credential, lease tokens, idempotency keys and public IDs. Never add their values to Git, documentation or chat. Safe placeholders are in `.env.example` and `.env.agent.example`; validation rules and ranges are in `src/config/env.validation.ts` and `apps/plotter-agent/src/config.ts`. Rotation procedures are in [secret-rotation.md](../security/secret-rotation.md).
+The owner generates the webhook secret with a CSPRNG before deployment; the backend only validates and reads it. The backend generates enrollment tokens, agent credentials, lease tokens, idempotency keys and public IDs. Never add their values to Git, documentation or chat. Safe placeholders are in `.env.example` and `.env.agent.example`; validation rules and ranges are in `src/config/env.validation.ts` and `apps/plotter-agent/src/config.ts`. Rotation procedures are in [secret-rotation.md](../security/secret-rotation.md).
 
 Status means repository readiness, not that a Railway value already exists: `READY` has a validated implementation/default; `MISSING` needs an external value or owner decision; `NOT_USED` is intentionally disabled.
 

@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { XMLParser } from 'fast-xml-parser';
+import { ContentCategory } from '../../generated/prisma/enums.js';
 import type { ValidatedDocx } from './docx-validator.service.js';
 
 interface PaperSize {
@@ -18,7 +19,7 @@ interface PaperSize {
 
 export interface StructuralAnalysis {
   paperSizes: PaperSize[];
-  contentSummary: Record<string, number | boolean>;
+  contentSummary: Record<string, number | boolean | ContentCategory[]>;
   warnings: string[];
 }
 
@@ -133,6 +134,16 @@ export class DocxAnalyzerService {
         headings += 1;
     });
 
+    const bold = count(document, 'w:b') > 0;
+    const italic = count(document, 'w:i') > 0;
+    const underline = count(document, 'w:u') > 0;
+    const textColors = count(document, 'w:color');
+    const contentCategories: ContentCategory[] = [ContentCategory.MAIN_TEXT];
+    if (headings > 0) contentCategories.push(ContentCategory.HEADINGS);
+    if (bold || italic || underline || textColors > 0) {
+      contentCategories.push(ContentCategory.EMPHASIS);
+    }
+
     const warnings = new Set<string>();
     if (paperSizes.some((paper) => paper.name === 'UNSUPPORTED')) {
       warnings.add('UNSUPPORTED_PAPER_SIZE');
@@ -150,16 +161,17 @@ export class DocxAnalyzerService {
     return {
       paperSizes,
       contentSummary: {
+        contentCategories,
         sections: paperSizes.length,
         paragraphs: count(document, 'w:p'),
         tables: count(document, 'w:tbl'),
         embeddedImages: count(document, 'a:blip'),
         explicitPageBreaks: pageBreaks,
         headings,
-        bold: count(document, 'w:b') > 0,
-        italic: count(document, 'w:i') > 0,
-        underline: count(document, 'w:u') > 0,
-        textColors: count(document, 'w:color'),
+        bold,
+        italic,
+        underline,
+        textColors,
       },
       warnings: [...warnings],
     };
