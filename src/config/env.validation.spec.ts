@@ -62,6 +62,17 @@ describe('validateEnvironment', () => {
       DELIVERY_PROPOSAL_TTL_HOURS: 24,
       DELIVERY_REMINDER_BEFORE_MINUTES: 120,
       DELIVERY_COMPLETION_POLICY: 'ADMIN_AND_CLIENT',
+      PLOTTER_GATEWAY_ENABLED: false,
+      PLOTTER_GATEWAY_PUBLIC_URL: undefined,
+      PLOTTER_AGENT_PROTOCOL_VERSION: 1,
+      PLOTTER_AGENT_HEARTBEAT_INTERVAL_SECONDS: 15,
+      PLOTTER_AGENT_OFFLINE_AFTER_SECONDS: 60,
+      PLOTTER_ASSIGNMENT_LEASE_SECONDS: 90,
+      PLOTTER_ASSIGNMENT_RENEW_BEFORE_SECONDS: 30,
+      PLOTTER_RUN_ARM_TTL_SECONDS: 300,
+      PLOTTER_AGENT_EVENT_MAX_SIZE_BYTES: 16_384,
+      PLOTTER_AGENT_DOWNLOAD_URL_TTL_SECONDS: 300,
+      PLOTTER_ENROLLMENT_TOKEN_TTL_SECONDS: 600,
     });
   });
 
@@ -102,6 +113,39 @@ describe('validateEnvironment', () => {
         TELEGRAM_ADMIN_ID: '42',
       }),
     ).toThrow('Production Telegram transport must be webhook');
+  });
+
+  it('requires a public HTTPS gateway URL when enabled in production', () => {
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        NODE_ENV: 'production',
+        STORAGE_PROVIDER: 's3',
+        STORAGE_BUCKET: 'private',
+        STORAGE_REGION: 'us-east-1',
+        DELIVERY_PROPOSAL_TTL_HOURS: '24',
+        DELIVERY_REMINDER_BEFORE_MINUTES: '120',
+        DELIVERY_COMPLETION_POLICY: 'ADMIN_AND_CLIENT',
+        PLOTTER_GATEWAY_ENABLED: 'true',
+      }),
+    ).toThrow('PLOTTER_GATEWAY_PUBLIC_URL is required');
+  });
+
+  it('validates heartbeat and lease timing relationships', () => {
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        PLOTTER_AGENT_HEARTBEAT_INTERVAL_SECONDS: '60',
+        PLOTTER_AGENT_OFFLINE_AFTER_SECONDS: '60',
+      }),
+    ).toThrow('must exceed heartbeat interval');
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        PLOTTER_ASSIGNMENT_LEASE_SECONDS: '60',
+        PLOTTER_ASSIGNMENT_RENEW_BEFORE_SECONDS: '30',
+      }),
+    ).toThrow('must exceed twice the renew interval');
   });
 
   it('requires Telegram secrets only when the bot is enabled', () => {

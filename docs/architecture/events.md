@@ -50,3 +50,7 @@ Production worker обрабатывает только `payment.confirmed.v1`. 
 `production.completed.v1` идемпотентно создаёт final archive/version и generation job по snapshot. Первое явное подтверждение полностью переданного admin stream создаёт delete job на фиксированные 48 часов; повторные confirmations не сдвигают срок. Generation/delete jobs используют условные состояния, version lock, attempts/backoff и точный object key.
 
 `delivery.ready.v1` создаётся только при переходе всего заказа в `READY`; consumer создаёт `FINAL_DELIVERY`. Для `CLIENT_NOTEBOOK` отдельное `delivery.notebook-intake-required.v1` создаётся вместе с initial production job. Proposal send/expiry/reminder/confirmation-request представлены versioned durable jobs; notification failure не меняет бизнес-состояние. Завершение создаёт один `delivery.confirmed.v1` и `ORDER_COMPLETED`.
+
+## Plotter gateway этапа 9A
+
+Agent events хранятся отдельно со strict payload, lease epoch, sequence и idempotency. Только terminal completion завершает run/job и создаёт существующие production/delivery facts. Sequence gap, alarm, disconnect и unknown state требуют reconciliation; heartbeat не является safety interlock.

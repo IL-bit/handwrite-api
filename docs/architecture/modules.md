@@ -111,3 +111,7 @@ src/
 | PostgreSQL jobs | использовать | нет Redis в MVP; нужны locking, retries и cleanup |
 | BullMQ/Redis | не использовать в MVP | добавлять только при доказанной проблеме throughput/изоляции |
 | LibreOffice headless | прототипировать | наиболее реалистичный page count, но Railway runtime и совместимость шрифтов требуют проверки |
+
+## Plotter gateway этапа 9A
+
+`PlotterGatewayModule` владеет device credentials, assignment lease/fencing, execution events и reconciliation boundary, но не открывает GRBL transport. `apps/plotter-agent` — отдельный process без импорта Nest/Prisma; в 9A поддержан только simulator, production adapter ожидает hardware spike.

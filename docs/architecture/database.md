@@ -125,3 +125,10 @@ PricingConfiguration 1---* PricingConfigurationVersion
 ## Транзакционные границы
 
 В одной транзакции выполняются: переход состояния агрегата, append `OrderEvent` и запись `OutboxMessage`/`Job`. Подтверждение платежа блокирует или условно обновляет invoice/payment rows и не допускает повторного зачисления. Внешний storage и Telegram вызываются после commit через jobs.
+
+## Реализация этапа 9A
+
+- `PlotterDevice` привязан к verified profile version; heartbeat хранит bounded current state.
+- Enrollment token и `AgentCredential` содержат только SHA-256/prefix и lifecycle metadata.
+- `PlotterAssignment` уникален для run и имеет active-device partial unique index, fencing epoch, lease hash/TTL, arm TTL и execution lock.
+- `PlotterExecutionEvent` append-only, уникален по `(assignmentId, sequenceNumber)` и idempotency key.

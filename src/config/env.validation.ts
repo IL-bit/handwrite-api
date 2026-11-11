@@ -200,6 +200,26 @@ function readWebhookUrl(value: unknown): string | undefined {
   return webhookUrl;
 }
 
+function readHttpsUrl(name: string, value: unknown): string | undefined {
+  const raw = readOptionalString(value);
+  if (raw === undefined) return undefined;
+  try {
+    const url = new URL(raw);
+    if (
+      url.protocol !== 'https:' ||
+      url.username !== '' ||
+      url.password !== '' ||
+      url.hash !== '' ||
+      url.search !== ''
+    ) {
+      throw new Error('Invalid URL');
+    }
+    return url.toString().replace(/\/$/, '');
+  } catch {
+    throw new Error(`${name} must be a public HTTPS URL`);
+  }
+}
+
 function readWebhookSecret(value: unknown): string | undefined {
   const secret = readOptionalString(value);
 
@@ -334,6 +354,63 @@ export function validateEnvironment(
     values.PAYMENT_CARD_RECIPIENT,
   );
   const usdtTrc20Wallet = readTrc20Wallet(values.USDT_TRC20_WALLET);
+  const plotterGatewayEnabled = readBoolean(
+    'PLOTTER_GATEWAY_ENABLED',
+    values.PLOTTER_GATEWAY_ENABLED,
+    false,
+  );
+  const plotterGatewayPublicUrl = readHttpsUrl(
+    'PLOTTER_GATEWAY_PUBLIC_URL',
+    values.PLOTTER_GATEWAY_PUBLIC_URL,
+  );
+  const heartbeatInterval = readInteger(
+    'PLOTTER_AGENT_HEARTBEAT_INTERVAL_SECONDS',
+    values.PLOTTER_AGENT_HEARTBEAT_INTERVAL_SECONDS,
+    15,
+    5,
+    300,
+  );
+  const offlineAfter = readInteger(
+    'PLOTTER_AGENT_OFFLINE_AFTER_SECONDS',
+    values.PLOTTER_AGENT_OFFLINE_AFTER_SECONDS,
+    60,
+    10,
+    3_600,
+  );
+  const leaseSeconds = readInteger(
+    'PLOTTER_ASSIGNMENT_LEASE_SECONDS',
+    values.PLOTTER_ASSIGNMENT_LEASE_SECONDS,
+    90,
+    30,
+    3_600,
+  );
+  const renewBefore = readInteger(
+    'PLOTTER_ASSIGNMENT_RENEW_BEFORE_SECONDS',
+    values.PLOTTER_ASSIGNMENT_RENEW_BEFORE_SECONDS,
+    30,
+    5,
+    1_800,
+  );
+
+  if (offlineAfter <= heartbeatInterval) {
+    throw new Error(
+      'PLOTTER_AGENT_OFFLINE_AFTER_SECONDS must exceed heartbeat interval',
+    );
+  }
+  if (leaseSeconds <= renewBefore * 2) {
+    throw new Error(
+      'PLOTTER_ASSIGNMENT_LEASE_SECONDS must exceed twice the renew interval',
+    );
+  }
+  if (
+    plotterGatewayEnabled &&
+    nodeEnvironment === 'production' &&
+    plotterGatewayPublicUrl === undefined
+  ) {
+    throw new Error(
+      'PLOTTER_GATEWAY_PUBLIC_URL is required when the gateway is enabled in production',
+    );
+  }
 
   if (paymentCardRecipient !== undefined && paymentCardNumber === undefined) {
     throw new Error(
@@ -633,6 +710,47 @@ export function validateEnvironment(
       values.DELIVERY_COMPLETION_POLICY,
       DELIVERY_COMPLETION_POLICY_VALUES,
       'ADMIN_AND_CLIENT',
+    ),
+    PLOTTER_GATEWAY_ENABLED: plotterGatewayEnabled,
+    PLOTTER_GATEWAY_PUBLIC_URL: plotterGatewayPublicUrl,
+    PLOTTER_AGENT_PROTOCOL_VERSION: readInteger(
+      'PLOTTER_AGENT_PROTOCOL_VERSION',
+      values.PLOTTER_AGENT_PROTOCOL_VERSION,
+      1,
+      1,
+      1,
+    ),
+    PLOTTER_AGENT_HEARTBEAT_INTERVAL_SECONDS: heartbeatInterval,
+    PLOTTER_AGENT_OFFLINE_AFTER_SECONDS: offlineAfter,
+    PLOTTER_ASSIGNMENT_LEASE_SECONDS: leaseSeconds,
+    PLOTTER_ASSIGNMENT_RENEW_BEFORE_SECONDS: renewBefore,
+    PLOTTER_RUN_ARM_TTL_SECONDS: readInteger(
+      'PLOTTER_RUN_ARM_TTL_SECONDS',
+      values.PLOTTER_RUN_ARM_TTL_SECONDS,
+      300,
+      30,
+      1_800,
+    ),
+    PLOTTER_AGENT_EVENT_MAX_SIZE_BYTES: readInteger(
+      'PLOTTER_AGENT_EVENT_MAX_SIZE_BYTES',
+      values.PLOTTER_AGENT_EVENT_MAX_SIZE_BYTES,
+      16_384,
+      1_024,
+      65_536,
+    ),
+    PLOTTER_AGENT_DOWNLOAD_URL_TTL_SECONDS: readInteger(
+      'PLOTTER_AGENT_DOWNLOAD_URL_TTL_SECONDS',
+      values.PLOTTER_AGENT_DOWNLOAD_URL_TTL_SECONDS,
+      300,
+      30,
+      3_600,
+    ),
+    PLOTTER_ENROLLMENT_TOKEN_TTL_SECONDS: readInteger(
+      'PLOTTER_ENROLLMENT_TOKEN_TTL_SECONDS',
+      values.PLOTTER_ENROLLMENT_TOKEN_TTL_SECONDS,
+      600,
+      60,
+      3_600,
     ),
   };
 }

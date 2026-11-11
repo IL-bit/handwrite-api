@@ -42,3 +42,9 @@ Backend управляет заданиями и артефактами, но н
 Env не создаёт `VERIFIED` профиль и не содержит выдуманных defaults оборудования. Пока реальный `$`-snapshot, placements, Z и безопасные feeds не измерены, job может находиться в очереди, но `ProductionCompilerService` fail-closed отклоняет NC generation.
 
 Backend по-прежнему не открывает Serial/WebSocket и не отправляет команды ESP32/GRBL. На этапе 7 администратор получает checksum-проверенный NC через server-side authorized service и вручную подтверждает checklist, операции, abort/failure и completion.
+
+## Реализация этапа 9A
+
+`PlotterGatewayModule` реализует outbound HTTPS protocol v1, одноразовое enrollment, hash-only credentials, preassigned lease/fencing, permanent execution lock, typed events, reconciliation и scoped artifact proxy. Отдельный `apps/plotter-agent` хранит atomic checksummed journal и независимо валидирует manifest/NC.
+
+GRBL send-response engine проверен только simulator fault suite. Реальные Serial/TCP adapter, firmware handshake и motion остаются заблокированы; agent отказывается запускаться как production hardware agent.

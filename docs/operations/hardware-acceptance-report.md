@@ -41,3 +41,7 @@
 - [ ] Final pen-up state
 
 Профиль нельзя переводить в `VERIFIED`, пока все пункты не выполнены и отклонения не разобраны.
+
+## Stage 9 status — 2026-11-11
+
+Hardware acceptance не выполнялась. Transport, port/baud, firmware/settings, realtime commands, RX buffer, homing/origin persistence, reset, Z mechanics и actual feeds не подтверждены. Serial/TCP adapter не включён, motion/pen commands не отправлялись. Результат ограничен 9A simulator; 9B read-only probe, 9C dry-run, 9D consumable и 9E pilot обязательны.

@@ -124,3 +124,9 @@ Env задаёт только worker lifecycle и технические лим�
 ## Archive и delivery configuration
 
 Production запускается только с конечными archive limits; retention принимает только `48`, confirmation нельзя отключить. Receipt policy не является env-toggle: PDF-чек отсутствует в ZIP до отдельного утверждённого изменения privacy policy. Delivery timestamps хранятся в UTC, `DELIVERY_TIMEZONE` используется для отображения и валидируется как IANA timezone. TTL, reminder и completion policy в production задаются явно; изменение completion policy влияет только на новые Delivery records.
+
+## Plotter gateway configuration
+
+Railway: `PLOTTER_GATEWAY_ENABLED`, HTTPS `PLOTTER_GATEWAY_PUBLIC_URL`, protocol version, heartbeat/offline timing, lease/renew timing, arm TTL, event limit, download TTL and enrollment TTL. Cross-field validation requires offline greater than heartbeat and lease greater than twice renew.
+
+Laptop only: backend URL, device code, protected credential, enrolled profile checksum, dedicated data directory, poll/request/ACK timeouts, `GRBL_TRANSPORT=simulator` and send-response mode. Railway never receives GRBL settings; the laptop never receives database, storage or bot secrets.

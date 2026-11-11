@@ -47,7 +47,9 @@
 - `ArchiveModule`: immutable source snapshot, deterministic streaming ZIP через `yazl`, canonical manifest/report, source SHA-256 validation, versioned private objects и regeneration.
 - Admin download attempts отделяют stream completion от явного confirmation; только первое confirmation запускает идемпотентное удаление ZIP через 48 часов. Receipt policy — исключать PDF.
 - `DeliveryModule`: versioned proposals/reminders/expiry, owner/admin authorization, `ADMIN_AND_CLIENT` completion, notebook intake/custody и explicit production media hold.
-- Миграция этапа 8 с Archive/Download/Job, Delivery/Proposal/Job и `OrderStatus.COMPLETED`; PlotterGateway не создан.
+- Миграция этапа 8 с Archive/Download/Job, Delivery/Proposal/Job и `OrderStatus.COMPLETED`.
+- Stage 9A `PlotterGatewayModule`: enrollment/rotation/revocation, heartbeat, preassigned claim, lease/fencing, dual start authorization, permanent execution lock, typed events, reconciliation и scoped artifacts.
+- Отдельный `apps/plotter-agent`: process lock, atomic journal, independent NC validator, send-response engine и deterministic simulator. Реальный transport не выбран.
 
 ## Проверено
 
@@ -58,7 +60,7 @@
 - Prisma schema generation.
 - Production dependency audit.
 - Pricing table/invariant unit suite с тестовыми decimal rules.
-- Payment state/rate/PDF security, compiler geometry/SVG security, production workspace/G-code/queue и archive/delivery suites; всего 99 unit-тестов этапов 1–8.
+- Backend unit suite: 104 теста этапов 1–9A. Agent simulator/journal/security suite: 22 теста.
 
 ## Ожидает внешней проверки
 
@@ -80,7 +82,7 @@
 ## Заблокировано последующими решениями
 
 - Production readiness NC: software generator реализован fail-closed, но ни один hardware profile не подтверждён реальными GRBL/workspace/Z/feed измерениями.
-- PlotterGateway и автоматический transport: нет проверенного ESP32/GRBL protocol; этап 9 не начат.
+- Production PlotterGateway transport: protocol/simulator 9A реализован, но Serial/TCP, firmware handshake и stages 9B–9E заблокированы hardware spike/acceptance.
 - Production quote: analyzer этапа 3 ещё не сохраняет утверждённые `contentCategories`; точные правила категорий остаются P0-вопросом.
 - Production pricing publish: кроме `BASIC = 10 KGS/page`, не утверждены округление, срок quote, цены/коэффициенты/скидки/minimum и рисунки. Ни одна версия автоматически не опубликована.
 - Promo и urgency surcharge намеренно отсутствуют; express возвращает `UNAVAILABLE`/требует manual review.

@@ -38,3 +38,5 @@ QUEUED -> COMPILING -> READY_TO_PRINT -> PRINTING -> FINISHED
 ## Реализация
 
 Read model сортирует только `QUEUED | COMPILING | READY_TO_PRINT` без `paymentHold`. Deadline сначала делится на overdue/at-risk (окно 6 часов)/normal, затем учитываются service class, 24-часовой aging bucket, ограниченный shortest-job tie-breaker, `queuedAt` и public ID. Цена заказа в comparator отсутствует. `manualRank` требует непустую причину и optimistic version; `PRINTING` не пересортируется.
+
+Stage 9 assignment создаётся только для конкретного active device с совпадающей verified profile. После execution lock lease/heartbeat timeout не возвращает job в очередь. Reprint после неизвестного физического результата создаётся только явным reconciliation решением.

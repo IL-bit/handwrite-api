@@ -77,6 +77,17 @@ export interface EnvironmentVariables {
   DELIVERY_PROPOSAL_TTL_HOURS: number;
   DELIVERY_REMINDER_BEFORE_MINUTES: number;
   DELIVERY_COMPLETION_POLICY: DeliveryCompletionPolicy;
+  PLOTTER_GATEWAY_ENABLED: boolean;
+  PLOTTER_GATEWAY_PUBLIC_URL?: string;
+  PLOTTER_AGENT_PROTOCOL_VERSION: number;
+  PLOTTER_AGENT_HEARTBEAT_INTERVAL_SECONDS: number;
+  PLOTTER_AGENT_OFFLINE_AFTER_SECONDS: number;
+  PLOTTER_ASSIGNMENT_LEASE_SECONDS: number;
+  PLOTTER_ASSIGNMENT_RENEW_BEFORE_SECONDS: number;
+  PLOTTER_RUN_ARM_TTL_SECONDS: number;
+  PLOTTER_AGENT_EVENT_MAX_SIZE_BYTES: number;
+  PLOTTER_AGENT_DOWNLOAD_URL_TTL_SECONDS: number;
+  PLOTTER_ENROLLMENT_TOKEN_TTL_SECONDS: number;
 }
 
 export const LOGGER_REDACT_PATHS = [
@@ -109,6 +120,12 @@ export const LOGGER_REDACT_PATHS = [
   'res.headers["set-cookie"]',
   'req.body.password',
   'req.body.token',
+  'req.body.enrollmentToken',
+  'req.body.leaseToken',
+  'leaseToken',
+  'agentCredential',
+  'credential',
+  'req.body.credential',
   'req.body.telegramToken',
   'req.body.accessToken',
   'req.body.refreshToken',

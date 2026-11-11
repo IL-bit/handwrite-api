@@ -24,6 +24,7 @@ describe('logger redaction', () => {
       DATABASE_URL: 'postgresql://secret-database',
       TELEGRAM_BOT_TOKEN: 'telegram-bot-secret',
       TELEGRAM_WEBHOOK_SECRET: 'telegram-webhook-secret',
+      credential: 'secret-agent-credential',
       PAYMENT_CARD_NUMBER: '4111111111111111',
       invoice: {
         paymentDetailsSnapshot: { cardNumber: '5555555555554444' },
@@ -35,6 +36,8 @@ describe('logger redaction', () => {
         },
         body: {
           accessToken: 'secret-access-token',
+          enrollmentToken: 'secret-enrollment-token',
+          leaseToken: 'secret-lease-token',
         },
       },
     });
@@ -45,8 +48,11 @@ describe('logger redaction', () => {
     expect(output).not.toContain('secret-token');
     expect(output).not.toContain('secret-cookie');
     expect(output).not.toContain('secret-access-token');
+    expect(output).not.toContain('secret-enrollment-token');
+    expect(output).not.toContain('secret-lease-token');
     expect(output).not.toContain('telegram-bot-secret');
     expect(output).not.toContain('telegram-webhook-secret');
+    expect(output).not.toContain('secret-agent-credential');
     expect(output).not.toContain('4111111111111111');
     expect(output).not.toContain('5555555555554444');
   });

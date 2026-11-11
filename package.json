@@ -23,7 +23,10 @@
     "test:e2e": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --config test/jest-e2e.json --runInBand",
     "prisma:generate": "prisma generate",
     "prisma:migrate:dev": "prisma migrate dev",
-    "prisma:migrate:deploy": "prisma migrate deploy"
+    "prisma:migrate:deploy": "prisma migrate deploy",
+    "agent:build": "tsc -p apps/plotter-agent/tsconfig.build.json",
+    "agent:test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --config apps/plotter-agent/jest.config.cjs --runInBand",
+    "agent:lint": "eslint apps/plotter-agent/src apps/plotter-agent/test"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1164.0",
