@@ -44,7 +44,7 @@ async function bootstrap(): Promise<void> {
 
   await app.listen(port, host);
 
-  const logger = app.get(PinoLogger);
+  const logger = await app.resolve(PinoLogger);
   logger.setContext('Bootstrap');
   logger.info({ host, port }, 'Application started');
 }
