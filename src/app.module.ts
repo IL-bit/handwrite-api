@@ -51,7 +51,10 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
             return requestId;
           },
           autoLogging: {
-            ignore: (request) => request.url === '/health',
+            ignore: (request) =>
+              request.url === '/health' ||
+              request.url === '/health/live' ||
+              request.url === '/health/ready',
           },
         },
       }),

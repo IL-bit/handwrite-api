@@ -73,7 +73,7 @@
 
 Существующие миграции применяются командой `npm run prisma:migrate:deploy`. `prisma db push` не используется как основной workflow.
 
-`GET /health` возвращает `200`, если PostgreSQL доступен, и `503` после потери соединения. Ответ не содержит connection URL, версий среды или stack trace. CORS не включён. Лимит JSON body — 256 KiB, URL-encoded body — 100 KiB.
+`GET /health/live` проверяет только процесс. `GET /health/ready` и совместимый alias `GET /health` возвращают `200` только при доступных PostgreSQL, обязательной migration и storage; иначе `503`. Ответ не содержит URL, credentials, версий среды или stack trace. CORS не включён; security headers выставляются глобально, доверяется ровно один Railway proxy hop. Лимит JSON body — 256 KiB, URL-encoded body — 100 KiB.
 
 ## Telegram transport
 
@@ -92,11 +92,11 @@ Pino пишет структурированные JSON-логи. `x-request-id`
 Настроить service на Node.js 24 LTS и PostgreSQL plugin, затем задать переменные из таблицы. Railway предоставляет `PORT`; `HOST` должен оставаться `0.0.0.0`.
 
 - Build: `npm ci && npm run prisma:generate && npm run build`
-- Pre-deploy: `npm run prisma:migrate:deploy`
+- Pre-deploy: `npm run config:validate && npm run prisma:migrate:deploy`
 - Start: `npm run start:prod`
-- Healthcheck path: `/health`
+- Healthcheck path: `/health/ready`
 
-Миграции должны выполняться pre-deploy командой до запуска новой версии. Секреты задаются только в Railway variables и не добавляются в репозиторий или build logs.
+Миграции должны выполняться pre-deploy командой до запуска новой версии; Railway pre-deploy получает конечный timeout. Секреты задаются только в Railway variables и не добавляются в репозиторий или build logs. Пока rate limits и workers in-process, production запускается в одном replica.
 
 Для этапа 3 production обязан использовать `STORAGE_PROVIDER=s3`; memory adapter при `NODE_ENV=production` отклоняется. До deploy нужно проверить LibreOffice и шрифты в Railway image. При отсутствии `soffice` analysis получает `RENDERER_UNAVAILABLE`, приблизительный page count не подставляется.
 

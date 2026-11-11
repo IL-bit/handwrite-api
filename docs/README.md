@@ -1,6 +1,6 @@
 # HandWrite backend — архитектурная документация
 
-Статус репозитория на 2026-11-08: исходный код отсутствует, выполнен только этап 0 — архитектурное проектирование.
+Статус репозитория на 2026-11-11: этапы 1–9A реализованы с перечисленными ограничениями; production readiness этапа 10 имеет итог `NO-GO` до внешних и owner acceptance-проверок.
 
 ## Навигация
 
@@ -30,11 +30,19 @@
 - [Задание на этап 8](development/stage-8-archive-delivery.md)
 - [Задание на этап 9](development/stage-9-plotter-gateway.md)
 - [Задание на этап 10](development/stage-10-production-readiness.md)
+- [Отчёт проверки этапа 10](development/stage-10-verification-report.md)
 - [Финальная проверка этапов 0–10](development/final-verification.md)
 - [Статус реализации](development/implementation-status.md)
 - [Окружение](development/environment.md)
 - [Стратегия тестирования](development/testing.md)
 - [Открытые вопросы](development/open-questions.md)
+- [Owner ENV checklist](deployment/owner-env-checklist.md)
+- [Railway deployment](deployment/railway-deployment.md)
+- [Release checklist](deployment/release-checklist.md)
+- [Rollback](deployment/rollback.md)
+- [Monitoring and alerts](operations/monitoring-and-alerts.md)
+- [Incident response](operations/incident-response.md)
+- [Security review](security/security-review.md)
 - [Архитектурные решения](decisions/ADR-001-modular-monolith.md)
 
 Документы описывают целевое состояние. Они не означают, что соответствующие модули уже реализованы.

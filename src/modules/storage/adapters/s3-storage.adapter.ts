@@ -3,7 +3,9 @@ import { ConfigService } from '@nestjs/config';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadBucketCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   NotFound,
   PutObjectCommand,
   S3Client,
@@ -34,6 +36,39 @@ export class S3StorageAdapter implements StoragePort {
         ? { credentials: { accessKeyId, secretAccessKey } }
         : {}),
     });
+  }
+
+  async checkHealth(): Promise<void> {
+    const abortController = new AbortController();
+    const timeout = setTimeout(() => abortController.abort(), 3_000);
+    timeout.unref();
+    try {
+      await this.client.send(
+        new HeadBucketCommand({ Bucket: this.requireBucket() }),
+        { abortSignal: abortController.signal },
+      );
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async *listKeys(): AsyncIterable<string> {
+    const bucket = this.requireBucket();
+    let continuationToken: string | undefined;
+    do {
+      const result = await this.client.send(
+        new ListObjectsV2Command({
+          Bucket: bucket,
+          ContinuationToken: continuationToken,
+        }),
+      );
+      for (const object of result.Contents ?? []) {
+        if (object.Key !== undefined) yield object.Key;
+      }
+      continuationToken = result.IsTruncated
+        ? result.NextContinuationToken
+        : undefined;
+    } while (continuationToken !== undefined);
   }
 
   async put(

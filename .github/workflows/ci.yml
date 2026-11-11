@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: handwrite
+          POSTGRES_PASSWORD: handwrite_test
+          POSTGRES_DB: handwrite_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U handwrite -d handwrite_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://handwrite:handwrite_test@127.0.0.1:5432/handwrite_test
+      DATABASE_URL: postgresql://handwrite:handwrite_test@127.0.0.1:5432/handwrite_test
+      LOG_LEVEL: silent
+      TELEGRAM_ENABLED: 'false'
+      COMPILER_WORKER_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run prisma:generate
+      - run: npm run prisma:migrate:deploy
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm test
+      - run: npm run test:integration
+      - run: npm run test:e2e
+      - run: npm run build
+      - run: npm run agent:lint
+      - run: npm run agent:test
+      - run: npm run agent:build
+      - run: npm run security:secrets
+      - run: npm audit --omit=dev
+      - run: git diff --check

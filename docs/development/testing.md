@@ -2,16 +2,20 @@
 
 ## Команды
 
-| Команда                    | Назначение                                                           |
-| -------------------------- | -------------------------------------------------------------------- |
-| `npm test`                 | Unit-тесты конфигурации, Orders, DOCX, storage, Users, Bot и Pricing |
-| `npm run test:watch`       | Unit-тесты в watch mode                                              |
-| `npm run test:cov`         | Unit-тесты с coverage report                                         |
-| `npm run test:integration` | Prisma/PostgreSQL, user upsert и конкурентная идемпотентность        |
-| `npm run test:e2e`         | HTTP foundation и Telegram-сценарии с fake transport                 |
-| `npm run lint`             | ESLint для source и tests                                            |
-| `npm run format:check`     | Проверка Prettier                                                    |
-| `npm run build`            | Production TypeScript build                                          |
+| Команда                     | Назначение                                                           |
+| --------------------------- | -------------------------------------------------------------------- |
+| `npm test`                  | Unit-тесты конфигурации, Orders, DOCX, storage, Users, Bot и Pricing |
+| `npm run test:watch`        | Unit-тесты в watch mode                                              |
+| `npm run test:cov`          | Unit-тесты с coverage report                                         |
+| `npm run test:integration`  | Prisma/PostgreSQL, user upsert и конкурентная идемпотентность        |
+| `npm run test:e2e`          | HTTP foundation и Telegram-сценарии с fake transport                 |
+| `npm run lint`              | ESLint для source и tests                                            |
+| `npm run format:check`      | Проверка Prettier                                                    |
+| `npm run build`             | Production TypeScript build                                          |
+| `npm run agent:test`        | Simulator, protocol, journal and agent safety                        |
+| `npm run agent:build`       | Local agent TypeScript build                                         |
+| `npm run security:secrets`  | Targeted secret signatures in tracked files and Git history          |
+| `npm run storage:reconcile` | Dry-run DB/object inventory, size and SHA-256 reconciliation         |
 
 Jest запускается через Node.js VM modules, потому что NestJS 12 и Prisma 7 используются как ESM.
 
@@ -53,6 +57,10 @@ npm run build
 npm run prisma:generate
 npm run prisma:migrate:deploy
 npm audit --omit=dev
+npm run agent:lint
+npm run agent:test
+npm run agent:build
+npm run security:secrets
 git diff --check
 ```
 

@@ -13,6 +13,20 @@ export interface AgentConfig {
   streamingMode: 'send-response';
 }
 
+export const AGENT_ENVIRONMENT_VARIABLE_NAMES = [
+  'NODE_ENV',
+  'PLOTTER_AGENT_BACKEND_URL',
+  'PLOTTER_AGENT_DEVICE_CODE',
+  'PLOTTER_AGENT_CREDENTIAL',
+  'PLOTTER_AGENT_PROFILE_CHECKSUM',
+  'PLOTTER_AGENT_DATA_DIRECTORY',
+  'PLOTTER_AGENT_POLL_INTERVAL_MS',
+  'PLOTTER_AGENT_REQUEST_TIMEOUT_MS',
+  'GRBL_TRANSPORT',
+  'GRBL_ACK_TIMEOUT_MS',
+  'GRBL_STREAMING_MODE',
+] as const;
+
 function required(values: NodeJS.ProcessEnv, name: string): string {
   const value = values[name]?.trim();
   if (!value) throw new Error(`${name} is required`);

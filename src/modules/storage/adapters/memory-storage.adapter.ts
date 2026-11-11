@@ -11,6 +11,14 @@ interface MemoryObject {
 export class MemoryStorageAdapter implements StoragePort {
   private readonly objects = new Map<string, MemoryObject>();
 
+  checkHealth(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  listKeys(): AsyncIterable<string> {
+    return Readable.from([...this.objects.keys()].sort());
+  }
+
   async put(
     stream: Readable,
     key: string,

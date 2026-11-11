@@ -8,6 +8,8 @@ export interface StoredObjectStat {
 }
 
 export interface StoragePort {
+  checkHealth(): Promise<void>;
+  listKeys(): AsyncIterable<string>;
   put(
     stream: Readable,
     key: string,

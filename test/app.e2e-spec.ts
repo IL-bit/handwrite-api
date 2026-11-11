@@ -49,6 +49,18 @@ describe('Application (e2e)', () => {
       status: 'ok',
       timestamp: expect.any(String),
       database: 'up',
+      migrations: 'up',
+      storage: 'up',
+    });
+  });
+
+  it('GET /health/live does not depend on external services', async () => {
+    const response = await request(application.getHttpServer())
+      .get('/health/live')
+      .expect(200);
+    expect(response.body).toEqual({
+      status: 'ok',
+      timestamp: expect.any(String),
     });
   });
 

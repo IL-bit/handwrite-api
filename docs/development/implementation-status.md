@@ -58,9 +58,9 @@
 - ESLint и Prettier check.
 - Unit-тесты.
 - Prisma schema generation.
-- Production dependency audit.
+- Offline production dependency audit: `npm audit --omit=dev --offline` reports 0; online advisory refresh remains required.
 - Pricing table/invariant unit suite с тестовыми decimal rules.
-- Backend unit suite: 104 теста этапов 1–9A. Agent simulator/journal/security suite: 22 теста.
+- Backend unit suite: 110 тестов этапов 1–10. Agent simulator/journal/security suite: 22 теста.
 
 ## Ожидает внешней проверки
 
@@ -93,3 +93,11 @@
 Payment code работает fail-closed: bank receipt выключен без явного size/retention, USDT полностью выключен без approved policy/provider, source cleanup/refund не выполняются. Подтверждение полной оплаты создаёт только queue job и не запускает физический плоттер.
 
 Кодовые границы этапов 4–7 реализованы без выдуманных hardware defaults. Compiler и Production работают fail-closed; NC возможен только через явно verified profile, а физическое выполнение остаётся ручным.
+
+## Этап 10 — production readiness
+
+Реализованы раздельные `/health/live` и `/health/ready` (PostgreSQL, последняя обязательная migration, object storage), safe headers/один trusted proxy hop, отдельная production ENV validation command, автоматическая parity-проверка `.env.example`/`.env.agent.example`, targeted secret scan current/history и read-only storage reconciliation с SHA-256 и orphan key hashes. Добавлен CI contract для Node 24/PostgreSQL и backend/agent gates.
+
+Финальный `prisma:generate` обнаружил и исправил schema drift этапа 8: Archive/Delivery models/enums, `OrderStatus.COMPLETED`, media hold fields и фактический composite unique PlotterProfile теперь присутствуют в `schema.prisma` и совпадают с уже существующими migrations. Новая migration не создавалась.
+
+Созданы owner ENV, Railway/local-agent deployment, release/rollback, monitoring, backup/restore, incident, Telegram/payment/storage/compiler/plotter и security/privacy/rotation runbooks. Финальный статус: `NO-GO`. Не выполнены внешние PostgreSQL integration/e2e, clean/upgrade migration, backup restore, S3 recovery, Railway/LibreOffice smoke, load/failure suite, continuous metrics/alerts and hardware pilot. Pricing, bank/USDT payments and physical agent remain disabled or blocked до owner decisions и acceptance evidence.

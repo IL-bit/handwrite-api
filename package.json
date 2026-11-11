@@ -24,6 +24,9 @@
     "prisma:generate": "prisma generate",
     "prisma:migrate:dev": "prisma migrate dev",
     "prisma:migrate:deploy": "prisma migrate deploy",
+    "config:validate": "node dist/config/validate-production-env.js",
+    "security:secrets": "node scripts/check-secrets.mjs",
+    "storage:reconcile": "node dist/operations/storage-reconciliation.js",
     "agent:build": "tsc -p apps/plotter-agent/tsconfig.build.json",
     "agent:test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --config apps/plotter-agent/jest.config.cjs --runInBand",
     "agent:lint": "eslint apps/plotter-agent/src apps/plotter-agent/test"
