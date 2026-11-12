@@ -428,6 +428,7 @@ model HandwritingProfile {
   ownerId           String?                  @map("owner_id")
   owner             User?                    @relation(fields: [ownerId], references: [id], onDelete: Restrict)
   type              HandwritingProfileType
+  systemCode        String?                  @unique @map("system_code") @db.VarChar(32)
   name              String                   @db.VarChar(100)
   status            HandwritingProfileStatus @default(DRAFT)
   formatVersion     Int                      @map("format_version")

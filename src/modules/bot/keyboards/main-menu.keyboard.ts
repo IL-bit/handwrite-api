@@ -20,7 +20,7 @@ export function createMainMenu(role: UserRole): BotInlineKeyboard {
     [{ text: '📦 Мои заказы', callback_data: BOT_CALLBACKS.MY_ORDERS }],
     [
       {
-        text: '✍️ Мои почерки',
+        text: '✍️ Мои шрифты',
         callback_data: BOT_CALLBACKS.MY_HANDWRITINGS,
       },
       { text: '💳 Тарифы', callback_data: BOT_CALLBACKS.PRICING },

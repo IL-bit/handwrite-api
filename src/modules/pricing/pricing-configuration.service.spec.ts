@@ -51,4 +51,59 @@ describe('PricingConfigurationService', () => {
       }),
     });
   });
+
+  it.each([
+    {
+      name: 'an active asset is missing',
+      profiles: [{ id: 'inter-id', systemCode: 'INTER' }],
+      coefficients: { 'inter-id': '1', 'montserrat-id': '1' },
+      message: 'System handwriting profiles are incomplete',
+    },
+    {
+      name: 'an explicit coefficient is missing',
+      profiles: [
+        { id: 'inter-id', systemCode: 'INTER' },
+        { id: 'montserrat-id', systemCode: 'MONTSERRAT' },
+      ],
+      coefficients: { 'inter-id': '1' },
+      message: 'System handwriting pricing rule is missing',
+    },
+  ])(
+    'blocks publishing when $name',
+    async ({ profiles, coefficients, message }) => {
+      const prisma = {
+        pricingConfigurationVersion: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 'draft-id',
+            status: 'DRAFT',
+            rules: {
+              schemaVersion: 1,
+              quoteValidityMinutes: 60,
+              tariffPricesByVersion: { 'tariff-version-id': '10' },
+              handwritingCoefficients: coefficients,
+              roundingPolicy: { mode: 'HALF_UP', scale: 2 },
+            },
+          }),
+        },
+        tariffVersion: {
+          findMany: jest.fn().mockResolvedValue([
+            {
+              id: 'tariff-version-id',
+              pricePerPageKgs: { equals: () => true },
+              tariff: { isActive: true },
+            },
+          ]),
+        },
+        tool: { count: jest.fn().mockResolvedValue(0) },
+        mediaType: { count: jest.fn().mockResolvedValue(0) },
+        handwritingProfile: {
+          count: jest.fn().mockResolvedValue(Object.keys(coefficients).length),
+          findMany: jest.fn().mockResolvedValue(profiles),
+        },
+      };
+      const service = new PricingConfigurationService(prisma as never);
+
+      await expect(service.validateDraft('draft-id')).rejects.toThrow(message);
+    },
+  );
 });

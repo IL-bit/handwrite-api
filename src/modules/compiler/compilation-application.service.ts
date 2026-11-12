@@ -11,6 +11,8 @@ import {
   CompilerConfigurationStatus,
   DocumentAnalysisStatus,
   HandwritingAssetStatus,
+  HandwritingProfileStatus,
+  HandwritingProfileType,
   OrderFileStatus,
   OrderFileType,
   OrderStatus,
@@ -134,8 +136,24 @@ export class CompilationApplicationService {
             'Completed document analysis is required',
           );
         }
-        const [assetRecord, configurationRecord, selections] =
+        const [profile, assetRecord, configurationRecord, selections] =
           await Promise.all([
+            transaction.handwritingProfile.findFirst({
+              where: {
+                id: order.handwritingProfileId,
+                status: HandwritingProfileStatus.ACTIVE,
+                OR: [
+                  {
+                    type: HandwritingProfileType.PRESET,
+                    ownerId: null,
+                  },
+                  {
+                    type: HandwritingProfileType.CUSTOM,
+                    ownerId: order.userId,
+                  },
+                ],
+              },
+            }),
             transaction.handwritingAsset.findFirst({
               where: {
                 profileId: order.handwritingProfileId,
@@ -151,6 +169,9 @@ export class CompilationApplicationService {
               where: { orderId, analysisId: analysis.id },
             }),
           ]);
+        if (profile === null) {
+          throw new ConflictException('Handwriting profile is unavailable');
+        }
         if (assetRecord === null)
           throw new ConflictException('Active handwriting asset is required');
         if (configurationRecord === null) {

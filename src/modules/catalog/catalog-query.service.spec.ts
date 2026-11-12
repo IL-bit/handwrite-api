@@ -1,5 +1,5 @@
 import { jest } from '@jest/globals';
-import { ContentCategory } from '../../generated/prisma/enums.js';
+import { ContentCategory, UserRole } from '../../generated/prisma/enums.js';
 import { CatalogQueryService } from './catalog-query.service.js';
 
 describe('CatalogQueryService', () => {
@@ -65,5 +65,67 @@ describe('CatalogQueryService', () => {
     const tools = await service.listPricedTools(ContentCategory.MAIN_TEXT);
 
     expect(tools).toEqual([{ id: 'priced-tool', isActive: true }]);
+  });
+
+  it('returns ready system fonts first and queries custom fonts by owner', async () => {
+    const findMany = jest
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          id: 'montserrat-id',
+          systemCode: 'MONTSERRAT',
+          name: 'A renamed Montserrat',
+          ownerId: null,
+        },
+        {
+          id: 'inter-id',
+          systemCode: 'INTER',
+          name: 'Z renamed Inter',
+          ownerId: null,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          id: 'own-custom-id',
+          systemCode: null,
+          name: 'Мой шрифт',
+          ownerId: 'user-id',
+        },
+      ]);
+    const service = new CatalogQueryService({
+      handwritingProfile: { findMany },
+    } as never);
+    const user = {
+      id: 'user-id',
+      role: UserRole.CLIENT,
+      isBlocked: false,
+    } as never;
+
+    const profiles = await service.listHandwritingProfiles(user);
+
+    expect(profiles.map(({ id }) => id)).toEqual([
+      'inter-id',
+      'montserrat-id',
+      'own-custom-id',
+    ]);
+    expect(findMany).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        where: expect.objectContaining({
+          systemCode: { in: ['INTER', 'MONTSERRAT'] },
+          assets: { some: { status: 'ACTIVE' } },
+        }),
+      }),
+    );
+    expect(findMany).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        where: expect.objectContaining({
+          ownerId: 'user-id',
+          type: 'CUSTOM',
+          assets: { some: { status: 'ACTIVE' } },
+        }),
+      }),
+    );
   });
 });

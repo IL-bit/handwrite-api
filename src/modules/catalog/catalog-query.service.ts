@@ -2,11 +2,16 @@ import { Injectable } from '@nestjs/common';
 import type { User } from '../../generated/prisma/client.js';
 import {
   ContentCategory,
+  HandwritingAssetStatus,
   HandwritingProfileStatus,
   HandwritingProfileType,
   PricingConfigurationStatus,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import {
+  SYSTEM_HANDWRITING_CODES,
+  SYSTEM_HANDWRITING_PROFILES,
+} from './system-handwriting.js';
 
 export interface TariffVersionAvailability {
   tariffActive: boolean;
@@ -213,17 +218,37 @@ export class CatalogQueryService {
     return media.filter((item) => pricing.mediaPrices.has(item.id));
   }
 
-  listHandwritingProfiles(user: User) {
-    return this.prisma.handwritingProfile.findMany({
-      where: {
-        status: HandwritingProfileStatus.ACTIVE,
-        OR: [
-          { type: HandwritingProfileType.PRESET, ownerId: null },
-          { type: HandwritingProfileType.CUSTOM, ownerId: user.id },
-        ],
-      },
-      orderBy: [{ type: 'asc' }, { name: 'asc' }],
-    });
+  async listHandwritingProfiles(user: User) {
+    const [systemProfiles, customProfiles] = await Promise.all([
+      this.prisma.handwritingProfile.findMany({
+        where: {
+          type: HandwritingProfileType.PRESET,
+          ownerId: null,
+          systemCode: { in: SYSTEM_HANDWRITING_CODES },
+          status: HandwritingProfileStatus.ACTIVE,
+          assets: { some: { status: HandwritingAssetStatus.ACTIVE } },
+        },
+      }),
+      this.prisma.handwritingProfile.findMany({
+        where: {
+          type: HandwritingProfileType.CUSTOM,
+          ownerId: user.id,
+          status: HandwritingProfileStatus.ACTIVE,
+          assets: { some: { status: HandwritingAssetStatus.ACTIVE } },
+        },
+        orderBy: { name: 'asc' },
+      }),
+    ]);
+    const systemByCode = new Map(
+      systemProfiles.map((profile) => [profile.systemCode, profile]),
+    );
+    return [
+      ...SYSTEM_HANDWRITING_PROFILES.flatMap(({ code }) => {
+        const profile = systemByCode.get(code);
+        return profile === undefined ? [] : [profile];
+      }),
+      ...customProfiles,
+    ];
   }
 
   listAdminHandwritingProfiles(page = 0) {

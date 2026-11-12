@@ -9,6 +9,7 @@ import {
   ContentCategory,
   DocumentAnalysisStatus,
   DrawingAssessmentStatus,
+  HandwritingAssetStatus,
   HandwritingProfileStatus,
   HandwritingProfileType,
   OrderActorKind,
@@ -64,7 +65,15 @@ export class PricingApplicationService {
       where: { id: orderId },
       include: {
         tariffVersion: { include: { tariff: true } },
-        handwritingProfile: true,
+        handwritingProfile: {
+          include: {
+            assets: {
+              where: { status: HandwritingAssetStatus.ACTIVE },
+              select: { id: true },
+              take: 1,
+            },
+          },
+        },
         selectedMediaType: true,
         files: {
           where: { isCurrent: true },
@@ -126,6 +135,7 @@ export class PricingApplicationService {
     if (
       handwriting === null ||
       handwriting.status !== HandwritingProfileStatus.ACTIVE ||
+      handwriting.assets.length === 0 ||
       (handwriting.type === HandwritingProfileType.CUSTOM &&
         handwriting.ownerId !== user.id) ||
       (handwriting.type === HandwritingProfileType.PRESET &&

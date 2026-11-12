@@ -10,10 +10,17 @@ import {
   ContentCategory,
   DrawingComplexity,
   DrawingType,
+  HandwritingAssetStatus,
+  HandwritingProfileStatus,
+  HandwritingProfileType,
   PricingConfigurationStatus,
   UserRole,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import {
+  SYSTEM_HANDWRITING_CODES,
+  SYSTEM_HANDWRITING_PROFILES,
+} from '../catalog/system-handwriting.js';
 import {
   canonicalJson,
   checksum,
@@ -567,11 +574,51 @@ export class PricingConfigurationService {
     ];
     if (
       (await this.prisma.handwritingProfile.count({
-        where: { id: { in: handwritingIds }, status: 'ACTIVE' },
+        where: {
+          id: { in: handwritingIds },
+          status: HandwritingProfileStatus.ACTIVE,
+          assets: { some: { status: HandwritingAssetStatus.ACTIVE } },
+        },
       })) !== handwritingIds.length
     ) {
       throw new BadRequestException(
         'Pricing references an unknown handwriting profile',
+      );
+    }
+
+    const systemProfiles = await this.prisma.handwritingProfile.findMany({
+      where: {
+        type: HandwritingProfileType.PRESET,
+        ownerId: null,
+        systemCode: { in: SYSTEM_HANDWRITING_CODES },
+        status: HandwritingProfileStatus.ACTIVE,
+        assets: { some: { status: HandwritingAssetStatus.ACTIVE } },
+      },
+      select: { id: true, systemCode: true },
+    });
+    const systemProfileByCode = new Map(
+      systemProfiles.map((profile) => [profile.systemCode, profile]),
+    );
+    if (
+      SYSTEM_HANDWRITING_PROFILES.some(
+        ({ code }) => !systemProfileByCode.has(code),
+      )
+    ) {
+      throw new BadRequestException(
+        'System handwriting profiles are incomplete',
+      );
+    }
+    if (
+      SYSTEM_HANDWRITING_PROFILES.some(({ code }) => {
+        const profile = systemProfileByCode.get(code);
+        return (
+          profile === undefined ||
+          rules.handwritingCoefficients?.[profile.id] === undefined
+        );
+      })
+    ) {
+      throw new BadRequestException(
+        'System handwriting pricing rule is missing',
       );
     }
   }

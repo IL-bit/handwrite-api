@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import type { Order, Prisma, User } from '../../generated/prisma/client.js';
 import {
+  HandwritingAssetStatus,
   HandwritingProfileStatus,
   HandwritingProfileType,
   DocumentAnalysisStatus,
@@ -13,6 +14,7 @@ import {
   OrderStatus,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import { SYSTEM_HANDWRITING_CODES } from '../catalog/system-handwriting.js';
 import { assertOrderMutable } from './order-state.js';
 import type {
   ConfigureOrderInput,
@@ -281,8 +283,13 @@ export class OrdersService {
           where: {
             id: input.handwritingProfileId,
             status: HandwritingProfileStatus.ACTIVE,
+            assets: { some: { status: HandwritingAssetStatus.ACTIVE } },
             OR: [
-              { type: HandwritingProfileType.PRESET, ownerId: null },
+              {
+                type: HandwritingProfileType.PRESET,
+                ownerId: null,
+                systemCode: { in: SYSTEM_HANDWRITING_CODES },
+              },
               { type: HandwritingProfileType.CUSTOM, ownerId: user.id },
             ],
           },
