@@ -13,19 +13,23 @@ export function createMainMenu(role: UserRole): BotInlineKeyboard {
   const keyboard: BotInlineKeyboard['inline_keyboard'] = [
     [
       {
-        text: '✍️ Рассчитать и оформить заказ',
+        text: '📝 Оформить заказ',
         callback_data: BOT_CALLBACKS.NEW_ORDER,
       },
     ],
-    [{ text: '💳 Тарифы и цены', callback_data: BOT_CALLBACKS.PRICING }],
     [{ text: '📦 Мои заказы', callback_data: BOT_CALLBACKS.MY_ORDERS }],
     [
       {
-        text: '✨ Возможности',
-        callback_data: BOT_CALLBACKS.SERVICES,
+        text: '✍️ Мои почерки',
+        callback_data: BOT_CALLBACKS.MY_HANDWRITINGS,
       },
-      { text: '❓ Как всё работает', callback_data: BOT_CALLBACKS.HELP },
+      { text: '💳 Тарифы', callback_data: BOT_CALLBACKS.PRICING },
     ],
+    [
+      { text: '📖 Как это работает', callback_data: BOT_CALLBACKS.HELP },
+      { text: '💬 FAQ', callback_data: BOT_CALLBACKS.FAQ },
+    ],
+    [{ text: '📞 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT }],
   ];
 
   if (role === UserRole.ADMIN) {

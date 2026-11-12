@@ -9,7 +9,12 @@ import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import { Input, Telegraf } from 'telegraf';
 import type { InlineKeyboardMarkup } from 'telegraf/types';
 import type { EnvironmentVariables } from '../../config/app.config.js';
-import { TelegramNotificationStatus } from '../../generated/prisma/enums.js';
+import {
+  PaymentAttemptStatus,
+  PaymentJobStatus,
+  PaymentJobType,
+  TelegramNotificationStatus,
+} from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { BOT_MESSAGES } from './bot.constants.js';
 import { formatDeliveryInterval } from '../delivery/delivery-time.js';
@@ -122,6 +127,7 @@ export class TelegramTransport
   private readonly bot?: Telegraf;
   private pollingStarted = false;
   private notificationTimer?: NodeJS.Timeout;
+  private readonly adminTelegramId?: string;
 
   constructor(
     config: ConfigService<EnvironmentVariables, true>,
@@ -133,6 +139,7 @@ export class TelegramTransport
     this.enabled = config.get('TELEGRAM_ENABLED', { infer: true });
     this.transport = config.get('TELEGRAM_TRANSPORT', { infer: true });
     const token = config.get('TELEGRAM_BOT_TOKEN', { infer: true });
+    this.adminTelegramId = config.get('TELEGRAM_ADMIN_ID', { infer: true });
 
     if (this.enabled && token !== undefined) {
       this.bot = new Telegraf(token);
@@ -481,12 +488,204 @@ export class TelegramTransport
   private async runNotificationDelivery(): Promise<void> {
     try {
       await this.deliverPendingNotification();
+      await this.deliverPendingPaymentNotification();
+      await this.deliverInvoiceExpiredNotification();
       await this.deliverPendingDeliveryNotification();
     } catch {
       this.logger.warn(
         { errorCode: 'TELEGRAM_NOTIFICATION_WORKER_FAILED' },
         'Telegram notification worker failed',
       );
+    }
+  }
+
+  private async deliverPendingPaymentNotification(): Promise<void> {
+    if (this.bot === undefined || this.prisma === undefined) return;
+    const staleBefore = new Date(Date.now() - 5 * 60_000);
+    const job = await this.prisma.paymentJob.findFirst({
+      where: {
+        type: {
+          in: [
+            PaymentJobType.SEND_PAYMENT_REVIEW_NOTIFICATION,
+            PaymentJobType.SEND_PAYMENT_RESULT_NOTIFICATION,
+          ],
+        },
+        attempts: { lt: 5 },
+        availableAt: { lte: new Date() },
+        OR: [
+          { status: PaymentJobStatus.PENDING },
+          {
+            status: PaymentJobStatus.PROCESSING,
+            lockedAt: { lt: staleBefore },
+          },
+        ],
+      },
+      orderBy: { createdAt: 'asc' },
+      include: {
+        paymentAttempt: {
+          include: {
+            invoice: {
+              include: {
+                order: { include: { user: { select: { telegramId: true } } } },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (job?.paymentAttempt === null || job?.paymentAttempt === undefined) {
+      return;
+    }
+    const claimed = await this.prisma.paymentJob.updateMany({
+      where: {
+        id: job.id,
+        attempts: job.attempts,
+        OR: [
+          { status: PaymentJobStatus.PENDING },
+          {
+            status: PaymentJobStatus.PROCESSING,
+            lockedAt: { lt: staleBefore },
+          },
+        ],
+      },
+      data: {
+        status: PaymentJobStatus.PROCESSING,
+        attempts: { increment: 1 },
+        lockedAt: new Date(),
+        lastErrorCode: null,
+      },
+    });
+    if (claimed.count !== 1) return;
+    const attempt = job.paymentAttempt;
+    try {
+      if (job.type === PaymentJobType.SEND_PAYMENT_REVIEW_NOTIFICATION) {
+        if (this.adminTelegramId === undefined) {
+          throw new Error('TELEGRAM_ADMIN_ID_UNAVAILABLE');
+        }
+        await this.bot.telegram.sendMessage(
+          this.adminTelegramId,
+          `Новая оплата ожидает проверки. Заказ ${attempt.invoice.order.publicId.slice(0, 8)}.`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  {
+                    text: '💳 Проверить оплату',
+                    callback_data: `admin:pay:view:${attempt.id}`,
+                  },
+                ],
+              ],
+            },
+          },
+        );
+      } else {
+        const confirmed = attempt.status === PaymentAttemptStatus.CONFIRMED;
+        await this.bot.telegram.sendMessage(
+          attempt.invoice.order.user.telegramId.toString(),
+          confirmed
+            ? '✅ Оплата подтверждена. Заказ передан в подготовку производства.'
+            : `❌ Оплата отклонена.${attempt.rejectionMessage === null ? '' : ` ${attempt.rejectionMessage}`}`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  {
+                    text: '📦 Открыть заказ',
+                    callback_data: `event:order:${attempt.invoice.orderId}`,
+                  },
+                ],
+              ],
+            },
+          },
+        );
+      }
+      await this.prisma.paymentJob.update({
+        where: { id: job.id },
+        data: {
+          status: PaymentJobStatus.COMPLETED,
+          lockedAt: null,
+          lastErrorCode: null,
+        },
+      });
+    } catch {
+      const exhausted = job.attempts + 1 >= 5;
+      await this.prisma.paymentJob.update({
+        where: { id: job.id },
+        data: {
+          status: exhausted
+            ? PaymentJobStatus.FAILED
+            : PaymentJobStatus.PENDING,
+          lockedAt: null,
+          lastErrorCode: 'TELEGRAM_PAYMENT_NOTIFICATION_FAILED',
+          availableAt: new Date(Date.now() + 30_000),
+        },
+      });
+    }
+  }
+
+  private async deliverInvoiceExpiredNotification(): Promise<void> {
+    if (this.bot === undefined || this.prisma === undefined) return;
+    const message = await this.prisma.outboxMessage.findFirst({
+      where: {
+        eventType: 'invoice.expired.v1',
+        processedAt: null,
+        attempts: { lt: 5 },
+        availableAt: { lte: new Date() },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (message === null) return;
+    const claimed = await this.prisma.outboxMessage.updateMany({
+      where: {
+        id: message.id,
+        processedAt: null,
+        attempts: message.attempts,
+      },
+      data: { attempts: { increment: 1 } },
+    });
+    if (claimed.count !== 1) return;
+    try {
+      const payload = isRecord(message.payload) ? message.payload : null;
+      const invoiceId = payload?.invoiceId;
+      if (typeof invoiceId !== 'string') throw new Error('Invalid payload');
+      const invoice = await this.prisma.invoice.findUnique({
+        where: { id: invoiceId },
+        include: {
+          order: { include: { user: { select: { telegramId: true } } } },
+        },
+      });
+      if (invoice === null) throw new Error('Invoice not found');
+      await this.bot.telegram.sendMessage(
+        invoice.order.user.telegramId.toString(),
+        '⌛ Время оплаты истекло. Заказ закрыт, временный документ будет удалён. Для нового расчёта начни оформление заново и снова загрузи DOCX.',
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [
+                {
+                  text: '📝 Оформить новый заказ',
+                  callback_data: 'menu:new_order',
+                },
+              ],
+            ],
+          },
+        },
+      );
+      await this.prisma.outboxMessage.update({
+        where: { id: message.id },
+        data: { processedAt: new Date(), lastErrorCode: null },
+      });
+    } catch {
+      const exhausted = message.attempts + 1 >= 5;
+      await this.prisma.outboxMessage.update({
+        where: { id: message.id },
+        data: {
+          availableAt: new Date(Date.now() + 30_000),
+          lastErrorCode: exhausted
+            ? 'INVOICE_EXPIRY_NOTIFICATION_EXHAUSTED'
+            : 'INVOICE_EXPIRY_NOTIFICATION_FAILED',
+        },
+      });
     }
   }
 

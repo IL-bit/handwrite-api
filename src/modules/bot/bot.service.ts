@@ -5,6 +5,7 @@ import {
   Injectable,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Readable } from 'node:stream';
@@ -12,10 +13,13 @@ import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import { Prisma, type User } from '../../generated/prisma/client.js';
 import {
   BotSessionState,
+  ContentCategory,
   HandwritingProfileStatus,
   IncludedDrawingType,
   OrderMediaType,
   OrderUrgency,
+  PaymentMethod,
+  PaymentRejectionReason,
   TelegramUpdateStatus,
   UserRole,
   TariffCode,
@@ -37,6 +41,10 @@ import { ProductionRunService } from '../production/production-run.service.js';
 import type { OperatorChecklist } from '../production/production.types.js';
 import { ArchiveApplicationService } from '../archive/archive-application.service.js';
 import { DeliveryApplicationService } from '../delivery/delivery-application.service.js';
+import { PricingApplicationService } from '../pricing/pricing-application.service.js';
+import { InvoicesService } from '../invoices/invoices.service.js';
+import { PaymentsService } from '../payments/payments.service.js';
+import { PaymentReviewService } from '../payments/payment-review.service.js';
 import type { EnvironmentVariables } from '../../config/app.config.js';
 import type { TelegramProfileInput } from '../users/users.types.js';
 import { BOT_CALLBACKS, BOT_MESSAGES } from './bot.constants.js';
@@ -113,6 +121,18 @@ interface TariffWizardData {
 interface RateLimitEntry {
   count: number;
   resetAt: number;
+}
+
+interface OrderFlowData {
+  tariffVersionId?: string;
+  mediaTypeId?: string;
+  handwritingProfileId?: string;
+  analysisId?: string;
+  categories?: ContentCategory[];
+  categoryIndex?: number;
+  quotePublicId?: string;
+  invoicePublicId?: string;
+  paymentMethod?: PaymentMethod;
 }
 
 class InvalidTelegramUpdateError extends Error {}
@@ -306,6 +326,10 @@ export class BotService {
     @Optional() private readonly productionRuns?: ProductionRunService,
     @Optional() private readonly archives?: ArchiveApplicationService,
     @Optional() private readonly deliveries?: DeliveryApplicationService,
+    @Optional() private readonly pricingApplication?: PricingApplicationService,
+    @Optional() private readonly invoices?: InvoicesService,
+    @Optional() private readonly payments?: PaymentsService,
+    @Optional() private readonly paymentReview?: PaymentReviewService,
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
@@ -509,7 +533,9 @@ export class BotService {
       update.action.kind === 'callback' ? update.action.data : '';
 
     const persistentEventCallback =
-      callback.startsWith('delivery:') || callback.startsWith('event:');
+      callback.startsWith('delivery:') ||
+      callback.startsWith('event:') ||
+      callback.startsWith('admin:pay:');
     if (update.sourceMessageId !== undefined && !persistentEventCallback) {
       const session = await this.getSession(user.id);
       if (
@@ -567,6 +593,48 @@ export class BotService {
         deliveryConfirmation[1] ?? '',
       );
     }
+    const tariffSelection = /^order:t:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (tariffSelection !== null) {
+      return this.chooseTariff(update, user, tariffSelection[1] ?? '');
+    }
+    const handwritingSelection = /^order:h:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (handwritingSelection !== null) {
+      return this.chooseHandwriting(
+        update,
+        user,
+        handwritingSelection[1] ?? '',
+      );
+    }
+    const toolSelection = /^order:tool:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (toolSelection !== null) {
+      return this.chooseTool(update, user, toolSelection[1] ?? '');
+    }
+    const paymentAction =
+      /^admin:pay:(view|confirm|receipt):([a-z0-9-]{1,40})$/u.exec(callback);
+    if (paymentAction !== null) {
+      if (!(await this.adminGuard.canActivate(user.telegramId))) {
+        return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+      }
+      return this.handleAdminPaymentAction(
+        update,
+        user,
+        paymentAction[1] as 'view' | 'confirm' | 'receipt',
+        paymentAction[2] ?? '',
+      );
+    }
+    const paymentRejection =
+      /^admin:pay:reject:([uapnt]):([a-z0-9-]{1,40})$/u.exec(callback);
+    if (paymentRejection !== null) {
+      if (!(await this.adminGuard.canActivate(user.telegramId))) {
+        return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+      }
+      return this.rejectAdminPayment(
+        update,
+        user,
+        paymentRejection[2] ?? '',
+        paymentRejection[1] ?? '',
+      );
+    }
     const dynamicAdminCallback =
       callback.startsWith('admin:tariff:') ||
       callback.startsWith('admin:pricing:add:') ||
@@ -606,6 +674,12 @@ export class BotService {
         return this.showPublishedTariffs(update);
       case BOT_CALLBACKS.MY_ORDERS:
         return this.showOrders(update, user, 0);
+      case BOT_CALLBACKS.MY_HANDWRITINGS:
+        return this.showHandwritings(update, user);
+      case BOT_CALLBACKS.FAQ:
+        return this.showFaq(update);
+      case BOT_CALLBACKS.SUPPORT:
+        return this.showSupport(update);
       case BOT_CALLBACKS.NEW_ORDER:
         return this.startOrder(update, user);
       case BOT_CALLBACKS.ORDER_URGENCY_STANDARD:
@@ -616,10 +690,18 @@ export class BotService {
         return this.chooseMedia(update, user, OrderMediaType.SEPARATE_SHEETS);
       case BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK:
         return this.chooseMedia(update, user, OrderMediaType.CLIENT_NOTEBOOK);
+      case BOT_CALLBACKS.ORDER_QUOTE_CONFIRM:
+        return this.confirmQuote(update, user);
+      case BOT_CALLBACKS.ORDER_PAYMENT_BANK:
+        return this.choosePaymentMethod(update, user, PaymentMethod.BANK_CARD);
+      case BOT_CALLBACKS.ORDER_PAYMENT_USDT:
+        return this.choosePaymentMethod(update, user, PaymentMethod.USDT_TRC20);
       case BOT_CALLBACKS.ORDER_STATUS:
         return this.showOrderStatus(update, user);
       case BOT_CALLBACKS.ORDER_A3_ACCEPT:
         return this.acceptA3(update, user);
+      case BOT_CALLBACKS.ORDER_REPLACE_DOCUMENT:
+        return this.replaceDocument(update, user);
       case BOT_CALLBACKS.ORDER_CANCEL_CONFIRM:
         return this.confirmCancel(update, user);
       case BOT_CALLBACKS.ORDER_CANCEL:
@@ -647,6 +729,11 @@ export class BotService {
         }
 
         return this.screen(update, BOT_MESSAGES.ADMIN, createAdminMenu());
+      case BOT_CALLBACKS.ADMIN_PAYMENTS:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.showPendingPayments(update);
       case BOT_CALLBACKS.ADMIN_BACK:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
@@ -771,6 +858,83 @@ export class BotService {
     );
   }
 
+  private async showHandwritings(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const profiles =
+      (await this.catalogQuery?.listHandwritingProfiles(user)) ?? [];
+    const custom = profiles.filter((profile) => profile.ownerId === user.id);
+    const preset = profiles.filter((profile) => profile.ownerId === null);
+    const lines = [
+      '<b>✍️ Мои почерки</b>',
+      '',
+      custom.length === 0
+        ? 'Готовых индивидуальных почерков пока нет.'
+        : custom
+            .map((profile) => `• ${escapeHtml(profile.name)} · готов`)
+            .join('\n'),
+      '',
+      `<b>Готовые варианты сервиса:</b> ${preset.length}`,
+      'Создание нового индивидуального почерка пока доступно только после согласования с поддержкой. Бот не покажет незавершённый профиль как доступный для заказа.',
+    ];
+    return this.screen(
+      update,
+      lines.join('\n'),
+      navigationKeyboard([
+        [
+          {
+            text: '📞 Связаться с поддержкой',
+            callback_data: BOT_CALLBACKS.SUPPORT,
+          },
+        ],
+      ]),
+    );
+  }
+
+  private showFaq(update: ParsedBotUpdate): BotResponse {
+    return this.screen(
+      update,
+      [
+        '<b>💬 Частые вопросы</b>',
+        '',
+        '<b>Какие файлы принимаются?</b>',
+        'Один исправный DOCX на заказ. PDF и изображения как исходный документ не принимаются.',
+        '',
+        '<b>Можно писать в моей тетради?</b>',
+        'Да, если этот носитель доступен в каталоге. Передачу тетради согласуем отдельно.',
+        '',
+        '<b>Можно выбрать ручку и почерк?</b>',
+        'Да. Бот предложит только доступные инструменты и готовые почерки после анализа документа.',
+        '',
+        '<b>Как считается цена?</b>',
+        'По опубликованному прайсу: тариф, страницы, реально найденные категории, инструменты, рисунки и носитель. Итог виден до оплаты.',
+        '',
+        '<b>Сколько занимает заказ?</b>',
+        'Желаемый срок проверяется по загрузке производства. Мы не обещаем дату до подтверждения.',
+        '',
+        '<b>Можно изменить оплаченный заказ?</b>',
+        'Самостоятельно — нет. Обратитесь в поддержку: изменение может потребовать нового расчёта.',
+      ].join('\n'),
+      navigationKeyboard([
+        [
+          {
+            text: '📞 Поддержка',
+            callback_data: BOT_CALLBACKS.SUPPORT,
+          },
+        ],
+      ]),
+    );
+  }
+
+  private showSupport(update: ParsedBotUpdate): BotResponse {
+    return this.screen(
+      update,
+      '<b>📞 Поддержка</b>\n\nОпиши вопрос одним сообщением и укажи номер заказа, если он уже создан. Контакт администратора настраивается владельцем бота; пока используйте ответ на сообщения этого бота или согласованный контакт HANDWRITE_KGZ.\n\nНе отправляй пароли, коды из SMS, данные карты или seed-фразы.',
+      navigationKeyboard(),
+    );
+  }
+
   private async showPublishedTariffs(
     update: ParsedBotUpdate,
   ): Promise<BotResponse> {
@@ -881,16 +1045,31 @@ export class BotService {
     const summary = await this.orders.getSummary(user, orderId);
     const order = await this.prisma.order.findFirst({
       where: { id: orderId, userId: user.id },
-      include: { invoices: { orderBy: { createdAt: 'desc' }, take: 1 } },
+      include: {
+        tariffVersion: true,
+        invoices: {
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          include: {
+            paymentAttempts: { orderBy: { createdAt: 'desc' }, take: 1 },
+          },
+        },
+      },
     });
     if (order === null) throw new ForbiddenException();
     const invoice = order.invoices[0];
+    const paymentAttempt = invoice?.paymentAttempts[0];
+    const visibleStatus =
+      paymentAttempt?.status === 'UNDER_REVIEW'
+        ? 'Проверяем оплату'
+        : this.orderStatus(summary.status);
     const text = [
       '<b>📦 Заказ</b>',
       '',
       `Номер: <code>${escapeHtml(summary.publicId)}</code>`,
       `Создан: ${formatBishkekDate(order.createdAt)}`,
-      `Статус: ${this.orderStatus(summary.status)}`,
+      `Статус: ${visibleStatus}`,
+      `Тариф: ${order.tariffVersion === null ? 'ещё не выбран' : escapeHtml(order.tariffVersion.displayName)}`,
       `Файл: ${summary.fileName === null ? 'ещё не загружен' : escapeHtml(summary.fileName)}`,
       `Объём: ${summary.pageCount === null ? 'ещё не определён' : `${summary.pageCount} стр.`}`,
       `Сумма: ${invoice === undefined ? 'ещё не рассчитана' : formatKgs(invoice.amountKgs)}`,
@@ -1150,6 +1329,211 @@ export class BotService {
       update,
       `<b>${title}</b>\n\n${description}`,
       navigationKeyboard([], BOT_CALLBACKS.ADMIN_OPEN),
+    );
+  }
+
+  private async showPendingPayments(
+    update: ParsedBotUpdate,
+  ): Promise<BotResponse> {
+    const attempts = await this.prisma.paymentAttempt.findMany({
+      where: { status: 'UNDER_REVIEW' },
+      orderBy: { submittedAt: 'asc' },
+      take: 10,
+      include: {
+        invoice: {
+          include: {
+            order: {
+              include: { user: true, tariffVersion: true },
+            },
+          },
+        },
+      },
+    });
+    if (attempts.length === 0) {
+      return this.screen(
+        update,
+        '<b>💳 Проверка оплат</b>\n\nНовых платежей на проверке нет.',
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '🔄 Обновить',
+                callback_data: BOT_CALLBACKS.ADMIN_PAYMENTS,
+              },
+            ],
+          ],
+          BOT_CALLBACKS.ADMIN_OPEN,
+        ),
+      );
+    }
+    const rows = attempts.map((attempt) => [
+      {
+        text: `${attempt.method === PaymentMethod.BANK_CARD ? '💳' : '₮'} ${attempt.invoice.order.publicId.slice(0, 8)} · ${formatKgs(attempt.invoice.amountKgs)}`,
+        callback_data: `admin:pay:view:${attempt.id}`,
+      },
+    ]);
+    return this.screen(
+      update,
+      `<b>💳 Проверка оплат</b>\n\nОжидают решения: ${attempts.length}. Сначала откройте платёж и сверьте доказательство, затем подтвердите или отклоните.`,
+      navigationKeyboard(rows, BOT_CALLBACKS.ADMIN_OPEN),
+    );
+  }
+
+  private async handleAdminPaymentAction(
+    update: ParsedBotUpdate,
+    user: User,
+    action: 'view' | 'confirm' | 'receipt',
+    attemptId: string,
+  ): Promise<BotResponse> {
+    const attempt = await this.prisma.paymentAttempt.findUnique({
+      where: { id: attemptId },
+      include: {
+        invoice: {
+          include: {
+            order: {
+              include: { user: true, tariffVersion: true },
+            },
+          },
+        },
+        receiptFile: true,
+      },
+    });
+    if (attempt === null) throw new NotFoundException();
+    if (action === 'confirm') {
+      if (this.paymentReview === undefined) {
+        return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+      }
+      await this.paymentReview.confirm(user, attempt.publicId);
+      return this.screen(
+        update,
+        '<b>✅ Оплата подтверждена</b>\n\nЗаказ переведён в оплаченный статус доменным сервисом. Повторное подтверждение безопасно и не создаст вторую оплату.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_PAYMENTS),
+      );
+    }
+    if (action === 'receipt') {
+      if (this.payments === undefined || attempt.receiptFile === null) {
+        return this.acknowledge(
+          update,
+          'PDF-чек для этого платежа отсутствует.',
+        );
+      }
+      const body = await this.payments.openReceiptForAdmin(
+        user,
+        attempt.publicId,
+      );
+      return {
+        ...this.reply(
+          update,
+          `PDF-чек заказа ${attempt.invoice.order.publicId.slice(0, 8)}.`,
+        ),
+        document: { body, filename: `receipt-${attempt.publicId}.pdf` },
+      };
+    }
+    const client = attempt.invoice.order.user;
+    const tariff = attempt.invoice.order.tariffVersion;
+    const evidence =
+      attempt.method === PaymentMethod.BANK_CARD
+        ? attempt.receiptFile === null
+          ? 'PDF-чек отсутствует'
+          : 'PDF-чек прикреплён'
+        : attempt.transactionHash === null
+          ? 'TXID отсутствует'
+          : `TXID: <code>${escapeHtml(attempt.transactionHash)}</code>`;
+    const rows: BotInlineKeyboard['inline_keyboard'] = [];
+    if (attempt.receiptFile !== null) {
+      rows.push([
+        {
+          text: '📄 Открыть PDF-чек',
+          callback_data: `admin:pay:receipt:${attempt.id}`,
+        },
+      ]);
+    }
+    rows.push([
+      {
+        text: '✅ Подтвердить',
+        callback_data: `admin:pay:confirm:${attempt.id}`,
+      },
+    ]);
+    rows.push(
+      [
+        {
+          text: '❌ Нечитаемый чек',
+          callback_data: `admin:pay:reject:u:${attempt.id}`,
+        },
+      ],
+      [
+        {
+          text: '❌ Неверная сумма',
+          callback_data: `admin:pay:reject:a:${attempt.id}`,
+        },
+      ],
+      [
+        {
+          text: '❌ Неверный получатель',
+          callback_data: `admin:pay:reject:p:${attempt.id}`,
+        },
+      ],
+      [
+        {
+          text: '❌ Неверная сеть',
+          callback_data: `admin:pay:reject:n:${attempt.id}`,
+        },
+      ],
+      [
+        {
+          text: '❌ Транзакция не найдена',
+          callback_data: `admin:pay:reject:t:${attempt.id}`,
+        },
+      ],
+    );
+    return this.screen(
+      update,
+      [
+        '<b>💳 Проверка оплаты</b>',
+        '',
+        `Заказ: <code>${escapeHtml(attempt.invoice.order.publicId)}</code>`,
+        `Клиент: ${escapeHtml([client.firstName, client.lastName].filter(Boolean).join(' ') || 'без имени')}`,
+        `Username: ${client.username === null ? 'не указан' : `@${escapeHtml(client.username)}`}`,
+        `Тариф: ${tariff === null ? 'не указан' : escapeHtml(tariff.displayName)}`,
+        `Сумма счёта: ${formatKgs(attempt.invoice.amountKgs)}`,
+        `Метод: ${attempt.method === PaymentMethod.BANK_CARD ? 'банковская карта' : 'USDT TRC20'}`,
+        `Отправлено: ${formatBishkekDate(attempt.submittedAt)}`,
+        evidence,
+        '',
+        '<b>Подтверждай только после ручной сверки суммы и получателя.</b>',
+      ].join('\n'),
+      navigationKeyboard(rows, BOT_CALLBACKS.ADMIN_PAYMENTS),
+    );
+  }
+
+  private async rejectAdminPayment(
+    update: ParsedBotUpdate,
+    user: User,
+    attemptId: string,
+    reasonCode: string,
+  ): Promise<BotResponse> {
+    if (this.paymentReview === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const attempt = await this.prisma.paymentAttempt.findUnique({
+      where: { id: attemptId },
+      select: { publicId: true },
+    });
+    if (attempt === null) throw new NotFoundException();
+    const reasons: Record<string, PaymentRejectionReason> = {
+      u: PaymentRejectionReason.UNREADABLE_RECEIPT,
+      a: PaymentRejectionReason.AMOUNT_MISMATCH,
+      p: PaymentRejectionReason.WRONG_RECIPIENT,
+      n: PaymentRejectionReason.WRONG_NETWORK,
+      t: PaymentRejectionReason.TRANSACTION_NOT_FOUND,
+    };
+    const reason = reasons[reasonCode];
+    if (reason === undefined) throw new BadRequestException();
+    await this.paymentReview.reject(user, attempt.publicId, reason);
+    return this.screen(
+      update,
+      '<b>❌ Оплата отклонена</b>\n\nПричина сохранена. Клиент получит результат через очередь уведомлений.',
+      navigationKeyboard([], BOT_CALLBACKS.ADMIN_PAYMENTS),
     );
   }
 
@@ -2395,11 +2779,31 @@ export class BotService {
       `tg:${update.updateId.toString()}:order-create`,
     );
     const summary = await this.orders.getSummary(user, order.id);
+    if (summary.status === 'AWAITING_PAYMENT') {
+      return this.showOrderCard(update, user, order.id);
+    }
+    const currentSession = await this.getSession(user.id);
+    const flow =
+      currentSession?.orderId === order.id
+        ? this.orderFlowData(currentSession.flowData)
+        : {};
+    if (flow.tariffVersionId === undefined) {
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_TARIFF,
+        order.id,
+        undefined,
+        flow,
+      );
+      return this.showTariffSelection(update);
+    }
     if (summary.requestedDeadline === null) {
       await this.setSession(
         user.id,
         BotSessionState.AWAITING_DEADLINE,
         order.id,
+        undefined,
+        flow,
       );
       return this.deadlineResponse(update);
     }
@@ -2408,21 +2812,110 @@ export class BotService {
         user.id,
         BotSessionState.AWAITING_URGENCY,
         order.id,
+        undefined,
+        flow,
       );
       return this.urgencyResponse(update);
     }
     if (summary.mediaType === null) {
-      await this.setSession(user.id, BotSessionState.AWAITING_MEDIA, order.id);
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_MEDIA,
+        order.id,
+        undefined,
+        flow,
+      );
       return this.mediaResponse(update);
     }
-    await this.setSession(user.id, BotSessionState.AWAITING_DOCUMENT, order.id);
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_DOCUMENT,
+      order.id,
+      undefined,
+      flow,
+    );
     return this.showOrderStatus(update, user);
+  }
+
+  private async showTariffSelection(
+    update: ParsedBotUpdate,
+  ): Promise<BotResponse> {
+    const tariffs = (await this.catalogQuery?.listPublishedTariffs()) ?? [];
+    if (tariffs.length === 0) {
+      return this.screen(
+        update,
+        '<b>📝 Новый заказ</b>\n\nСейчас нет опубликованных тарифов, поэтому корректный расчёт и оформление временно недоступны. Попробуйте позже или обратитесь в поддержку.',
+        navigationKeyboard([
+          [
+            {
+              text: '🔄 Проверить тарифы',
+              callback_data: BOT_CALLBACKS.NEW_ORDER,
+            },
+          ],
+        ]),
+      );
+    }
+    return this.screen(
+      update,
+      [
+        '<b>Оформление · шаг 1</b>',
+        '',
+        '<b>Выбери тариф</b>',
+        'Цена и состав берутся из действующего прайса. Итог появится после анализа DOCX и настроек.',
+        '',
+        ...tariffs.flatMap((tariff) => [
+          `<b>${escapeHtml(tariff.displayName)}</b> · ${formatKgs(tariff.pricePerPageKgs)}/стр.`,
+          escapeHtml(tariff.description),
+          '',
+        ]),
+      ].join('\n'),
+      navigationKeyboard([
+        ...tariffs.map((tariff) => [
+          {
+            text: tariff.displayName,
+            callback_data: `order:t:${tariff.id}`,
+          },
+        ]),
+        [
+          {
+            text: '✖️ Отменить',
+            callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+          },
+        ],
+      ]),
+    );
+  }
+
+  private async chooseTariff(
+    update: ParsedBotUpdate,
+    user: User,
+    tariffVersionId: string,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_TARIFF ||
+      session.orderId === null
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const tariffs = (await this.catalogQuery?.listPublishedTariffs()) ?? [];
+    if (!tariffs.some((tariff) => tariff.id === tariffVersionId)) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_DEADLINE,
+      session.orderId,
+      undefined,
+      { ...this.orderFlowData(session.flowData), tariffVersionId },
+    );
+    return this.deadlineResponse(update);
   }
 
   private deadlineResponse(update: ParsedBotUpdate): BotResponse {
     return this.screen(
       update,
-      `<b>Оформление · шаг 1 из 5</b>\n\n${BOT_MESSAGES.NEW_ORDER}\n\nЭтот срок нужен для проверки доступности и пока не является гарантированным.`,
+      `<b>Оформление · шаг 2</b>\n\n${BOT_MESSAGES.NEW_ORDER}`,
       navigationKeyboard([
         [
           {
@@ -2446,6 +2939,8 @@ export class BotService {
       user.id,
       BotSessionState.AWAITING_DEADLINE,
       session.orderId,
+      undefined,
+      this.orderFlowData(session.flowData),
     );
     return this.deadlineResponse(update);
   }
@@ -2462,6 +2957,8 @@ export class BotService {
       user.id,
       BotSessionState.AWAITING_URGENCY,
       session.orderId,
+      undefined,
+      this.orderFlowData(session.flowData),
     );
     return this.urgencyResponse(update);
   }
@@ -2478,6 +2975,8 @@ export class BotService {
       user.id,
       BotSessionState.AWAITING_MEDIA,
       session.orderId,
+      undefined,
+      this.orderFlowData(session.flowData),
     );
     return this.mediaResponse(update);
   }
@@ -2841,6 +3340,31 @@ export class BotService {
       return this.handleAdminText(update, user, session);
     }
     if (
+      session?.state === BotSessionState.AWAITING_PAYMENT_EVIDENCE &&
+      session.orderId !== null &&
+      update.action.kind === 'text'
+    ) {
+      const flow = this.orderFlowData(session.flowData);
+      if (
+        flow.paymentMethod !== PaymentMethod.USDT_TRC20 ||
+        flow.invoicePublicId === undefined ||
+        this.payments === undefined
+      ) {
+        return this.reply(update, 'Отправь PDF-чек документом.');
+      }
+      await this.payments.submitUsdtTransaction(
+        user,
+        flow.invoicePublicId,
+        update.action.text,
+      );
+      await this.clearSession(user.id);
+      return this.screen(
+        update,
+        '<b>✅ Транзакция получена</b>\n\nОплата ожидает проверки администратора. Мы сообщим результат отдельно.',
+        navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS),
+      );
+    }
+    if (
       session?.state !== BotSessionState.AWAITING_DEADLINE ||
       session.orderId === null ||
       this.orders === undefined ||
@@ -2861,6 +3385,8 @@ export class BotService {
       user.id,
       BotSessionState.AWAITING_URGENCY,
       session.orderId,
+      undefined,
+      this.orderFlowData(session.flowData),
     );
     return this.urgencyResponse(update);
   }
@@ -3021,6 +3547,12 @@ export class BotService {
     user: User,
     urgency: OrderUrgency,
   ): Promise<BotResponse> {
+    if (urgency === OrderUrgency.EXPRESS) {
+      return this.acknowledge(
+        update,
+        'Срочный срок пока недоступен без подтверждения производства.',
+      );
+    }
     const session = await this.getSession(user.id);
     if (
       session?.state !== BotSessionState.AWAITING_URGENCY ||
@@ -3039,6 +3571,8 @@ export class BotService {
       user.id,
       BotSessionState.AWAITING_MEDIA,
       session.orderId,
+      undefined,
+      this.orderFlowData(session.flowData),
     );
     return this.mediaResponse(update);
   }
@@ -3056,6 +3590,16 @@ export class BotService {
     ) {
       return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
     }
+    const code =
+      mediaType === OrderMediaType.SEPARATE_SHEETS
+        ? 'SEPARATE_SHEETS'
+        : 'CLIENT_NOTEBOOK';
+    const media = ((await this.catalogQuery?.listMediaTypes()) ?? []).find(
+      (item) => item.code === code,
+    );
+    if (media === undefined) {
+      return this.acknowledge(update, 'Этот носитель сейчас недоступен.');
+    }
     await this.orders.configure(
       user,
       session.orderId,
@@ -3066,10 +3610,12 @@ export class BotService {
       user.id,
       BotSessionState.AWAITING_DOCUMENT,
       session.orderId,
+      undefined,
+      { ...this.orderFlowData(session.flowData), mediaTypeId: media.id },
     );
     return this.screen(
       update,
-      `<b>Оформление · шаг 4 из 5</b>\n\n${BOT_MESSAGES.ORDER_DOCUMENT}\n\nПосле загрузки бот проверит структуру и количество страниц. Оплата на этом шаге не требуется.`,
+      `<b>Оформление · шаг 5</b>\n\n${BOT_MESSAGES.ORDER_DOCUMENT}\n\nПроверь оформление, поля и размер страницы. После загрузки бот проверит структуру и количество страниц.`,
       navigationKeyboard(
         [
           [
@@ -3084,11 +3630,450 @@ export class BotService {
     );
   }
 
+  private async showHandwritingSelection(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+    flow: OrderFlowData,
+  ): Promise<BotResponse> {
+    const profiles =
+      (await this.catalogQuery?.listHandwritingProfiles(user)) ?? [];
+    if (profiles.length === 0) {
+      return this.screen(
+        update,
+        '<b>✍️ Почерк пока недоступен</b>\n\nВ каталоге нет готового почерка, который можно безопасно использовать. Заказ сохранён — попробуйте позже или обратитесь в поддержку.',
+        navigationKeyboard([
+          [
+            {
+              text: '📞 Поддержка',
+              callback_data: BOT_CALLBACKS.SUPPORT,
+            },
+          ],
+        ]),
+      );
+    }
+    const analysis = await this.prisma.documentAnalysis.findFirst({
+      where: {
+        orderId,
+        status: 'COMPLETED',
+        orderFile: { isCurrent: true },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true, contentSummary: true },
+    });
+    if (analysis === null) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const summary = this.record(analysis.contentSummary);
+    const categories = Array.isArray(summary?.contentCategories)
+      ? summary.contentCategories.filter(
+          (category): category is ContentCategory =>
+            Object.values(ContentCategory).includes(
+              category as ContentCategory,
+            ),
+        )
+      : [];
+    const nextFlow: OrderFlowData = {
+      ...flow,
+      analysisId: analysis.id,
+      categories,
+      categoryIndex: 0,
+    };
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_HANDWRITING,
+      orderId,
+      undefined,
+      nextFlow,
+    );
+    return this.screen(
+      update,
+      '<b>Оформление · выбор почерка</b>\n\nВыбери готовый почерк. Индивидуальные профили появляются здесь только после завершения обработки.',
+      navigationKeyboard([
+        ...profiles.map((profile) => [
+          {
+            text: `${profile.ownerId === null ? '✍️' : '👤'} ${profile.name}`,
+            callback_data: `order:h:${profile.id}`,
+          },
+        ]),
+        [
+          {
+            text: '✖️ Отменить',
+            callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+          },
+        ],
+      ]),
+    );
+  }
+
+  private async chooseHandwriting(
+    update: ParsedBotUpdate,
+    user: User,
+    handwritingProfileId: string,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_HANDWRITING ||
+      session.orderId === null ||
+      this.orders === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const flow = this.orderFlowData(session.flowData);
+    if (
+      flow.tariffVersionId === undefined ||
+      flow.mediaTypeId === undefined ||
+      flow.analysisId === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.orders.selectPricingCatalog(
+      user,
+      session.orderId,
+      {
+        tariffVersionId: flow.tariffVersionId,
+        handwritingProfileId,
+        mediaTypeId: flow.mediaTypeId,
+      },
+      `tg:${update.updateId.toString()}:catalog`,
+    );
+    const nextFlow = { ...flow, handwritingProfileId };
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_TOOL,
+      session.orderId,
+      undefined,
+      nextFlow,
+    );
+    return this.showToolSelection(update, user, session.orderId, nextFlow);
+  }
+
+  private async showToolSelection(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+    flow: OrderFlowData,
+  ): Promise<BotResponse> {
+    const categories = flow.categories ?? [];
+    const index = flow.categoryIndex ?? 0;
+    if (index >= categories.length) {
+      return this.createQuoteResponse(update, user, orderId, flow);
+    }
+    const tools = (await this.catalogQuery?.listTools()) ?? [];
+    if (tools.length === 0) {
+      return this.screen(
+        update,
+        '<b>🖊 Инструменты пока недоступны</b>\n\nЗаказ сохранён, но в каталоге нет активных ручек или карандашей. Попробуйте позже.',
+        navigationKeyboard(),
+      );
+    }
+    const category = categories[index];
+    const labels: Record<ContentCategory, string> = {
+      MAIN_TEXT: 'Основной текст',
+      HEADINGS: 'Заголовки',
+      LABELS: 'Обозначения',
+      EMPHASIS: 'Выделения и подчёркивания',
+      DRAWINGS: 'Рисунки и чертежи',
+    };
+    return this.screen(
+      update,
+      `<b>Оформление · инструменты ${index + 1}/${categories.length}</b>\n\n<b>${labels[category!]}</b>\nВыбери доступный инструмент. Доплата применяется только к категориям, реально найденным в DOCX.`,
+      navigationKeyboard([
+        ...tools.map((tool) => [
+          {
+            text: tool.displayName,
+            callback_data: `order:tool:${tool.id}`,
+          },
+        ]),
+        [
+          {
+            text: '✖️ Отменить',
+            callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+          },
+        ],
+      ]),
+    );
+  }
+
+  private async chooseTool(
+    update: ParsedBotUpdate,
+    user: User,
+    toolId: string,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_TOOL ||
+      session.orderId === null ||
+      this.orders === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const flow = this.orderFlowData(session.flowData);
+    const index = flow.categoryIndex ?? 0;
+    const category = flow.categories?.[index];
+    if (flow.analysisId === undefined || category === undefined) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.orders.selectTool(
+      user,
+      session.orderId,
+      { analysisId: flow.analysisId, category, toolId },
+      `tg:${update.updateId.toString()}:tool:${category}`,
+    );
+    const nextFlow = { ...flow, categoryIndex: index + 1 };
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_TOOL,
+      session.orderId,
+      undefined,
+      nextFlow,
+    );
+    return this.showToolSelection(update, user, session.orderId, nextFlow);
+  }
+
+  private async createQuoteResponse(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+    flow: OrderFlowData,
+  ): Promise<BotResponse> {
+    if (this.pricingApplication === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const quote = await this.pricingApplication.createQuote(user, orderId);
+    const breakdown = this.record(quote.breakdown);
+    const lineItems = Array.isArray(breakdown?.lineItems)
+      ? breakdown.lineItems
+          .map((item) => this.record(item))
+          .filter((item): item is Record<string, unknown> => item !== null)
+      : [];
+    const lines = lineItems.map((item) => {
+      const label =
+        typeof item.explanation === 'string' ? item.explanation : 'Позиция';
+      const amount =
+        typeof item.amountAfterKgs === 'string' ? item.amountAfterKgs : '0.00';
+      return `• ${escapeHtml(label)}: ${formatKgs(amount)}`;
+    });
+    const nextFlow = { ...flow, quotePublicId: quote.publicId };
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_QUOTE_CONFIRMATION,
+      orderId,
+      undefined,
+      nextFlow,
+    );
+    return this.screen(
+      update,
+      [
+        '<b>🧾 Твой заказ</b>',
+        '',
+        ...lines,
+        '',
+        `<b>Итого: ${formatKgs(quote.totalKgs)}</b>`,
+        `Расчёт действует до ${formatBishkekDate(quote.expiresAt)}. После подтверждения параметры фиксируются.`,
+      ].join('\n'),
+      navigationKeyboard([
+        [
+          {
+            text: '✅ Подтвердить заказ',
+            callback_data: BOT_CALLBACKS.ORDER_QUOTE_CONFIRM,
+          },
+        ],
+        [
+          {
+            text: '✖️ Отменить',
+            callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+          },
+        ],
+      ]),
+    );
+  }
+
+  private async confirmQuote(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    const flow = this.orderFlowData(session?.flowData);
+    if (
+      session?.state !== BotSessionState.AWAITING_QUOTE_CONFIRMATION ||
+      session.orderId === null ||
+      flow.quotePublicId === undefined ||
+      this.invoices === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const invoice = await this.invoices.acceptQuote(user, flow.quotePublicId);
+    const nextFlow = { ...flow, invoicePublicId: invoice.publicId };
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_PAYMENT_METHOD,
+      session.orderId,
+      undefined,
+      nextFlow,
+    );
+    return this.screen(
+      update,
+      `<b>💳 Оплата заказа</b>\n\nСумма: <b>${formatKgs(invoice.amountKgs)}</b>\nНомер счёта: <code>${escapeHtml(invoice.publicId)}</code>\n\nВыбери способ оплаты. Бот покажет только метод, который настроен владельцем сервиса.`,
+      navigationKeyboard([
+        [
+          {
+            text: '💳 Банковская карта',
+            callback_data: BOT_CALLBACKS.ORDER_PAYMENT_BANK,
+          },
+        ],
+        [
+          {
+            text: '₮ USDT TRC20',
+            callback_data: BOT_CALLBACKS.ORDER_PAYMENT_USDT,
+          },
+        ],
+      ]),
+    );
+  }
+
+  private async choosePaymentMethod(
+    update: ParsedBotUpdate,
+    user: User,
+    method: PaymentMethod,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    const flow = this.orderFlowData(session?.flowData);
+    if (
+      session?.state !== BotSessionState.AWAITING_PAYMENT_METHOD ||
+      session.orderId === null ||
+      flow.invoicePublicId === undefined ||
+      this.invoices === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const invoice = await this.invoices.issueInvoice(
+      user,
+      flow.invoicePublicId,
+      method,
+    );
+    const details = this.record(invoice.paymentDetailsSnapshot);
+    const order = await this.prisma.order.findFirst({
+      where: { id: session.orderId, userId: user.id },
+      select: { publicId: true },
+    });
+    if (order === null) throw new ForbiddenException();
+    const nextFlow = { ...flow, paymentMethod: method };
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_PAYMENT_EVIDENCE,
+      session.orderId,
+      undefined,
+      nextFlow,
+    );
+    if (method === PaymentMethod.BANK_CARD) {
+      const cardNumber =
+        typeof details?.cardNumber === 'string' ? details.cardNumber : '';
+      const recipient =
+        typeof details?.recipient === 'string' ? details.recipient : null;
+      return this.screen(
+        update,
+        [
+          '<b>💳 Оплата по карте</b>',
+          '',
+          `Сумма: <b>${formatKgs(invoice.amountKgs)}</b>`,
+          `Карта: <code>${escapeHtml(cardNumber)}</code>`,
+          ...(recipient === null
+            ? []
+            : [`Получатель: ${escapeHtml(recipient)}`]),
+          `Заказ: <code>${escapeHtml(order.publicId)}</code>`,
+          `Счёт: <code>${escapeHtml(invoice.publicId)}</code>`,
+          '',
+          `В комментарии к переводу укажи сумму, номер заказа и Telegram username: ${user.username === null ? 'username не указан — используй номер заказа' : `@${escapeHtml(user.username)}`}.`,
+          '',
+          `Оплати до ${invoice.expiresAt === null ? 'истечения счёта' : formatBishkekDate(invoice.expiresAt)} и отправь сюда PDF-чек. Отправка чека не означает подтверждение оплаты — его проверит администратор.`,
+        ].join('\n'),
+        {
+          inline_keyboard: [
+            ...(cardNumber === ''
+              ? []
+              : [[copyButton('📋 Скопировать номер карты', cardNumber)]]),
+            ...navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS).inline_keyboard,
+          ],
+        },
+      );
+    }
+    const wallet =
+      typeof details?.walletAddress === 'string' ? details.walletAddress : '';
+    return this.screen(
+      update,
+      [
+        '<b>₮ Оплата USDT</b>',
+        '',
+        `Сумма: <b>${invoice.amountUsdt?.toFixed(6) ?? '—'} USDT</b>`,
+        `Эквивалент: ${formatKgs(invoice.amountKgs)}`,
+        `Курс: ${invoice.exchangeRate?.toFixed(8) ?? '—'} KGS/USDT`,
+        'Сеть: <b>TRC20</b>',
+        `Кошелёк: <code>${escapeHtml(wallet)}</code>`,
+        '',
+        `Отправь хеш транзакции одним сообщением до ${invoice.expiresAt === null ? 'истечения счёта' : formatBishkekDate(invoice.expiresAt)}.`,
+      ].join('\n'),
+      {
+        inline_keyboard: [
+          ...(wallet === ''
+            ? []
+            : [[copyButton('📋 Скопировать кошелёк', wallet)]]),
+          ...navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS).inline_keyboard,
+        ],
+      },
+    );
+  }
+
+  private async submitPaymentReceipt(
+    update: ParsedBotUpdate,
+    user: User,
+    session: NonNullable<Awaited<ReturnType<BotService['getSession']>>>,
+  ): Promise<BotResponse> {
+    const flow = this.orderFlowData(session.flowData);
+    if (
+      flow.paymentMethod !== PaymentMethod.BANK_CARD ||
+      flow.invoicePublicId === undefined ||
+      this.payments === undefined ||
+      this.telegramFiles === undefined ||
+      update.action.kind !== 'document'
+    ) {
+      return this.reply(
+        update,
+        flow.paymentMethod === PaymentMethod.USDT_TRC20
+          ? 'Для USDT отправь хеш транзакции текстом.'
+          : BOT_MESSAGES.UNKNOWN,
+      );
+    }
+    if (!update.action.fileName.toLowerCase().endsWith('.pdf')) {
+      return this.reply(update, 'Чек принимается только в формате PDF.');
+    }
+    const stream = await this.telegramFiles.download(update.action.fileId);
+    await this.payments.submitBankReceipt(user, flow.invoicePublicId, {
+      originalName: update.action.fileName,
+      declaredMimeType: update.action.mimeType,
+      declaredSize: update.action.fileSize,
+      stream,
+    });
+    await this.clearSession(user.id);
+    return this.screen(
+      update,
+      '<b>✅ Чек получен</b>\n\nОплата ожидает ручной проверки администратора. Мы сообщим результат отдельно. Повторно отправлять чек не нужно.',
+      navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS),
+    );
+  }
+
   private async handleDocument(
     update: ParsedBotUpdate,
     user: User,
   ): Promise<BotResponse> {
     const session = await this.getSession(user.id);
+    if (
+      session?.state === BotSessionState.AWAITING_PAYMENT_EVIDENCE &&
+      session.orderId !== null &&
+      update.action.kind === 'document'
+    ) {
+      return this.submitPaymentReceipt(update, user, session);
+    }
     if (
       session?.state !== BotSessionState.AWAITING_DOCUMENT ||
       session.orderId === null ||
@@ -3142,11 +4127,13 @@ export class BotService {
         user.id,
         BotSessionState.AWAITING_DOCUMENT,
         session.orderId,
+        undefined,
+        this.orderFlowData(session.flowData),
       );
     }
     return this.screen(
       update,
-      `<b>Оформление · шаг 5 из 5</b>\n\n${BOT_MESSAGES.ORDER_ANALYZING}`,
+      `<b>Оформление · анализ документа</b>\n\n${BOT_MESSAGES.ORDER_ANALYZING}`,
       navigationKeyboard([
         [
           {
@@ -3202,16 +4189,69 @@ export class BotService {
       );
     }
     if (summary.analysisStatus === 'COMPLETED') {
-      const text = `Заказ ${summary.publicId}: ${summary.pageCount ?? 0} стр., файл ${summary.fileName ?? 'DOCX'}. Цена ещё не рассчитана.`;
+      const analysis = await this.prisma.documentAnalysis.findFirst({
+        where: {
+          orderId,
+          status: 'COMPLETED',
+          orderFile: { isCurrent: true },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { contentSummary: true, paperSizes: true, warnings: true },
+      });
+      const content = this.record(analysis?.contentSummary);
+      const paperSizes = Array.isArray(analysis?.paperSizes)
+        ? analysis.paperSizes
+            .map((paper) => this.record(paper)?.name)
+            .filter((name): name is string => typeof name === 'string')
+        : [];
+      const warnings = Array.isArray(analysis?.warnings)
+        ? analysis.warnings.filter(
+            (warning): warning is string => typeof warning === 'string',
+          )
+        : [];
+      const text = [
+        '<b>📄 Анализ документа</b>',
+        '',
+        `Файл: ${escapeHtml(summary.fileName ?? 'DOCX')}`,
+        `Страниц: ${summary.pageCount ?? 0}`,
+        `Формат: ${escapeHtml([...new Set(paperSizes)].join(', ') || 'не определён')}`,
+        `Рисунков: ${typeof content?.embeddedImages === 'number' ? content.embeddedImages : 0}`,
+        `Жирный текст: ${content?.bold === true ? 'есть' : 'нет'}`,
+        `Цветной текст: ${typeof content?.textColors === 'number' && content.textColors > 0 ? 'есть' : 'нет'}`,
+        `Подчёркивание: ${content?.underline === true ? 'есть' : 'нет'}`,
+        `Заголовки: ${typeof content?.headings === 'number' && content.headings > 0 ? 'есть' : 'нет'}`,
+      ].join('\n');
+      if (warnings.length > 0) {
+        return this.screen(
+          update,
+          `${text}\n\n<b>⚠️ Нужно исправить документ</b>\nАнализ обнаружил неподдерживаемое оформление: ${warnings.map(escapeHtml).join(', ')}. Удали отслеживаемые изменения или другие проблемные элементы и отправь исправленный DOCX.`,
+          navigationKeyboard([
+            [
+              {
+                text: '📎 Загрузить другой DOCX',
+                callback_data: BOT_CALLBACKS.ORDER_REPLACE_DOCUMENT,
+              },
+            ],
+            [
+              {
+                text: '✖️ Отменить',
+                callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+              },
+            ],
+          ]),
+        );
+      }
       if (summary.hasA3 && !summary.a3Accepted) {
         await this.setSession(
           user.id,
           BotSessionState.AWAITING_A3_CONFIRMATION,
           orderId,
+          undefined,
+          this.orderFlowData(session?.flowData),
         );
         return this.screen(
           update,
-          `<b>🧾 Проверка документа</b>\n\n${escapeHtml(text)}\n${BOT_MESSAGES.ORDER_A3_WARNING}`,
+          `${text}\n\n⚠️ ${BOT_MESSAGES.ORDER_A3_WARNING}`,
           navigationKeyboard([
             [
               {
@@ -3219,14 +4259,23 @@ export class BotService {
                 callback_data: BOT_CALLBACKS.ORDER_A3_ACCEPT,
               },
             ],
+            [
+              {
+                text: '📎 Изменить документ',
+                callback_data: BOT_CALLBACKS.ORDER_REPLACE_DOCUMENT,
+              },
+            ],
           ]),
         );
       }
-      return this.screen(
+      const flow = this.orderFlowData(session?.flowData);
+      const selection = await this.showHandwritingSelection(
         update,
-        `<b>🧾 Документ проанализирован</b>\n\n${escapeHtml(text)}\n\nСледующие настройки и точная цена появятся только при наличии полного опубликованного прайса.`,
-        navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS),
+        user,
+        orderId,
+        flow,
       );
+      return { ...selection, text: `${text}\n\n${selection.text ?? ''}` };
     }
     return this.reply(update, BOT_MESSAGES.ORDER_DOCUMENT);
   }
@@ -3257,10 +4306,41 @@ export class BotService {
     );
     await this.setSession(
       user.id,
-      BotSessionState.AWAITING_DOCUMENT,
+      BotSessionState.AWAITING_HANDWRITING,
       session.orderId,
+      undefined,
+      this.orderFlowData(session.flowData),
     );
     return this.showOrderStatus(update, user);
+  }
+
+  private async replaceDocument(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (session?.orderId === null || session?.orderId === undefined) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_DOCUMENT,
+      session.orderId,
+      undefined,
+      this.orderFlowData(session.flowData),
+    );
+    return this.screen(
+      update,
+      `<b>Замена документа</b>\n\n${BOT_MESSAGES.ORDER_DOCUMENT}\n\nНовый файл заменит текущий DOCX и будет проанализирован заново.`,
+      navigationKeyboard([
+        [
+          {
+            text: '✖️ Отменить заказ',
+            callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+          },
+        ],
+      ]),
+    );
   }
 
   private async handleCancel(
@@ -3282,6 +4362,7 @@ export class BotService {
         BotSessionState.AWAITING_CANCEL_CONFIRMATION,
         order.id,
         current?.state ?? BotSessionState.AWAITING_DOCUMENT,
+        this.orderFlowData(current?.flowData),
       );
       return this.screen(
         update,
@@ -3382,6 +4463,7 @@ export class BotService {
     state: BotSessionState,
     orderId: string,
     returnState?: BotSessionState,
+    flowData?: OrderFlowData,
   ): Promise<void> {
     await this.prisma.botSession.upsert({
       where: { userId },
@@ -3390,13 +4472,20 @@ export class BotService {
         state,
         orderId,
         returnState: returnState ?? null,
+        flowData:
+          flowData === undefined
+            ? Prisma.JsonNull
+            : (flowData as Prisma.InputJsonValue),
         expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
       },
       update: {
         state,
         orderId,
         returnState: returnState ?? null,
-        flowData: Prisma.JsonNull,
+        flowData:
+          flowData === undefined
+            ? Prisma.JsonNull
+            : (flowData as Prisma.InputJsonValue),
         expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
         version: { increment: 1 },
       },
@@ -3414,6 +4503,8 @@ export class BotService {
       userId,
       session.returnState ?? BotSessionState.AWAITING_DOCUMENT,
       session.orderId,
+      undefined,
+      this.orderFlowData(session.flowData),
     );
   }
 
@@ -3499,6 +4590,46 @@ export class BotService {
       : null;
   }
 
+  private orderFlowData(value: unknown): OrderFlowData {
+    const data = this.record(value);
+    if (data === null) return {};
+    const categories = Array.isArray(data.categories)
+      ? data.categories.filter((category): category is ContentCategory =>
+          Object.values(ContentCategory).includes(category as ContentCategory),
+        )
+      : undefined;
+    return {
+      ...(typeof data.tariffVersionId === 'string'
+        ? { tariffVersionId: data.tariffVersionId }
+        : {}),
+      ...(typeof data.mediaTypeId === 'string'
+        ? { mediaTypeId: data.mediaTypeId }
+        : {}),
+      ...(typeof data.handwritingProfileId === 'string'
+        ? { handwritingProfileId: data.handwritingProfileId }
+        : {}),
+      ...(typeof data.analysisId === 'string'
+        ? { analysisId: data.analysisId }
+        : {}),
+      ...(categories === undefined ? {} : { categories }),
+      ...(typeof data.categoryIndex === 'number' &&
+      Number.isSafeInteger(data.categoryIndex)
+        ? { categoryIndex: data.categoryIndex }
+        : {}),
+      ...(typeof data.quotePublicId === 'string'
+        ? { quotePublicId: data.quotePublicId }
+        : {}),
+      ...(typeof data.invoicePublicId === 'string'
+        ? { invoicePublicId: data.invoicePublicId }
+        : {}),
+      ...(Object.values(PaymentMethod).includes(
+        data.paymentMethod as PaymentMethod,
+      )
+        ? { paymentMethod: data.paymentMethod as PaymentMethod }
+        : {}),
+    };
+  }
+
   private pricingContains(rules: unknown, tariffVersionId: string): boolean {
     const value = this.record(rules);
     const prices = this.record(value?.tariffPricesByVersion);
@@ -3573,6 +4704,11 @@ export class BotService {
       errorCode = 'BOT_ACCESS_DENIED';
       title = 'Недостаточно прав';
       description = 'Запрошенное действие недоступно.';
+    } else if (error instanceof ServiceUnavailableException) {
+      errorCode = 'BOT_FEATURE_UNAVAILABLE';
+      title = 'Функция пока недоступна';
+      description =
+        'Этот способ оплаты или действие ещё не настроено владельцем сервиса. Выберите другой доступный вариант или обратитесь в поддержку.';
     } else {
       return null;
     }
@@ -3618,17 +4754,13 @@ export class BotService {
   private urgencyResponse(update: ParsedBotUpdate): BotResponse {
     return this.screen(
       update,
-      `<b>Оформление · шаг 2 из 5</b>\n\n${BOT_MESSAGES.ORDER_URGENCY}`,
+      `<b>Оформление · шаг 3</b>\n\n${BOT_MESSAGES.ORDER_URGENCY}`,
       navigationKeyboard(
         [
           [
             {
-              text: 'Обычная',
+              text: 'Продолжить с обычным сроком',
               callback_data: BOT_CALLBACKS.ORDER_URGENCY_STANDARD,
-            },
-            {
-              text: 'Срочная',
-              callback_data: BOT_CALLBACKS.ORDER_URGENCY_EXPRESS,
             },
           ],
           [
@@ -3646,7 +4778,7 @@ export class BotService {
   private mediaResponse(update: ParsedBotUpdate): BotResponse {
     return this.screen(
       update,
-      `<b>Оформление · шаг 3 из 5</b>\n\n${BOT_MESSAGES.ORDER_MEDIA}\n\nТетрадь клиента требует отдельного согласования передачи.`,
+      `<b>Оформление · шаг 4</b>\n\n${BOT_MESSAGES.ORDER_MEDIA}\n\nТетрадь клиента требует отдельного согласования передачи.`,
       navigationKeyboard(
         [
           [

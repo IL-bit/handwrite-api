@@ -79,6 +79,67 @@ describe('BotService', () => {
     expect(users.upsertTelegramUser).toHaveBeenCalledWith(
       expect.objectContaining({ telegramId: BigInt(TELEGRAM_ID) }),
     );
+    expect(JSON.stringify(response?.keyboard)).toContain('menu:handwritings');
+    expect(JSON.stringify(response?.keyboard)).toContain('menu:faq');
+    expect(JSON.stringify(response?.keyboard)).toContain('menu:support');
+  });
+
+  it('shows concise FAQ without exposing unsupported actions', async () => {
+    const { service } = createService(UserRole.CLIENT);
+
+    const response = await service.process(
+      callbackUpdate(9, BOT_CALLBACKS.FAQ),
+    );
+
+    expect(response?.text).toContain('Частые вопросы');
+    expect(response?.text).toContain('DOCX');
+    expect(JSON.stringify(response?.keyboard)).toContain(BOT_CALLBACKS.SUPPORT);
+  });
+
+  it('does not start an order when no published tariff is available', async () => {
+    const prisma = {
+      processedTelegramUpdate: {
+        create: jest.fn().mockResolvedValue({}),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      botSession: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const user = {
+      id: 'client-user',
+      telegramId: BigInt(TELEGRAM_ID),
+      role: UserRole.CLIENT,
+      isBlocked: false,
+    };
+    const orders = {
+      createOrGetDraft: jest.fn().mockResolvedValue({ id: 'order-id' }),
+      getSummary: jest.fn().mockResolvedValue({ status: 'CREATED' }),
+    };
+    const catalogQuery = {
+      listPublishedTariffs: jest.fn().mockResolvedValue([]),
+    };
+    const service = new BotService(
+      prisma as never,
+      { upsertTelegramUser: jest.fn().mockResolvedValue(user) } as never,
+      { canActivate: jest.fn().mockResolvedValue(false) } as never,
+      { warn: jest.fn() } as never,
+      orders as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      catalogQuery as never,
+    );
+
+    const response = await service.process(
+      callbackUpdate(10, BOT_CALLBACKS.NEW_ORDER),
+    );
+
+    expect(response?.text).toContain('нет опубликованных тарифов');
+    expect(response?.text).not.toContain('оплат');
   });
 
   it('adds the admin entry point only for a server-side admin role', async () => {
@@ -108,6 +169,17 @@ describe('BotService', () => {
     expect(allowedResponse?.text).toBe(BOT_MESSAGES.ADMIN);
     expect(denied.adminGuard.canActivate).toHaveBeenCalledTimes(1);
     expect(allowed.adminGuard.canActivate).toHaveBeenCalledTimes(1);
+  });
+
+  it('protects dynamic payment review callbacks with the admin guard', async () => {
+    const { service, adminGuard } = createService(UserRole.CLIENT, false);
+
+    const response = await service.process(
+      callbackUpdate(11, 'admin:pay:view:attempt-id'),
+    );
+
+    expect(response?.callbackAnswer).toBe(BOT_MESSAGES.ADMIN_DENIED);
+    expect(adminGuard.canActivate).toHaveBeenCalledWith(BigInt(TELEGRAM_ID));
   });
 
   it('rejects unknown or modified callbacks without invoking admin logic', async () => {

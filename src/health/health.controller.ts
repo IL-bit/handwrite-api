@@ -6,7 +6,7 @@ import {
   type StoragePort,
 } from '../modules/storage/storage.port.js';
 
-export const REQUIRED_MIGRATION = '20261112120000_bot_ui_navigation';
+export const REQUIRED_MIGRATION = '20261112180000_bot_checkout_flow';
 
 interface ReadinessResponse {
   status: 'ok' | 'error';

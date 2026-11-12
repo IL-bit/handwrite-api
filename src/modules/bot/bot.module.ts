@@ -14,6 +14,8 @@ import { CompilerModule } from '../compiler/compiler.module.js';
 import { ProductionModule } from '../production/production.module.js';
 import { ArchiveModule } from '../archive/archive.module.js';
 import { DeliveryModule } from '../delivery/delivery.module.js';
+import { InvoicesModule } from '../invoices/invoices.module.js';
+import { PaymentsModule } from '../payments/payments.module.js';
 
 @Module({
   imports: [
@@ -27,6 +29,8 @@ import { DeliveryModule } from '../delivery/delivery.module.js';
     ProductionModule,
     ArchiveModule,
     DeliveryModule,
+    InvoicesModule,
+    PaymentsModule,
   ],
   controllers: [BotController],
   providers: [
