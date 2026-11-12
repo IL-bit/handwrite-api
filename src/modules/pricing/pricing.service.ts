@@ -7,6 +7,7 @@ import type {
   PricingResult,
   PricingRules,
 } from './pricing.types.js';
+import { CUSTOM_HANDWRITING_PRICING_KEY } from '../catalog/system-handwriting.js';
 
 const ZERO = new Prisma.Decimal(0);
 
@@ -206,7 +207,10 @@ export class PricingService {
     if (rules.handwritingCoefficients !== undefined) {
       const coefficient = requiredRule(
         rules.handwritingCoefficients,
-        input.handwritingProfileId,
+        rules.handwritingCoefficients[input.handwritingProfileId] ===
+          undefined && input.isCustomHandwriting
+          ? CUSTOM_HANDWRITING_PRICING_KEY
+          : input.handwritingProfileId,
         'handwriting coefficient',
       );
       const before = running;
@@ -231,7 +235,10 @@ export class PricingService {
     ) {
       const setup = requiredRule(
         rules.customHandwritingSetupPrices,
-        input.handwritingProfileId,
+        rules.customHandwritingSetupPrices[input.handwritingProfileId] ===
+          undefined
+          ? CUSTOM_HANDWRITING_PRICING_KEY
+          : input.handwritingProfileId,
         'custom handwriting setup',
       );
       running = running.plus(setup);

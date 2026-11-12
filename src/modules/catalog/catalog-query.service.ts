@@ -3,6 +3,7 @@ import type { User } from '../../generated/prisma/client.js';
 import {
   ContentCategory,
   HandwritingAssetStatus,
+  HandwritingPreparationStatus,
   HandwritingProfileStatus,
   HandwritingProfileType,
   PricingConfigurationStatus,
@@ -12,6 +13,7 @@ import {
   SYSTEM_HANDWRITING_CODES,
   SYSTEM_HANDWRITING_PROFILES,
 } from './system-handwriting.js';
+import { CUSTOM_HANDWRITING_PRICING_KEY } from './system-handwriting.js';
 
 export interface TariffVersionAvailability {
   tariffActive: boolean;
@@ -235,6 +237,9 @@ export class CatalogQueryService {
           ownerId: user.id,
           status: HandwritingProfileStatus.ACTIVE,
           assets: { some: { status: HandwritingAssetStatus.ACTIVE } },
+          preparation: {
+            is: { status: HandwritingPreparationStatus.COMPLETED },
+          },
         },
         orderBy: { name: 'asc' },
       }),
@@ -277,9 +282,16 @@ export class CatalogQueryService {
     ]);
     return profiles.filter(
       (profile) =>
-        pricing.handwritingCoefficients.has(profile.id) &&
+        (pricing.handwritingCoefficients.has(profile.id) ||
+          (profile.type === HandwritingProfileType.CUSTOM &&
+            pricing.handwritingCoefficients.has(
+              CUSTOM_HANDWRITING_PRICING_KEY,
+            ))) &&
         (profile.type !== HandwritingProfileType.CUSTOM ||
-          pricing.customHandwritingSetupPrices.has(profile.id)),
+          pricing.customHandwritingSetupPrices.has(profile.id) ||
+          pricing.customHandwritingSetupPrices.has(
+            CUSTOM_HANDWRITING_PRICING_KEY,
+          )),
     );
   }
 

@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { Prisma, type User } from '../../generated/prisma/client.js';
 import {
+  HandwritingAssetStatus,
   HandwritingProfileStatus,
   HandwritingProfileType,
   UserRole,
@@ -328,14 +329,11 @@ export class CatalogAdminService {
   async createPresetHandwriting(
     actor: User,
     name: string,
-    formatVersion: number,
     previewStorageKey?: string,
   ) {
     this.assertAdmin(actor);
     this.assertText(name, 'name', 100);
-    if (!Number.isSafeInteger(formatVersion) || formatVersion < 1) {
-      throw new BadRequestException('formatVersion is invalid');
-    }
+    const formatVersion = 1;
     return this.prisma.$transaction(async (transaction) => {
       const profile = await transaction.handwritingProfile.create({
         data: {
@@ -365,6 +363,20 @@ export class CatalogAdminService {
   ) {
     this.assertAdmin(actor);
     await this.prisma.$transaction(async (transaction) => {
+      if (
+        status === HandwritingProfileStatus.ACTIVE &&
+        (await transaction.handwritingAsset.count({
+          where: {
+            profileId,
+            status: HandwritingAssetStatus.ACTIVE,
+            profile: { formatVersion: { equals: 1 } },
+          },
+        })) !== 1
+      ) {
+        throw new ConflictException(
+          'A compatible active handwriting asset is required',
+        );
+      }
       const updated = await transaction.handwritingProfile.updateMany({
         where: { id: profileId },
         data: { status },

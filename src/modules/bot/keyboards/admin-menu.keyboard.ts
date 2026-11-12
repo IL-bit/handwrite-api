@@ -14,6 +14,12 @@ export function createAdminMenu(): BotInlineKeyboard {
       [{ text: '🧰 Каталог', callback_data: BOT_CALLBACKS.ADMIN_CATALOG }],
       [
         {
+          text: '🩺 Проверить готовность каталога',
+          callback_data: BOT_CALLBACKS.ADMIN_CATALOG_READINESS,
+        },
+      ],
+      [
+        {
           text: '🖨 Производство',
           callback_data: BOT_CALLBACKS.ADMIN_PRODUCTION,
         },

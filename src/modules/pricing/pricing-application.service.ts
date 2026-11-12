@@ -10,6 +10,7 @@ import {
   DocumentAnalysisStatus,
   DrawingAssessmentStatus,
   HandwritingAssetStatus,
+  HandwritingPreparationStatus,
   HandwritingProfileStatus,
   HandwritingProfileType,
   OrderActorKind,
@@ -67,6 +68,7 @@ export class PricingApplicationService {
         tariffVersion: { include: { tariff: true } },
         handwritingProfile: {
           include: {
+            preparation: { select: { status: true } },
             assets: {
               where: { status: HandwritingAssetStatus.ACTIVE },
               select: { id: true },
@@ -137,7 +139,9 @@ export class PricingApplicationService {
       handwriting.status !== HandwritingProfileStatus.ACTIVE ||
       handwriting.assets.length === 0 ||
       (handwriting.type === HandwritingProfileType.CUSTOM &&
-        handwriting.ownerId !== user.id) ||
+        (handwriting.ownerId !== user.id ||
+          handwriting.preparation?.status !==
+            HandwritingPreparationStatus.COMPLETED)) ||
       (handwriting.type === HandwritingProfileType.PRESET &&
         handwriting.ownerId !== null)
     ) {

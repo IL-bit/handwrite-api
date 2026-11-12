@@ -9,6 +9,7 @@ Owner/legal retention decisions are not approved; therefore automatic deletion i
 | receipt/TXID              | private S3 + PostgreSQL; admin            | receipt upload disabled                      | MISSING            |
 | quote/invoice/payment     | PostgreSQL; admin/user ownership          | immutable financial history                  | legal term MISSING |
 | handwriting assets        | PostgreSQL/private artifacts; owner/admin | independent from order deletion              | MISSING            |
+| custom handwriting upload | private object storage; owner pipeline    | deleted after processing success or failure  | IMPLEMENTED        |
 | SVG/NC/compiler artifacts | private S3 + PostgreSQL; authorized flows | no approved long-term term                   | MISSING            |
 | ZIP archive               | private S3; admin                         | delete 48h after explicit first confirmation | READY              |
 | delivery location/message | PostgreSQL; owner/admin                   | no approved anonymization job                | MISSING            |

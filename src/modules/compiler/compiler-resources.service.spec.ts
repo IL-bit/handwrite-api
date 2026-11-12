@@ -1,7 +1,19 @@
 import { jest } from '@jest/globals';
 import { CompilerResourcesService } from './compiler-resources.service.js';
+import { sha256, stableJson } from './compiler-configuration.js';
+import { createSystemHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
 
 describe('CompilerResourcesService', () => {
+  it('uses different release geometry for Inter and Montserrat', () => {
+    const inter = createSystemHandwritingAsset('INTER');
+    const montserrat = createSystemHandwritingAsset('MONTSERRAT');
+
+    expect(sha256(stableJson(inter))).not.toBe(sha256(stableJson(montserrat)));
+    expect(inter.glyphs.map(({ unicodeSequence }) => unicodeSequence)).toEqual(
+      montserrat.glyphs.map(({ unicodeSequence }) => unicodeSequence),
+    );
+  });
+
   it('bootstraps Inter and Montserrat once and keeps their active assets', async () => {
     const upsert = jest
       .fn()

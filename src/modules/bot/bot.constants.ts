@@ -21,6 +21,7 @@ export const BOT_CALLBACKS = {
   ADMIN_SYSTEM: 'admin:system',
   ADMIN_TARIFFS: 'admin:tariffs',
   ADMIN_TARIFF_CREATE: 'admin:tariff:new',
+  ADMIN_CATALOG_READINESS: 'admin:catalog:readiness',
   ADMIN_PRICING_DRAFT: 'admin:pricing:draft',
   ADMIN_PRICING_TARIFFS: 'admin:pricing:tariffs',
   ADMIN_PRICING_VALIDITY: 'admin:pricing:validity',
@@ -42,6 +43,8 @@ export const BOT_CALLBACKS = {
   ORDER_BACK_DEADLINE: 'order:back:deadline',
   ORDER_BACK_URGENCY: 'order:back:urgency',
   ORDER_BACK_MEDIA: 'order:back:media',
+  HANDWRITING_CREATE: 'handwriting:create',
+  HANDWRITING_TEMPLATE: 'handwriting:template',
 } as const;
 
 export const BOT_MESSAGES = {

@@ -1,0 +1,655 @@
+import { createHash } from 'node:crypto';
+import {
+  Injectable,
+  OnApplicationBootstrap,
+  OnApplicationShutdown,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import type { Prisma } from '../../generated/prisma/client.js';
+import {
+  CatalogIssueSeverity,
+  CatalogIssueStatus,
+  ContentCategory,
+  HandwritingAssetStatus,
+  HandwritingProfileStatus,
+  HandwritingProfileType,
+  PricingConfigurationStatus,
+  UserRole,
+} from '../../generated/prisma/enums.js';
+import type { EnvironmentVariables } from '../../config/app.config.js';
+import { PrismaService } from '../../database/prisma.service.js';
+import { validatePricingRules } from '../pricing/pricing-rules.js';
+import type { PricingRules } from '../pricing/pricing.types.js';
+import { sha256, stableJson } from '../compiler/compiler-configuration.js';
+import { createSystemHandwritingAsset } from '../compiler/handwriting/prototype-handwriting.asset.js';
+import { SYSTEM_HANDWRITING_PROFILES } from './system-handwriting.js';
+
+export interface CatalogReadinessIssue {
+  code: string;
+  severity: CatalogIssueSeverity;
+  title: string;
+  explanation: string;
+  affectedClientFlow: string;
+  repairAction: string;
+  repairLabel: string;
+  entityId?: string;
+  detectedAt: Date;
+  fingerprint: string;
+}
+
+export interface CatalogReadinessReport {
+  ready: boolean;
+  checkedAt: Date;
+  issues: CatalogReadinessIssue[];
+}
+
+type IssueInput = Omit<CatalogReadinessIssue, 'detectedAt' | 'fingerprint'>;
+
+@Injectable()
+export class CatalogReadinessService
+  implements OnApplicationBootstrap, OnApplicationShutdown
+{
+  private timer?: NodeJS.Timeout;
+  private startupTimer?: NodeJS.Timeout;
+  private readonly adminTelegramId?: string;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    config: ConfigService<EnvironmentVariables, true>,
+  ) {
+    this.adminTelegramId = config.get('TELEGRAM_ADMIN_ID', { infer: true });
+  }
+
+  onApplicationBootstrap(): void {
+    this.timer = setInterval(
+      () => void this.reconcile().catch(() => undefined),
+      15 * 60 * 1_000,
+    );
+    this.timer.unref();
+    this.startupTimer = setTimeout(
+      () => void this.reconcile().catch(() => undefined),
+      5_000,
+    );
+    this.startupTimer.unref();
+  }
+
+  onApplicationShutdown(): void {
+    if (this.timer !== undefined) clearInterval(this.timer);
+    if (this.startupTimer !== undefined) clearTimeout(this.startupTimer);
+  }
+
+  async check(at = new Date()): Promise<CatalogReadinessReport> {
+    const [published, tariffs, tools, media, profiles] = await Promise.all([
+      this.prisma.pricingConfigurationVersion.findFirst({
+        where: { status: PricingConfigurationStatus.PUBLISHED },
+        orderBy: { version: 'desc' },
+      }),
+      this.prisma.tariff.findMany({
+        include: { versions: { orderBy: { version: 'desc' } } },
+      }),
+      this.prisma.tool.findMany(),
+      this.prisma.mediaType.findMany(),
+      this.prisma.handwritingProfile.findMany({
+        where: {
+          OR: [
+            {
+              type: HandwritingProfileType.PRESET,
+              systemCode: {
+                in: SYSTEM_HANDWRITING_PROFILES.map(({ code }) => code),
+              },
+            },
+            { type: HandwritingProfileType.CUSTOM },
+          ],
+        },
+        include: {
+          assets: {
+            where: { status: HandwritingAssetStatus.ACTIVE },
+            orderBy: { version: 'desc' },
+          },
+        },
+      }),
+    ]);
+    const issues: CatalogReadinessIssue[] = [];
+    const add = (input: IssueInput) => issues.push(this.issue(input, at));
+    let rules: PricingRules | null = null;
+    if (published === null) {
+      add({
+        code: 'PUBLISHED_PRICING_MISSING',
+        severity: CatalogIssueSeverity.BLOCKING,
+        title: 'Нет опубликованного прайса',
+        explanation:
+          'Клиентский расчёт нельзя выполнить без целиком опубликованного набора правил.',
+        affectedClientFlow: 'Расчёт и оформление заказа',
+        repairAction: 'admin:pricing:draft',
+        repairLabel: '👁 Проверить и опубликовать прайс',
+      });
+    } else {
+      try {
+        rules = validatePricingRules(published.rules);
+      } catch {
+        add({
+          code: 'PUBLISHED_PRICING_INVALID',
+          severity: CatalogIssueSeverity.BLOCKING,
+          title: 'Опубликованный прайс повреждён',
+          explanation:
+            'Набор правил не соответствует поддерживаемой схеме расчёта.',
+          affectedClientFlow: 'Расчёт заказа',
+          repairAction: 'admin:pricing:draft',
+          repairLabel: '👁 Проверить изменения прайса',
+          entityId: published.id,
+        });
+      }
+    }
+
+    const activeTariffs = tariffs.filter((tariff) => tariff.isActive);
+    if (tariffs.length === 0) {
+      add({
+        code: 'TARIFF_MISSING',
+        severity: CatalogIssueSeverity.BLOCKING,
+        title: 'Нет тарифа',
+        explanation: 'Клиенту нечего выбрать для стандартного заказа.',
+        affectedClientFlow: 'Начало заказа',
+        repairAction: 'admin:tariff:new',
+        repairLabel: '➕ Создать тариф',
+      });
+    } else if (activeTariffs.length === 0) {
+      add({
+        code: 'ACTIVE_TARIFF_MISSING',
+        severity: CatalogIssueSeverity.BLOCKING,
+        title: 'Все тарифы выключены',
+        explanation: 'Ни один тариф не разрешён для новых заказов.',
+        affectedClientFlow: 'Начало заказа',
+        repairAction: 'admin:tariffs',
+        repairLabel: '✅ Активировать тариф',
+      });
+    }
+    for (const tariff of activeTariffs) {
+      const current = tariff.versions.find(
+        (version) =>
+          version.validFrom <= at &&
+          (version.validTo === null || version.validTo > at),
+      );
+      if (current === undefined) {
+        add({
+          code: 'CURRENT_TARIFF_VERSION_MISSING',
+          severity: CatalogIssueSeverity.BLOCKING,
+          title: `Для тарифа ${tariff.code} нет действующих условий`,
+          explanation:
+            'Активному тарифу нужна редакция, действующая на текущую дату.',
+          affectedClientFlow: 'Выбор тарифа',
+          repairAction: `admin:tariff:view:${tariff.id}`,
+          repairLabel: '➕ Создать редакцию тарифа',
+          entityId: tariff.id,
+        });
+      } else if (
+        rules !== null &&
+        rules.tariffPricesByVersion[current.id] === undefined
+      ) {
+        add({
+          code: 'TARIFF_PRICING_RULE_MISSING',
+          severity: CatalogIssueSeverity.BLOCKING,
+          title: `Тариф ${tariff.code} не добавлен в прайс`,
+          explanation:
+            'Действующая редакция тарифа не участвует в опубликованном расчёте.',
+          affectedClientFlow: 'Выбор тарифа и расчёт',
+          repairAction: `admin:tariff:view:${tariff.id}`,
+          repairLabel: '➕ Добавить тариф в прайс',
+          entityId: current.id,
+        });
+      }
+    }
+
+    const systemByCode = new Map(
+      profiles.map((profile) => [profile.systemCode, profile]),
+    );
+    const activeAssetChecksums: string[] = [];
+    for (const expected of SYSTEM_HANDWRITING_PROFILES) {
+      const profile = systemByCode.get(expected.code);
+      if (
+        profile === undefined ||
+        profile.status !== HandwritingProfileStatus.ACTIVE
+      ) {
+        add({
+          code: 'SYSTEM_HANDWRITING_MISSING',
+          severity: CatalogIssueSeverity.BLOCKING,
+          title: `${expected.name} не готов`,
+          explanation: 'Обязательный системный шрифт отсутствует или выключен.',
+          affectedClientFlow: 'Выбор шрифта',
+          repairAction: `admin:catalog:repair-font:${expected.code}`,
+          repairLabel: `✍️ Восстановить ${expected.name}`,
+          entityId: expected.code,
+        });
+        continue;
+      }
+      const asset = profile.assets[0];
+      if (
+        asset === undefined ||
+        asset.schemaVersion !== profile.formatVersion
+      ) {
+        add({
+          code: 'SYSTEM_HANDWRITING_ASSET_MISSING',
+          severity: CatalogIssueSeverity.BLOCKING,
+          title: `Для ${expected.name} нет совместимого asset`,
+          explanation:
+            'Compiler не сможет построить траектории для выбранного шрифта.',
+          affectedClientFlow: 'Компиляция заказа',
+          repairAction: `admin:catalog:repair-font:${expected.code}`,
+          repairLabel: `✍️ Восстановить ${expected.name}`,
+          entityId: profile.id,
+        });
+      } else {
+        activeAssetChecksums.push(asset.sha256);
+        const expectedChecksum = sha256(
+          stableJson(createSystemHandwritingAsset(expected.code)),
+        );
+        if (asset.sha256 !== expectedChecksum) {
+          add({
+            code: 'SYSTEM_HANDWRITING_ASSET_UNVERIFIED',
+            severity: CatalogIssueSeverity.BLOCKING,
+            title: `Asset ${expected.name} не соответствует release-версии`,
+            explanation:
+              'Активная геометрия отличается от ожидаемого локального stroke asset и требует повторной проверки.',
+            affectedClientFlow: 'Компиляция заказа',
+            repairAction: `admin:catalog:repair-font:${expected.code}`,
+            repairLabel: `✍️ Восстановить ${expected.name}`,
+            entityId: profile.id,
+          });
+        }
+      }
+      if (
+        rules !== null &&
+        rules.handwritingCoefficients?.[profile.id] === undefined
+      ) {
+        add({
+          code: 'SYSTEM_HANDWRITING_PRICING_MISSING',
+          severity: CatalogIssueSeverity.BLOCKING,
+          title: `Для ${expected.name} не настроена цена`,
+          explanation:
+            'Даже бесплатный вариант требует явного коэффициента в опубликованном прайсе.',
+          affectedClientFlow: 'Выбор шрифта и расчёт',
+          repairAction: 'admin:pricing:rules:handwriting',
+          repairLabel: '💰 Настроить коэффициент',
+          entityId: profile.id,
+        });
+      }
+    }
+    if (
+      activeAssetChecksums.length === SYSTEM_HANDWRITING_PROFILES.length &&
+      new Set(activeAssetChecksums).size !== activeAssetChecksums.length
+    ) {
+      add({
+        code: 'SYSTEM_HANDWRITING_ASSETS_SHARED',
+        severity: CatalogIssueSeverity.BLOCKING,
+        title: 'Inter и Montserrat используют одинаковую геометрию',
+        explanation:
+          'Системные варианты должны ссылаться на разные проверенные stroke assets.',
+        affectedClientFlow: 'Выбор и компиляция шрифта',
+        repairAction: 'admin:catalog:handwriting',
+        repairLabel: '✍️ Проверить системные шрифты',
+      });
+    }
+    if (
+      rules !== null &&
+      (rules.handwritingCoefficients?.CUSTOM_DEFAULT === undefined ||
+        rules.customHandwritingSetupPrices?.CUSTOM_DEFAULT === undefined)
+    ) {
+      add({
+        code: 'CUSTOM_HANDWRITING_PRICING_MISSING',
+        severity: CatalogIssueSeverity.WARNING,
+        title: 'Новые пользовательские шрифты нельзя выбрать',
+        explanation:
+          'Стандартный заказ работает, но для self-service шрифтов не опубликованы общие правила цены.',
+        affectedClientFlow: 'Создание и выбор своего шрифта',
+        repairAction: 'admin:pricing:rules:handwriting',
+        repairLabel: '💰 Настроить свои шрифты',
+      });
+    }
+
+    const activeMedia = media.filter((item) => item.isActive);
+    if (activeMedia.length === 0) {
+      add({
+        code: 'MEDIA_MISSING',
+        severity: CatalogIssueSeverity.BLOCKING,
+        title: 'Нет доступного носителя',
+        explanation:
+          'Для стандартного заказа нужен хотя бы один активный носитель.',
+        affectedClientFlow: 'Выбор носителя',
+        repairAction: 'admin:catalog:media',
+        repairLabel: '📄 Добавить носитель',
+      });
+    }
+    for (const item of activeMedia) {
+      if (rules !== null && rules.mediaPrices?.[item.id] === undefined) {
+        add({
+          code: 'MEDIA_PRICING_RULE_MISSING',
+          severity: CatalogIssueSeverity.BLOCKING,
+          title: `Для носителя «${item.displayName}» нет цены`,
+          explanation:
+            'Нужна явная цена или утверждённое значение без доплаты.',
+          affectedClientFlow: 'Выбор носителя и расчёт',
+          repairAction: 'admin:pricing:rules:media',
+          repairLabel: '💰 Настроить доплату',
+          entityId: item.id,
+        });
+      }
+    }
+    const hasSheets = activeMedia.some(
+      (item) => item.code === 'SEPARATE_SHEETS',
+    );
+    const hasNotebook = activeMedia.some(
+      (item) => item.code === 'CLIENT_NOTEBOOK',
+    );
+    if (hasSheets && !hasNotebook) {
+      add({
+        code: 'OPTIONAL_NOTEBOOK_MISSING',
+        severity: CatalogIssueSeverity.WARNING,
+        title: 'Тетрадь клиента недоступна',
+        explanation: 'Стандартный заказ остаётся доступен на отдельных листах.',
+        affectedClientFlow: 'Дополнительный вариант носителя',
+        repairAction: 'admin:catalog:media',
+        repairLabel: '📄 Добавить тетрадь',
+      });
+    }
+
+    const activeTools = tools.filter((tool) => tool.isActive);
+    if (activeTools.length === 0) {
+      add({
+        code: 'TOOL_MISSING',
+        severity: CatalogIssueSeverity.BLOCKING,
+        title: 'Нет доступной ручки или карандаша',
+        explanation: 'Текст заказа нельзя назначить физическому инструменту.',
+        affectedClientFlow: 'Выбор инструментов',
+        repairAction: 'admin:catalog:tools',
+        repairLabel: '🖊 Добавить ручку',
+      });
+    } else if (rules !== null) {
+      for (const category of Object.values(ContentCategory)) {
+        const configured = activeTools.some(
+          (tool) =>
+            rules.toolChargesByToolAndCategory?.[`${tool.id}:${category}`] !==
+            undefined,
+        );
+        if (!configured) {
+          add({
+            code: 'TOOL_CATEGORY_PRICING_MISSING',
+            severity: CatalogIssueSeverity.BLOCKING,
+            title: `Не настроен инструмент для категории ${category}`,
+            explanation:
+              'Для категории содержимого нет активного инструмента с явным правилом цены.',
+            affectedClientFlow: 'Выбор инструментов и расчёт',
+            repairAction: 'admin:pricing:rules:tool',
+            repairLabel: '💰 Настроить ручки',
+            entityId: category,
+          });
+        }
+      }
+    }
+    if (rules !== null) {
+      for (const type of ['SKETCH', 'DRAWING']) {
+        for (const complexity of ['SIMPLE', 'MEDIUM', 'COMPLEX']) {
+          const key = `${type}:${complexity}`;
+          if (rules.drawingPricesByTypeAndComplexity?.[key] === undefined) {
+            add({
+              code: 'DRAWING_PRICING_RULE_MISSING',
+              severity: CatalogIssueSeverity.BLOCKING,
+              title: `Нет правила для ${type} · ${complexity}`,
+              explanation:
+                'Обязательная доплата за подтверждённый рисунок должна быть задана явно, включая нулевую.',
+              affectedClientFlow: 'Расчёт документа с рисунками',
+              repairAction: 'admin:pricing:rules:drawing',
+              repairLabel: '💰 Настроить чертежи',
+              entityId: key,
+            });
+          }
+        }
+      }
+    }
+    if (rules !== null)
+      this.checkPricingReferences(rules, tariffs, tools, media, profiles, add);
+    return {
+      ready: !issues.some(
+        (issue) => issue.severity === CatalogIssueSeverity.BLOCKING,
+      ),
+      checkedAt: at,
+      issues,
+    };
+  }
+
+  async reconcile(): Promise<CatalogReadinessReport> {
+    const report = await this.check();
+    const open = await this.prisma.catalogIssueState.findMany({
+      where: { status: CatalogIssueStatus.OPEN },
+    });
+    const current = new Map(
+      report.issues.map((issue) => [issue.fingerprint, issue]),
+    );
+    const notify: CatalogReadinessIssue[] = [];
+    const resolved = open.filter(
+      (previous) => !current.has(previous.fingerprint),
+    );
+    const reminderBefore = new Date(Date.now() - 24 * 60 * 60 * 1_000);
+    await this.prisma.$transaction(async (transaction) => {
+      for (const issue of report.issues) {
+        const previous = open.find(
+          (item) => item.fingerprint === issue.fingerprint,
+        );
+        if (
+          previous === undefined ||
+          previous.severity !== issue.severity ||
+          previous.lastNotifiedAt === null ||
+          previous.lastNotifiedAt < reminderBefore
+        ) {
+          notify.push(issue);
+        }
+        await transaction.catalogIssueState.upsert({
+          where: { fingerprint: issue.fingerprint },
+          create: {
+            fingerprint: issue.fingerprint,
+            code: issue.code,
+            severity: issue.severity,
+            details: this.issueDetails(issue),
+            firstDetectedAt: issue.detectedAt,
+            lastDetectedAt: issue.detectedAt,
+          },
+          update: {
+            code: issue.code,
+            severity: issue.severity,
+            status: CatalogIssueStatus.OPEN,
+            details: this.issueDetails(issue),
+            lastDetectedAt: issue.detectedAt,
+            resolvedAt: null,
+          },
+        });
+      }
+      for (const previous of open) {
+        if (!current.has(previous.fingerprint)) {
+          await transaction.catalogIssueState.update({
+            where: { fingerprint: previous.fingerprint },
+            data: {
+              status: CatalogIssueStatus.RESOLVED,
+              resolvedAt: report.checkedAt,
+            },
+          });
+        }
+      }
+    });
+    if (notify.length > 0) await this.enqueueAdminAlert(report, notify);
+    if (resolved.length > 0) await this.enqueueResolvedAlert(resolved);
+    return report;
+  }
+
+  private checkPricingReferences(
+    rules: PricingRules,
+    tariffs: Array<{ versions: Array<{ id: string }> }>,
+    tools: Array<{ id: string; isActive: boolean }>,
+    media: Array<{ id: string; isActive: boolean }>,
+    profiles: Array<{ id: string; status: HandwritingProfileStatus }>,
+    add: (input: IssueInput) => void,
+  ): void {
+    const tariffIds = new Set(
+      tariffs.flatMap((tariff) => tariff.versions.map(({ id }) => id)),
+    );
+    const activeToolIds = new Set(
+      tools.filter(({ isActive }) => isActive).map(({ id }) => id),
+    );
+    const activeMediaIds = new Set(
+      media.filter(({ isActive }) => isActive).map(({ id }) => id),
+    );
+    const activeProfileIds = new Set(
+      profiles
+        .filter(({ status }) => status === HandwritingProfileStatus.ACTIVE)
+        .map(({ id }) => id),
+    );
+    const orphan = [
+      ...Object.keys(rules.tariffPricesByVersion).filter(
+        (id) => !tariffIds.has(id),
+      ),
+      ...Object.keys(rules.mediaPrices ?? {}).filter(
+        (id) => !activeMediaIds.has(id),
+      ),
+      ...Object.keys(rules.handwritingCoefficients ?? {}).filter(
+        (id) => !activeProfileIds.has(id) && id !== 'CUSTOM_DEFAULT',
+      ),
+      ...Object.keys(rules.toolChargesByToolAndCategory ?? {})
+        .map((key) => key.split(':')[0] ?? '')
+        .filter((id) => !activeToolIds.has(id)),
+    ];
+    for (const entityId of new Set(orphan)) {
+      add({
+        code: 'ORPHAN_PRICING_REFERENCE',
+        severity: CatalogIssueSeverity.BLOCKING,
+        title: 'Прайс ссылается на недоступный элемент',
+        explanation:
+          'Опубликованное правило относится к удалённой или выключенной позиции каталога.',
+        affectedClientFlow: 'Расчёт заказа',
+        repairAction: 'admin:pricing:draft',
+        repairLabel: '👁 Проверить изменения прайса',
+        entityId,
+      });
+    }
+  }
+
+  private issue(input: IssueInput, detectedAt: Date): CatalogReadinessIssue {
+    const identity = `${input.code}:${input.entityId ?? '-'}`;
+    return {
+      ...input,
+      detectedAt,
+      fingerprint: createHash('sha256').update(identity).digest('hex'),
+    };
+  }
+
+  private issueDetails(issue: CatalogReadinessIssue): Prisma.InputJsonValue {
+    return {
+      code: issue.code,
+      severity: issue.severity,
+      title: issue.title,
+      explanation: issue.explanation,
+      affectedClientFlow: issue.affectedClientFlow,
+      repairAction: issue.repairAction,
+      repairLabel: issue.repairLabel,
+      entityId: issue.entityId ?? null,
+      detectedAt: issue.detectedAt.toISOString(),
+      fingerprint: issue.fingerprint,
+    };
+  }
+
+  private async enqueueAdminAlert(
+    report: CatalogReadinessReport,
+    changed: CatalogReadinessIssue[],
+  ): Promise<void> {
+    const admin = await this.currentAdmin();
+    if (admin === null) return;
+    const digest = createHash('sha256')
+      .update(
+        changed
+          .map(({ fingerprint, severity }) => `${fingerprint}:${severity}`)
+          .sort()
+          .join('|'),
+      )
+      .digest('hex');
+    const notificationKey = `catalog-readiness:${digest}:${report.checkedAt.toISOString().slice(0, 10)}`;
+    await this.prisma.botNotification.upsert({
+      where: { idempotencyKey: notificationKey },
+      create: {
+        userId: admin.id,
+        type: 'CATALOG_READINESS_ALERT',
+        idempotencyKey: notificationKey,
+        payload: {
+          checkedAt: report.checkedAt.toISOString(),
+          ready: report.ready,
+          issues: report.issues.slice(0, 50).map((issue) => ({
+            code: issue.code,
+            severity: issue.severity,
+            title: issue.title,
+            repairAction: issue.repairAction,
+            repairLabel: issue.repairLabel,
+            fingerprint: issue.fingerprint,
+          })),
+        },
+      },
+      update: {},
+    });
+    await this.prisma.catalogIssueState.updateMany({
+      where: {
+        fingerprint: { in: changed.map(({ fingerprint }) => fingerprint) },
+      },
+      data: { lastNotifiedAt: new Date() },
+    });
+  }
+
+  private async enqueueResolvedAlert(
+    resolved: Array<{
+      fingerprint: string;
+      lastDetectedAt: Date;
+      details: unknown;
+    }>,
+  ): Promise<void> {
+    const admin = await this.currentAdmin();
+    if (admin === null) return;
+    const digest = createHash('sha256')
+      .update(
+        resolved
+          .map(
+            ({ fingerprint, lastDetectedAt }) =>
+              `${fingerprint}:${lastDetectedAt.toISOString()}`,
+          )
+          .sort()
+          .join('|'),
+      )
+      .digest('hex');
+    const titles = resolved.map(({ details }) => {
+      if (
+        typeof details === 'object' &&
+        details !== null &&
+        !Array.isArray(details)
+      ) {
+        const title = (details as Record<string, unknown>).title;
+        if (typeof title === 'string') return title;
+      }
+      return 'Проблема каталога';
+    });
+    await this.prisma.botNotification.upsert({
+      where: { idempotencyKey: `catalog-resolved:${digest}` },
+      create: {
+        userId: admin.id,
+        type: 'CATALOG_READINESS_RESOLVED',
+        idempotencyKey: `catalog-resolved:${digest}`,
+        payload: { titles },
+      },
+      update: {},
+    });
+  }
+
+  private async currentAdmin() {
+    if (this.adminTelegramId === undefined) return null;
+    let telegramId: bigint;
+    try {
+      telegramId = BigInt(this.adminTelegramId);
+    } catch {
+      return null;
+    }
+    return this.prisma.user.findFirst({
+      where: { telegramId, role: UserRole.ADMIN, isBlocked: false },
+    });
+  }
+}

@@ -11,6 +11,7 @@ import {
   CompilerConfigurationStatus,
   DocumentAnalysisStatus,
   HandwritingAssetStatus,
+  HandwritingPreparationStatus,
   HandwritingProfileStatus,
   HandwritingProfileType,
   OrderFileStatus,
@@ -150,6 +151,9 @@ export class CompilationApplicationService {
                   {
                     type: HandwritingProfileType.CUSTOM,
                     ownerId: order.userId,
+                    preparation: {
+                      is: { status: HandwritingPreparationStatus.COMPLETED },
+                    },
                   },
                 ],
               },

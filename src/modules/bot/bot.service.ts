@@ -18,6 +18,8 @@ import {
   DrawingType,
   HandwritingProfileType,
   HandwritingProfileStatus,
+  HandwritingPreparationStatus,
+  CatalogIssueSeverity,
   IncludedDrawingType,
   OrderMediaType,
   OrderUrgency,
@@ -35,6 +37,9 @@ import { DocumentProcessingService } from '../document-processing/document-proce
 import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
 import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
 import { CatalogQueryService } from '../catalog/catalog-query.service.js';
+import { CustomHandwritingService } from '../catalog/custom-handwriting.service.js';
+import { CatalogReadinessService } from '../catalog/catalog-readiness.service.js';
+import { CUSTOM_HANDWRITING_PRICING_KEY } from '../catalog/system-handwriting.js';
 import { CompilationApplicationService } from '../compiler/compilation-application.service.js';
 import { CompilerResourcesService } from '../compiler/compiler-resources.service.js';
 import { ProductionQueueService } from '../production/production-queue.service.js';
@@ -342,6 +347,8 @@ export class BotService {
     @Optional() private readonly invoices?: InvoicesService,
     @Optional() private readonly payments?: PaymentsService,
     @Optional() private readonly paymentReview?: PaymentReviewService,
+    @Optional() private readonly customHandwriting?: CustomHandwritingService,
+    @Optional() private readonly catalogReadiness?: CatalogReadinessService,
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
@@ -632,6 +639,65 @@ export class BotService {
     if (toolSelection !== null) {
       return this.chooseTool(update, user, toolSelection[1] ?? '');
     }
+    if (callback === BOT_CALLBACKS.HANDWRITING_CREATE) {
+      return this.startCustomHandwriting(update, user);
+    }
+    if (callback === BOT_CALLBACKS.HANDWRITING_TEMPLATE) {
+      return this.downloadHandwritingTemplate(update, user);
+    }
+    const customHandwritingCard = /^handwriting:view:([a-z0-9-]{1,40})$/u.exec(
+      callback,
+    );
+    if (customHandwritingCard !== null) {
+      return this.showCustomHandwritingCard(
+        update,
+        user,
+        customHandwritingCard[1] ?? '',
+      );
+    }
+    const customHandwritingConfirm =
+      /^handwriting:confirm:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (customHandwritingConfirm !== null) {
+      return this.confirmCustomHandwriting(
+        update,
+        user,
+        customHandwritingConfirm[1] ?? '',
+      );
+    }
+    const customHandwritingRetry =
+      /^handwriting:retry:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (customHandwritingRetry !== null) {
+      return this.retryCustomHandwriting(
+        update,
+        user,
+        customHandwritingRetry[1] ?? '',
+      );
+    }
+    const customHandwritingRename =
+      /^handwriting:rename:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (customHandwritingRename !== null) {
+      return this.renameCustomHandwriting(
+        update,
+        user,
+        customHandwritingRename[1] ?? '',
+      );
+    }
+    const customHandwritingDisable =
+      /^handwriting:disable(?::confirm)?:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (customHandwritingDisable !== null) {
+      if (callback.startsWith('handwriting:disable:confirm:')) {
+        return this.disableCustomHandwriting(
+          update,
+          user,
+          customHandwritingDisable[1] ?? '',
+        );
+      }
+      return this.confirmDisableCustomHandwriting(
+        update,
+        user,
+        customHandwritingDisable[1] ?? '',
+      );
+    }
     const paymentAction =
       /^admin:pay:(view|confirm|receipt):([a-z0-9-]{1,40})$/u.exec(callback);
     if (paymentAction !== null) {
@@ -773,7 +839,7 @@ export class BotService {
         }
         return this.screen(
           update,
-          '<b>💳 Тарифы и прайс</b>\n\nКаталог хранит версии тарифов. Черновик прайса определяет, какие версии участвуют в расчёте. Публикация всегда требует отдельной проверки.',
+          '<b>💳 Тарифы и прайс</b>\n\nНастрой изменения, проверь их целиком и только затем опубликуй для клиентов. История условий сохраняется автоматически.',
           navigationKeyboard(
             [
               [
@@ -784,7 +850,7 @@ export class BotService {
               ],
               [
                 {
-                  text: '🧾 Открыть черновик прайса',
+                  text: '✏️ Продолжить настройку прайса',
                   callback_data: BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
                 },
               ],
@@ -797,6 +863,11 @@ export class BotService {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
         return this.showCatalogMenu(update);
+      case BOT_CALLBACKS.ADMIN_CATALOG_READINESS:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.showCatalogReadiness(update);
       case BOT_CALLBACKS.ADMIN_TARIFFS:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
@@ -885,9 +956,10 @@ export class BotService {
     update: ParsedBotUpdate,
     user: User,
   ): Promise<BotResponse> {
-    const profiles =
-      (await this.catalogQuery?.listHandwritingProfiles(user)) ?? [];
-    const custom = profiles.filter((profile) => profile.ownerId === user.id);
+    const [profiles, custom] = await Promise.all([
+      this.catalogQuery?.listHandwritingProfiles(user) ?? [],
+      this.customHandwriting?.listOwn(user) ?? [],
+    ]);
     const preset = profiles.filter((profile) => profile.ownerId === null);
     const lines = [
       '<b>✍️ Шрифты</b>',
@@ -897,12 +969,15 @@ export class BotService {
       '',
       '<b>Мои шрифты</b>',
       custom.length === 0
-        ? 'Готовых индивидуальных шрифтов пока нет.'
+        ? 'Пока нет своих шрифтов. Создай первый по векторному шаблону.'
         : custom
-            .map((profile) => `• ${escapeHtml(profile.name)} · готов`)
+            .map(
+              (profile) =>
+                `• ${escapeHtml(profile.name)} · ${this.customHandwritingStatus(profile.preparation?.status, profile.status)}`,
+            )
             .join('\n'),
       '',
-      'Создание нового индивидуального шрифта пока доступно только после согласования с поддержкой. Бот не покажет незавершённый профиль как доступный для заказа.',
+      '<i>В новых заказах появляются только готовые шрифты с проверенной геометрией и опубликованной ценой.</i>',
     ];
     return this.screen(
       update,
@@ -910,12 +985,283 @@ export class BotService {
       navigationKeyboard([
         [
           {
-            text: '📞 Связаться с поддержкой',
-            callback_data: BOT_CALLBACKS.SUPPORT,
+            text: '➕ Создать свой шрифт',
+            callback_data: BOT_CALLBACKS.HANDWRITING_CREATE,
           },
         ],
+        ...custom.map((profile) => [
+          {
+            text: `👤 ${[...profile.name].slice(0, 36).join('')}`,
+            callback_data: `handwriting:view:${profile.id}`,
+          },
+        ]),
       ]),
     );
+  }
+
+  private async startCustomHandwriting(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.customHandwriting === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.CUSTOM_HANDWRITING_WIZARD,
+      undefined,
+      undefined,
+      { step: 'name' },
+    );
+    return this.screen(
+      update,
+      '<b>✍️ Создание своего шрифта · 1 из 5</b>\n\nКак назвать шрифт?\n\n<i>Название увидишь только ты. Его можно изменить позже.</i>',
+      navigationKeyboard([], BOT_CALLBACKS.MY_HANDWRITINGS),
+    );
+  }
+
+  private async downloadHandwritingTemplate(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.customHandwriting === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const session = await this.getSession(user.id);
+    const flow = this.record(session?.flowData);
+    if (
+      session?.state !== BotSessionState.CUSTOM_HANDWRITING_WIZARD ||
+      flow?.step !== 'upload'
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    return {
+      ...this.screen(
+        update,
+        '<b>ℹ️ Векторный шаблон</b>\n\nФайл показывает фактическую схему asset v1. Добавь все обязательные кириллические, латинские символы, цифры и знаки; каждый stroke должен содержать минимум две разные точки. Затем отправь готовый JSON документом.\n\n<i>Растровые фото, PDF, TTF и OTF не принимаются: их контуры нельзя безопасно отправлять плоттеру без ручной векторизации.</i>',
+        navigationKeyboard([], BOT_CALLBACKS.MY_HANDWRITINGS),
+      ),
+      document: {
+        body: this.customHandwriting.template(),
+        filename: 'handwriting-asset-v1-template.json',
+      },
+    };
+  }
+
+  private async showCustomHandwritingCard(
+    update: ParsedBotUpdate,
+    user: User,
+    profileId: string,
+  ): Promise<BotResponse> {
+    if (this.customHandwriting === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const profile = await this.customHandwriting.getOwn(user, profileId);
+    const status = this.customHandwritingStatus(
+      profile.preparation?.status,
+      profile.status,
+    );
+    return this.screen(
+      update,
+      [
+        `<b>✍️ ${escapeHtml(profile.name)}</b>`,
+        '',
+        `Статус: ${status}`,
+        profile.preparation?.status ===
+        HandwritingPreparationStatus.NEEDS_SAMPLES
+          ? 'Не хватает обязательных символов. Загрузи дополненный файл.'
+          : profile.preparation?.status === HandwritingPreparationStatus.FAILED
+            ? 'Обработка не завершилась. Можно безопасно отправить образцы повторно.'
+            : profile.status === HandwritingProfileStatus.ACTIVE
+              ? 'Шрифт готов. Он появится в заказе, когда для custom-шрифтов опубликована цена.'
+              : '<i>Незавершённый шрифт не показывается в новых заказах.</i>',
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          ...((
+            [
+              HandwritingPreparationStatus.AWAITING_UPLOAD,
+              HandwritingPreparationStatus.NEEDS_SAMPLES,
+              HandwritingPreparationStatus.FAILED,
+            ] as HandwritingPreparationStatus[]
+          ).includes(
+            profile.preparation?.status ??
+              HandwritingPreparationStatus.AWAITING_UPLOAD,
+          )
+            ? [
+                [
+                  {
+                    text: '📎 Загрузить образцы',
+                    callback_data: `handwriting:retry:${profile.id}`,
+                  },
+                ],
+              ]
+            : []),
+          [
+            {
+              text: '✏️ Переименовать',
+              callback_data: `handwriting:rename:${profile.id}`,
+            },
+          ],
+          ...(profile.status === HandwritingProfileStatus.ACTIVE
+            ? [
+                [
+                  {
+                    text: '⏸ Отключить',
+                    callback_data: `handwriting:disable:${profile.id}`,
+                  },
+                ],
+              ]
+            : []),
+        ],
+        BOT_CALLBACKS.MY_HANDWRITINGS,
+      ),
+    );
+  }
+
+  private async confirmCustomHandwriting(
+    update: ParsedBotUpdate,
+    user: User,
+    profileId: string,
+  ): Promise<BotResponse> {
+    if (this.customHandwriting === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    await this.customHandwriting.confirm(user, profileId);
+    await this.clearSession(user.id);
+    return this.screen(
+      update,
+      '<b>✅ Шрифт отправлен на обработку</b>\n\nМы проверяем образцы. Когда всё будет готово, бот пришлёт отдельное сообщение.',
+      navigationKeyboard([], BOT_CALLBACKS.MY_HANDWRITINGS),
+    );
+  }
+
+  private async retryCustomHandwriting(
+    update: ParsedBotUpdate,
+    user: User,
+    profileId: string,
+  ): Promise<BotResponse> {
+    if (this.customHandwriting === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    await this.customHandwriting.getOwn(user, profileId);
+    await this.setSession(
+      user.id,
+      BotSessionState.CUSTOM_HANDWRITING_WIZARD,
+      undefined,
+      undefined,
+      { step: 'upload', profileId },
+    );
+    return this.handwritingUploadScreen(update);
+  }
+
+  private async renameCustomHandwriting(
+    update: ParsedBotUpdate,
+    user: User,
+    profileId: string,
+  ): Promise<BotResponse> {
+    if (this.customHandwriting === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    await this.customHandwriting.getOwn(user, profileId);
+    await this.setSession(
+      user.id,
+      BotSessionState.CUSTOM_HANDWRITING_WIZARD,
+      undefined,
+      undefined,
+      { step: 'rename', profileId },
+    );
+    return this.screen(
+      update,
+      '<b>✍️ Новое название</b>\n\nВведи от 1 до 60 символов. Владение и готовый asset не изменятся.',
+      navigationKeyboard([], `handwriting:view:${profileId}`),
+    );
+  }
+
+  private async confirmDisableCustomHandwriting(
+    update: ParsedBotUpdate,
+    user: User,
+    profileId: string,
+  ): Promise<BotResponse> {
+    if (this.customHandwriting === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    await this.customHandwriting.getOwn(user, profileId);
+    return this.screen(
+      update,
+      '<b>🔐 Отключить шрифт?</b>\n\nШрифт перестанет появляться в новых заказах. Старые заказы и их snapshots не изменятся.',
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '⏸ Отключить',
+              callback_data: `handwriting:disable:confirm:${profileId}`,
+            },
+          ],
+        ],
+        `handwriting:view:${profileId}`,
+      ),
+    );
+  }
+
+  private async disableCustomHandwriting(
+    update: ParsedBotUpdate,
+    user: User,
+    profileId: string,
+  ): Promise<BotResponse> {
+    if (this.customHandwriting === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    await this.customHandwriting.disable(user, profileId);
+    return this.screen(
+      update,
+      '<b>✅ Шрифт отключён</b>\n\nОн скрыт из новых заказов. История сохранена.',
+      navigationKeyboard([], BOT_CALLBACKS.MY_HANDWRITINGS),
+    );
+  }
+
+  private handwritingUploadScreen(update: ParsedBotUpdate): BotResponse {
+    return this.screen(
+      update,
+      '<b>✍️ Создание своего шрифта · 3 из 5</b>\n\nОтправь заполненный JSON-файл размером до 2 МБ. Сервер проверит сигнатуру, схему, геометрию и полноту символов.\n\n<i>Образцы хранятся приватно только до завершения обработки и не используются для обучения.</i>',
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '📄 Скачать шаблон',
+              callback_data: BOT_CALLBACKS.HANDWRITING_TEMPLATE,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.MY_HANDWRITINGS,
+      ),
+    );
+  }
+
+  private customHandwritingStatus(
+    preparation: HandwritingPreparationStatus | undefined,
+    profile: HandwritingProfileStatus,
+  ): string {
+    if (profile === HandwritingProfileStatus.INACTIVE) return 'отключён';
+    switch (preparation) {
+      case HandwritingPreparationStatus.AWAITING_UPLOAD:
+        return 'нужны образцы';
+      case HandwritingPreparationStatus.AWAITING_CONFIRMATION:
+        return 'ожидает подтверждения';
+      case HandwritingPreparationStatus.PENDING:
+      case HandwritingPreparationStatus.PROCESSING:
+        return 'обрабатывается';
+      case HandwritingPreparationStatus.NEEDS_SAMPLES:
+        return 'нужны новые образцы';
+      case HandwritingPreparationStatus.FAILED:
+        return 'нужна повторная загрузка';
+      case HandwritingPreparationStatus.COMPLETED:
+        return 'готов';
+      default:
+        return profile === HandwritingProfileStatus.ACTIVE
+          ? 'готов'
+          : 'создаётся';
+    }
   }
 
   private showFaq(update: ParsedBotUpdate): BotResponse {
@@ -1386,13 +1732,55 @@ export class BotService {
         ...(profile.systemCode === null
           ? []
           : [`Системный код: <code>${escapeHtml(profile.systemCode)}</code>`]),
-        `Статус: ${profile.status}`,
-        `Версия формата: ${profile.formatVersion}`,
-        `ID: <code>${escapeHtml(profile.id)}</code>`,
+        `Статус: ${profile.status === HandwritingProfileStatus.ACTIVE ? 'Доступен' : profile.status === HandwritingProfileStatus.INACTIVE ? 'Отключён' : 'Подготавливается'}`,
       ].join('\n'),
       navigationKeyboard(
-        [[copyButton('📋 Скопировать ID', profile.id)], ...statusRows],
+        [
+          [
+            {
+              text: 'ℹ️ Технические детали',
+              callback_data: `admin:catalog:handwriting:tech:${profile.id}`,
+            },
+          ],
+          ...statusRows,
+        ],
         'admin:catalog:handwriting',
+      ),
+    );
+  }
+
+  private async showHandwritingTechnicalDetails(
+    update: ParsedBotUpdate,
+    profileId: string,
+  ): Promise<BotResponse> {
+    const profile =
+      await this.catalogQuery?.getAdminHandwritingProfile(profileId);
+    if (profile === null || profile === undefined)
+      throw new NotFoundException();
+    const asset = await this.prisma.handwritingAsset.findFirst({
+      where: { profileId, status: 'ACTIVE' },
+      orderBy: { version: 'desc' },
+    });
+    return this.screen(
+      update,
+      [
+        '<b>ℹ️ Технические детали шрифта</b>',
+        '',
+        `Profile ID: <code>${escapeHtml(profile.id)}</code>`,
+        `Формат asset: <code>${profile.formatVersion}</code>`,
+        `Asset ID: ${asset === null ? 'нет' : `<code>${escapeHtml(asset.id)}</code>`}`,
+        `Checksum: ${asset === null ? 'нет' : `<code>${escapeHtml(asset.sha256)}</code>`}`,
+        '',
+        '<i>Версия определяется сервером и не редактируется вручную.</i>',
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          [copyButton('📋 Скопировать Profile ID', profile.id)],
+          ...(asset === null
+            ? []
+            : [[copyButton('📋 Скопировать checksum', asset.sha256)]]),
+        ],
+        `admin:catalog:handwriting:${profile.id}`,
       ),
     );
   }
@@ -1532,34 +1920,12 @@ export class BotService {
           navigationKeyboard([], 'admin:catalog:handwriting'),
         );
       }
-      await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
-        step: 'catalogHandwritingVersion',
-        name: text,
-      });
-      return this.screen(
-        update,
-        '<b>Новый готовый профиль · версия формата</b>\n\nВведите положительное целое число, соответствующее фактическому формату ассета.',
-        navigationKeyboard([], 'admin:catalog:handwriting'),
-      );
-    }
-    if (flow.step === 'catalogHandwritingVersion') {
-      const formatVersion = Number(text);
-      if (
-        typeof flow.name !== 'string' ||
-        !Number.isSafeInteger(formatVersion) ||
-        formatVersion < 1 ||
-        this.catalogAdmin === undefined
-      ) {
-        return this.screen(
-          update,
-          '<b>⚠️ Некорректная версия</b>\n\nВведите положительное целое число.',
-          navigationKeyboard([], 'admin:catalog:handwriting'),
-        );
+      if (this.catalogAdmin === undefined) {
+        return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
       }
       const profile = await this.catalogAdmin.createPresetHandwriting(
         user,
-        flow.name,
-        formatVersion,
+        text,
       );
       await this.clearFlow(user.id);
       return this.showAdminCatalogCard(update, 'handwriting', profile.id);
@@ -1730,9 +2096,9 @@ export class BotService {
     const ruleCount = (name: string) =>
       Object.keys(this.record(rules?.[name]) ?? {}).length;
     const text = [
-      `<b>🧾 Черновик прайса v${draft.version}</b>`,
+      '<b>💳 Неопубликованные изменения прайса</b>',
       '',
-      `Статус: Черновик`,
+      `Будущая редакция: №${draft.version}`,
       `Версий тарифов: ${Object.keys(prices ?? {}).length}`,
       `Срок действия расчёта: ${hasValidity ? `${String(rules?.quoteValidityMinutes)} мин.` : 'не настроен'}`,
       `Округление: ${roundingPolicy === null ? 'не настроено' : `${String(roundingPolicy.mode)} · ${String(roundingPolicy.scale)}`}`,
@@ -1742,7 +2108,7 @@ export class BotService {
       `Коэффициенты почерка: ${ruleCount('handwritingCoefficients')}`,
       `Подготовка почерка: ${ruleCount('customHandwritingSetupPrices')}`,
       '',
-      'Checksum используется системой автоматически и не требует ручного ввода.',
+      '<i>Эти изменения не влияют на клиентские расчёты до публикации.</i>',
     ].join('\n');
     return this.screen(
       update,
@@ -1907,6 +2273,12 @@ export class BotService {
         kind !== 'handwritingSetup' ||
         profile.type === HandwritingProfileType.CUSTOM,
     );
+    const defaultCustomRow = [
+      {
+        text: `Все мои шрифты · ${this.ruleValue(values[CUSTOM_HANDWRITING_PRICING_KEY], kind === 'handwriting')}`,
+        callback_data: `admin:pricing:rule:${kind === 'handwriting' ? 'h' : 's'}:${CUSTOM_HANDWRITING_PRICING_KEY}`,
+      },
+    ];
     return this.pricingRulesScreen(
       update,
       kind === 'handwriting'
@@ -1917,12 +2289,15 @@ export class BotService {
         : kind === 'handwriting'
           ? 'Коэффициент должен быть не меньше 1.'
           : 'Одноразовая стоимость подготовки применяется к индивидуальному профилю.',
-      profiles.map((profile) => [
-        {
-          text: `${profile.name} · ${this.ruleValue(values[profile.id], kind === 'handwriting')}`,
-          callback_data: `admin:pricing:rule:${kind === 'handwriting' ? 'h' : 's'}:${profile.id}`,
-        },
-      ]),
+      [
+        defaultCustomRow,
+        ...profiles.map((profile) => [
+          {
+            text: `${profile.name} · ${this.ruleValue(values[profile.id], kind === 'handwriting')}`,
+            callback_data: `admin:pricing:rule:${kind === 'handwriting' ? 'h' : 's'}:${profile.id}`,
+          },
+        ]),
+      ],
     );
   }
 
@@ -2361,11 +2736,101 @@ export class BotService {
     );
   }
 
+  private async showCatalogReadiness(
+    update: ParsedBotUpdate,
+  ): Promise<BotResponse> {
+    if (this.catalogReadiness === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const report = await this.catalogReadiness.reconcile();
+    const blocking = report.issues.filter(
+      (issue) => issue.severity === CatalogIssueSeverity.BLOCKING,
+    );
+    const warnings = report.issues.filter(
+      (issue) => issue.severity === CatalogIssueSeverity.WARNING,
+    );
+    const visibleBlocking = blocking.slice(0, 10);
+    const visibleWarnings = warnings.slice(
+      0,
+      Math.max(0, 12 - visibleBlocking.length),
+    );
+    const hiddenCount =
+      report.issues.length - visibleBlocking.length - visibleWarnings.length;
+    const lines = [
+      `<b>🩺 ${report.ready ? 'Каталог готов к заказам' : 'Каталог требует настройки'}</b>`,
+      '',
+      `Проверено: ${formatBishkekDate(report.checkedAt)}`,
+      ...(blocking.length === 0
+        ? []
+        : [
+            '',
+            '<b>Блокирует заказы</b>',
+            ...visibleBlocking.map(
+              (issue, index) =>
+                `${index + 1}. ❌ ${escapeHtml(issue.title)}\n${escapeHtml(issue.explanation)}`,
+            ),
+          ]),
+      ...(warnings.length === 0
+        ? []
+        : [
+            '',
+            '<b>Предупреждения</b>',
+            ...visibleWarnings.map(
+              (issue, index) =>
+                `${index + 1}. ⚠️ ${escapeHtml(issue.title)}\n${escapeHtml(issue.explanation)}`,
+            ),
+          ]),
+      ...(report.issues.length === 0
+        ? [
+            '',
+            'Все обязательные тарифы, шрифты, инструменты, носители и правила цены доступны.',
+          ]
+        : []),
+      ...(hiddenCount > 0
+        ? [
+            '',
+            `<i>Ещё проблем: ${hiddenCount}. Исправь показанные пункты и проверь снова.</i>`,
+          ]
+        : []),
+    ];
+    const repairRows = report.issues.slice(0, 8).map((issue) => [
+      {
+        text: issue.repairLabel,
+        callback_data: issue.repairAction,
+      },
+    ]);
+    return this.screen(
+      update,
+      lines.join('\n'),
+      navigationKeyboard(
+        [
+          ...repairRows,
+          [
+            {
+              text: '🔄 Проверить снова',
+              callback_data: BOT_CALLBACKS.ADMIN_CATALOG_READINESS,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
+    );
+  }
+
   private async handleAdminDynamicCallback(
     update: ParsedBotUpdate,
     user: User,
     callback: string,
   ): Promise<BotResponse | null> {
+    const repairSystemFont =
+      /^admin:catalog:repair-font:(INTER|MONTSERRAT)$/u.exec(callback);
+    if (repairSystemFont !== null && this.compilerResources !== undefined) {
+      await this.compilerResources.repairSystemAsset(
+        user,
+        repairSystemFont[1] as 'INTER' | 'MONTSERRAT',
+      );
+      return this.showCatalogReadiness(update);
+    }
     if (callback === BOT_CALLBACKS.ADMIN_TARIFF_CREATE) {
       return this.startTariffWizard(update, user);
     }
@@ -2525,9 +2990,8 @@ export class BotService {
         `${toolCategoryRule[1]}:${toolCategoryRule[2]}`,
       );
     }
-    const entityRule = /^admin:pricing:rule:(m|h|s):([a-z0-9-]{1,40})$/u.exec(
-      callback,
-    );
+    const entityRule =
+      /^admin:pricing:rule:(m|h|s):([A-Za-z0-9_-]{1,40})$/u.exec(callback);
     if (entityRule !== null) {
       const kind: PricingRuleKind =
         entityRule[1] === 'm'
@@ -2626,6 +3090,14 @@ export class BotService {
         update,
         catalogCard[1] as 'tool' | 'media' | 'handwriting',
         catalogCard[2] ?? '',
+      );
+    }
+    const handwritingTechnical =
+      /^admin:catalog:handwriting:tech:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (handwritingTechnical !== null) {
+      return this.showHandwritingTechnicalDetails(
+        update,
+        handwritingTechnical[1] ?? '',
       );
     }
     const catalogToggle =
@@ -3163,7 +3635,7 @@ export class BotService {
     return this.screen(
       update,
       [
-        `<b>🔎 Проверка прайса v${preview.version}</b>`,
+        `<b>🔎 Проверка изменений прайса · редакция №${preview.version}</b>`,
         '',
         `Изменения относительно опубликованной версии: ${preview.changed ? 'есть' : 'нет'}.`,
         ...(preview.changedSections.length === 0
@@ -3175,7 +3647,7 @@ export class BotService {
             ]),
         'Все обязательные поля заполнены, ссылки на каталог и immutable-цены проверены.',
         '',
-        'Публикация заменит текущую опубликованную версию. Подтверждение действует 10 минут и привязано к текущему checksum.',
+        'Публикация целиком заменит текущий прайс для новых расчётов. Проверка действует 10 минут; если данные изменятся, бот попросит проверить их заново.',
       ].join('\n'),
       navigationKeyboard(
         [
@@ -3219,10 +3691,11 @@ export class BotService {
       flow.draftId,
       flow.checksum,
     );
+    void this.catalogReadiness?.reconcile().catch(() => undefined);
     await this.clearFlow(user.id);
     return this.screen(
       update,
-      `<b>✅ Прайс v${published.version} опубликован</b>\n\nСтатус перечитан из базы. Checksum сохранён в журнале аудита и не показывается как поле ручного ввода.`,
+      `<b>✅ Прайс опубликован</b>\n\nКлиентам доступна редакция №${published.version}. Предыдущая редакция сохранена для истории старых расчётов.`,
       navigationKeyboard([], BOT_CALLBACKS.ADMIN_PRICING),
     );
   }
@@ -4069,6 +4542,30 @@ export class BotService {
     update: ParsedBotUpdate,
     user: User,
   ): Promise<BotResponse> {
+    if (this.catalogReadiness !== undefined) {
+      const readiness = await this.catalogReadiness.check();
+      if (!readiness.ready) {
+        void this.catalogReadiness.reconcile();
+        return this.screen(
+          update,
+          '<b>⚠️ Оформление временно недоступно</b>\n\nМы уже сообщили владельцу о настройке каталога. Твой черновик и данные не потеряны.\n\n<i>Попробуй снова позже или свяжись с поддержкой.</i>',
+          navigationKeyboard([
+            [
+              {
+                text: '🔄 Повторить',
+                callback_data: BOT_CALLBACKS.NEW_ORDER,
+              },
+            ],
+            [
+              {
+                text: '📞 Поддержка',
+                callback_data: BOT_CALLBACKS.SUPPORT,
+              },
+            ],
+          ]),
+        );
+      }
+    }
     if (this.orders === undefined)
       return this.reply(update, BOT_MESSAGES.NEW_ORDER);
     const order = await this.orders.createOrGetDraft(
@@ -4550,18 +5047,16 @@ export class BotService {
     if (!(await this.isPricingAdmin(user)) || this.catalogAdmin === undefined) {
       return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
     }
-    const [rawFormatVersion, rawName] = this.commandArgs(update);
-    const formatVersion = Number(rawFormatVersion);
-    if (!Number.isSafeInteger(formatVersion) || rawName === undefined) {
+    const [rawName] = this.commandArgs(update);
+    if (rawName === undefined) {
       return this.reply(
         update,
-        'Формат: /catalog_handwriting_create <formatVersion> <name_with_underscores>',
+        'Формат: /catalog_handwriting_create <name_with_underscores>',
       );
     }
     const profile = await this.catalogAdmin.createPresetHandwriting(
       user,
       rawName.replaceAll('_', ' '),
-      formatVersion,
     );
     return this.reply(
       update,
@@ -4627,6 +5122,9 @@ export class BotService {
     user: User,
   ): Promise<BotResponse> {
     const session = await this.getSession(user.id);
+    if (session?.state === BotSessionState.CUSTOM_HANDWRITING_WIZARD) {
+      return this.handleCustomHandwritingText(update, user, session.flowData);
+    }
     if (
       session?.state === BotSessionState.ADMIN_TARIFF_WIZARD ||
       session?.state === BotSessionState.ADMIN_PRICING_INPUT
@@ -4686,6 +5184,38 @@ export class BotService {
       this.orderFlowData(session.flowData),
     );
     return this.urgencyResponse(update);
+  }
+
+  private async handleCustomHandwritingText(
+    update: ParsedBotUpdate,
+    user: User,
+    flowData: unknown,
+  ): Promise<BotResponse> {
+    if (this.customHandwriting === undefined || update.action.kind !== 'text') {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    const flow = this.record(flowData);
+    const name = update.action.text.trim();
+    if (flow?.step === 'name') {
+      const profile = await this.customHandwriting.create(user, name);
+      await this.setSession(
+        user.id,
+        BotSessionState.CUSTOM_HANDWRITING_WIZARD,
+        undefined,
+        undefined,
+        { step: 'upload', profileId: profile.id },
+      );
+      return this.handwritingUploadScreen(update);
+    }
+    if (flow?.step === 'rename' && typeof flow.profileId === 'string') {
+      await this.customHandwriting.rename(user, flow.profileId, name);
+      await this.clearSession(user.id);
+      return this.showCustomHandwritingCard(update, user, flow.profileId);
+    }
+    return this.reply(
+      update,
+      'Сейчас ожидается файл образцов. Отправь JSON документом или вернись в «Мои шрифты».',
+    );
   }
 
   private async handleAdminText(
@@ -5434,6 +5964,81 @@ export class BotService {
   ): Promise<BotResponse> {
     const session = await this.getSession(user.id);
     if (
+      session?.state === BotSessionState.CUSTOM_HANDWRITING_WIZARD &&
+      update.action.kind === 'document'
+    ) {
+      const flow = this.record(session.flowData);
+      if (
+        flow?.step !== 'upload' ||
+        typeof flow.profileId !== 'string' ||
+        this.customHandwriting === undefined ||
+        this.telegramFiles === undefined
+      ) {
+        return this.reply(update, BOT_MESSAGES.STALE_SCREEN);
+      }
+      const stream = await this.telegramFiles.download(update.action.fileId);
+      const result = await this.customHandwriting.acceptSamples(
+        user,
+        flow.profileId,
+        {
+          originalName: update.action.fileName,
+          declaredMimeType: update.action.mimeType,
+          declaredSize: update.action.fileSize,
+          stream,
+        },
+      );
+      if (result.missingGlyphs.length > 0) {
+        const visible = result.missingGlyphs.slice(0, 12).map(escapeHtml);
+        return this.screen(
+          update,
+          [
+            '<b>⚠️ Не хватает образцов</b>',
+            '',
+            `Не удалось найти: ${visible.join(', ')}${result.missingGlyphs.length > visible.length ? ` и ещё ${result.missingGlyphs.length - visible.length}` : ''}.`,
+            'Добавь недостающие символы и отправь файл повторно.',
+          ].join('\n'),
+          navigationKeyboard(
+            [
+              [
+                {
+                  text: '📄 Скачать шаблон',
+                  callback_data: BOT_CALLBACKS.HANDWRITING_TEMPLATE,
+                },
+              ],
+            ],
+            BOT_CALLBACKS.MY_HANDWRITINGS,
+          ),
+        );
+      }
+      const preview = result.preview;
+      return this.screen(
+        update,
+        [
+          '<b>✍️ Создание своего шрифта · 4 из 5</b>',
+          '',
+          'Файл прошёл проверку.',
+          '',
+          '<b>Предпросмотр состава</b>',
+          `• Символов: ${preview?.glyphCount ?? 0}`,
+          `• Штрихов: ${preview?.strokeCount ?? 0}`,
+          `• Точек: ${preview?.pointCount ?? 0}`,
+          '',
+          '<i>Подтверди обработку. После подтверждения файл нельзя заменить до завершения job.</i>',
+        ].join('\n'),
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '✅ Запустить обработку',
+                callback_data: `handwriting:confirm:${flow.profileId}`,
+              },
+            ],
+          ],
+          BOT_CALLBACKS.MY_HANDWRITINGS,
+        ),
+      );
+    }
+    if (
       session?.state === BotSessionState.AWAITING_PAYMENT_EVIDENCE &&
       session.orderId !== null &&
       update.action.kind === 'document'
@@ -5827,16 +6432,16 @@ export class BotService {
   private async setSession(
     userId: string,
     state: BotSessionState,
-    orderId: string,
+    orderId?: string,
     returnState?: BotSessionState,
-    flowData?: OrderFlowData,
+    flowData?: unknown,
   ): Promise<void> {
     await this.prisma.botSession.upsert({
       where: { userId },
       create: {
         userId,
         state,
-        orderId,
+        orderId: orderId ?? null,
         returnState: returnState ?? null,
         flowData:
           flowData === undefined
@@ -5846,7 +6451,7 @@ export class BotService {
       },
       update: {
         state,
-        orderId,
+        orderId: orderId ?? null,
         returnState: returnState ?? null,
         flowData:
           flowData === undefined

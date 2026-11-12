@@ -124,6 +124,7 @@ describe('CatalogQueryService', () => {
           ownerId: 'user-id',
           type: 'CUSTOM',
           assets: { some: { status: 'ACTIVE' } },
+          preparation: { is: { status: 'COMPLETED' } },
         }),
       }),
     );

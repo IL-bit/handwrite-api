@@ -19,6 +19,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { BOT_MESSAGES } from './bot.constants.js';
 import { formatDeliveryInterval } from '../delivery/delivery-time.js';
 import { BotService, type BotResponse } from './bot.service.js';
+import { escapeHtml } from './telegram-ui.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -488,6 +489,7 @@ export class TelegramTransport
   private async runNotificationDelivery(): Promise<void> {
     try {
       await this.deliverPendingNotification();
+      await this.deliverBotNotification();
       await this.deliverPendingPaymentNotification();
       await this.deliverInvoiceExpiredNotification();
       await this.deliverPendingDeliveryNotification();
@@ -496,6 +498,174 @@ export class TelegramTransport
         { errorCode: 'TELEGRAM_NOTIFICATION_WORKER_FAILED' },
         'Telegram notification worker failed',
       );
+    }
+  }
+
+  private async deliverBotNotification(): Promise<void> {
+    if (this.bot === undefined || this.prisma === undefined) return;
+    const staleBefore = new Date(Date.now() - 5 * 60 * 1_000);
+    const notification = await this.prisma.botNotification.findFirst({
+      where: {
+        attempts: { lt: 5 },
+        availableAt: { lte: new Date() },
+        OR: [
+          { status: TelegramNotificationStatus.PENDING },
+          {
+            status: TelegramNotificationStatus.PROCESSING,
+            lockedAt: { lt: staleBefore },
+          },
+        ],
+      },
+      orderBy: { createdAt: 'asc' },
+      include: { user: { select: { telegramId: true } } },
+    });
+    if (notification === null) return;
+    const claimed = await this.prisma.botNotification.updateMany({
+      where: {
+        id: notification.id,
+        attempts: notification.attempts,
+        OR: [
+          { status: TelegramNotificationStatus.PENDING },
+          {
+            status: TelegramNotificationStatus.PROCESSING,
+            lockedAt: { lt: staleBefore },
+          },
+        ],
+      },
+      data: {
+        status: TelegramNotificationStatus.PROCESSING,
+        attempts: { increment: 1 },
+        lockedAt: new Date(),
+        lastErrorCode: null,
+      },
+    });
+    if (claimed.count !== 1) return;
+    try {
+      const payload = isRecord(notification.payload)
+        ? notification.payload
+        : {};
+      let text: string;
+      let inlineKeyboard: Array<Array<{ text: string; callback_data: string }>>;
+      if (notification.type === 'HANDWRITING_READY') {
+        const name =
+          typeof payload.profileName === 'string'
+            ? payload.profileName
+            : 'Мой шрифт';
+        const profileId =
+          typeof payload.profileId === 'string' ? payload.profileId : '';
+        text = `<b>✅ Шрифт готов</b>\n\n«${escapeHtml(name)}» прошёл проверку и подготовлен для compiler. Он появится в заказе после публикации правила цены.`;
+        inlineKeyboard = [
+          ...(profileId === ''
+            ? []
+            : [
+                [
+                  {
+                    text: '✍️ Открыть шрифт',
+                    callback_data: `handwriting:view:${profileId}`,
+                  },
+                ],
+              ]),
+          [{ text: '🏠 Главное меню', callback_data: 'event:home' }],
+        ];
+      } else if (notification.type === 'CATALOG_READINESS_ALERT') {
+        const issues: Record<string, unknown>[] = Array.isArray(payload.issues)
+          ? payload.issues
+              .flatMap((issue) => (isRecord(issue) ? [issue] : []))
+              .slice(0, 8)
+          : [];
+        text = [
+          '<b>⚠️ Каталог требует настройки</b>',
+          '',
+          payload.ready === true
+            ? 'Стандартный заказ доступен, но часть возможностей ограничена.'
+            : 'Клиенты сейчас не могут полностью оформить стандартный заказ.',
+          '',
+          ...issues.map((issue, index) => {
+            const title =
+              typeof issue.title === 'string'
+                ? issue.title
+                : 'Проблема каталога';
+            return `${index + 1}. ${issue.severity === 'WARNING' ? '⚠️' : '❌'} ${escapeHtml(title)}`;
+          }),
+          '',
+          'Исправь блокирующие пункты — бот проверит состояние повторно.',
+        ].join('\n');
+        inlineKeyboard = [
+          ...issues.flatMap((issue) => {
+            if (
+              typeof issue.repairAction !== 'string' ||
+              typeof issue.repairLabel !== 'string'
+            ) {
+              return [];
+            }
+            return [
+              [
+                {
+                  text: issue.repairLabel,
+                  callback_data: issue.repairAction,
+                },
+              ],
+            ];
+          }),
+          [
+            {
+              text: '🔄 Проверить снова',
+              callback_data: 'admin:catalog:readiness',
+            },
+          ],
+        ];
+      } else if (notification.type === 'CATALOG_READINESS_RESOLVED') {
+        const titles = Array.isArray(payload.titles)
+          ? payload.titles.filter(
+              (title): title is string => typeof title === 'string',
+            )
+          : [];
+        text = [
+          '<b>✅ Проблема каталога исправлена</b>',
+          '',
+          ...titles.slice(0, 8).map((title) => `• ${escapeHtml(title)}`),
+          '',
+          'Состояние перечитано из базы без перезапуска.',
+        ].join('\n');
+        inlineKeyboard = [
+          [
+            {
+              text: '🩺 Проверить каталог',
+              callback_data: 'admin:catalog:readiness',
+            },
+          ],
+        ];
+      } else {
+        throw new Error('UNSUPPORTED_BOT_NOTIFICATION');
+      }
+      await this.bot.telegram.sendMessage(
+        notification.user.telegramId.toString(),
+        text,
+        {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: inlineKeyboard },
+        },
+      );
+      await this.prisma.botNotification.update({
+        where: { id: notification.id },
+        data: {
+          status: TelegramNotificationStatus.SENT,
+          lockedAt: null,
+        },
+      });
+    } catch {
+      const exhausted = notification.attempts + 1 >= 5;
+      await this.prisma.botNotification.update({
+        where: { id: notification.id },
+        data: {
+          status: exhausted
+            ? TelegramNotificationStatus.FAILED
+            : TelegramNotificationStatus.PENDING,
+          lockedAt: null,
+          lastErrorCode: 'BOT_NOTIFICATION_SEND_FAILED',
+          availableAt: new Date(Date.now() + 30_000),
+        },
+      });
     }
   }
 

@@ -130,6 +130,12 @@ Remove-Variable secureToken, secureWebhook, botToken, webhookSecret, body
 
 Список шрифтов всегда начинается с системных профилей `Inter`, затем `Montserrat`. После них бот запрашивает из базы только активные custom-профили текущего пользователя с активным проверенным asset. Публикация прайса блокируется, если системный профиль, его asset или явный коэффициент отсутствует.
 
+В разделе `Мои шрифты` клиент может самостоятельно создать `CUSTOM`-профиль. Мастер принимает только JSON vector asset v1 размером до 2 МБ: сервер проверяет расширение, MIME, JSON-сигнатуру, точную compiler schema, лимиты геометрии и покрытие обязательной кириллицы, латиницы, цифр и знаков. `ownerId`, тип, format/schema version, storage key и статусы определяет сервер. После текстового preview клиент отдельно подтверждает запуск; DB-job активирует профиль только в одной транзакции с созданием проверенного asset. Исходный файл хранится в private storage и удаляется после успешной или неуспешной обработки. Образцы не используются для обучения.
+
+Общие опубликованные правила `CUSTOM_DEFAULT` задают коэффициент и одноразовую стоимость подготовки для новых пользовательских шрифтов. До их публикации готовый custom-профиль остаётся в карточке владельца, но не предлагается в заказе.
+
+Административная кнопка `🩺 Проверить готовность каталога` использует тот же read-only readiness service, что и блокировка нового заказа. Открытые проблемы имеют устойчивый fingerprint в БД; одинаковая проблема не создаёт уведомление чаще одного раза в сутки. Исправление закрывает issue и создаёт одно уведомление `✅`.
+
 Публичные команды:
 
 | Команда   | Назначение                                                   |
@@ -170,7 +176,7 @@ Remove-Variable secureToken, secureWebhook, botToken, webhookSecret, body
 /catalog_tool_active <id> <on|off>
 /catalog_media_create <code> <true|false> <name_with_underscores>
 /catalog_media_active <id> <on|off>
-/catalog_handwriting_create <formatVersion> <name_with_underscores>
+/catalog_handwriting_create <name_with_underscores>
 /catalog_handwriting_status <id> <DRAFT|ACTIVE|INACTIVE>
 ```
 
@@ -354,7 +360,8 @@ Remove-Variable secureToken, botToken, body
 ## Известные ограничения интерфейса
 
 - Списки тарифов, инструментов, носителей и профилей почерка показываются страницами по 8 сущностей.
-- `Inter` и `Montserrat` создаются migration и получают prototype asset при bootstrap. Для остальных профилей установка и проверка фактического handwriting asset остаётся отдельной операторской процедурой компилятора.
+- `Inter` и `Montserrat` создаются migration/bootstrap и получают разные встроенные single-stroke assets с ожидаемыми checksum. Readiness блокирует общий prototype, одинаковые assets и несовпадение с release checksum. Эти project-authored assets всё ещё требуют визуальной и аппаратной owner acceptance; они не являются автоматически сконвертированными TTF/OTF outlines.
+- Self-service не трассирует фото, PDF, TTF или OTF. Клиент загружает уже векторизованную stroke-геометрию JSON v1 по выданному шаблону. Автоматическая raster/vector conversion не включена, потому что без ручной проверки она может создать двойные контуры и небезопасную траекторию плоттера.
 - Разделы компиляции, производства, архивов и выдачи используют существующие списки и проверки доменных сервисов; safety-critical операции по-прежнему требуют отдельного подтверждения.
 - `copy_text` поддерживается Telegram Bot API, но отсутствует в типах `telegraf@4.16.3`; в проекте используется узкий локальный тип кнопки и единая проверенная точка сериализации в transport.
-- Ручная приёмка должна выполняться двумя пользователями на актуальных Telegram Desktop и мобильном клиенте после применения migrations `20261112180000_bot_checkout_flow` и `20261112210000_system_handwriting_profiles`.
+- Ручная приёмка должна выполняться двумя пользователями и одним администратором на актуальных Telegram Desktop и мобильном клиенте после применения migrations `20261112180000_bot_checkout_flow`, `20261112210000_system_handwriting_profiles` и `20261112230000_custom_handwriting_and_catalog_readiness`.

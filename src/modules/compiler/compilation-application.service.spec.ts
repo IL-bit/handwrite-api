@@ -57,7 +57,11 @@ describe('CompilationApplicationService', () => {
       where: expect.objectContaining({
         id: 'foreign-custom-id',
         OR: expect.arrayContaining([
-          expect.objectContaining({ type: 'CUSTOM', ownerId: 'client-id' }),
+          expect.objectContaining({
+            type: 'CUSTOM',
+            ownerId: 'client-id',
+            preparation: { is: { status: 'COMPLETED' } },
+          }),
         ]),
       }),
     });

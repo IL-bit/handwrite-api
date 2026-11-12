@@ -15,6 +15,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { SYSTEM_HANDWRITING_PROFILES } from '../catalog/system-handwriting.js';
 import { sha256, stableJson } from './compiler-configuration.js';
 import { createPrototypeHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
+import { createSystemHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
 
 function isUniqueConstraintError(error: unknown): boolean {
   return (
@@ -42,7 +43,7 @@ export class CompilerResourcesService implements OnApplicationBootstrap {
         },
         update: {},
       });
-      await this.ensureActivePrototypeAsset(profile.id);
+      await this.ensureSystemAsset(profile.id, systemProfile.code);
     }
   }
 
@@ -56,7 +57,7 @@ export class CompilerResourcesService implements OnApplicationBootstrap {
     if (
       profile === null ||
       profile.type !== HandwritingProfileType.PRESET ||
-      profile.status !== HandwritingProfileStatus.ACTIVE ||
+      profile.status === HandwritingProfileStatus.INACTIVE ||
       profile.formatVersion !== 1
     ) {
       throw new NotFoundException(
@@ -64,6 +65,34 @@ export class CompilerResourcesService implements OnApplicationBootstrap {
       );
     }
     return this.ensureActivePrototypeAsset(profileId, admin);
+  }
+
+  async repairSystemAsset(admin: User, code: 'INTER' | 'MONTSERRAT') {
+    if (admin.role !== UserRole.ADMIN || admin.isBlocked) {
+      throw new ForbiddenException('Admin access required');
+    }
+    const expected = SYSTEM_HANDWRITING_PROFILES.find(
+      (profile) => profile.code === code,
+    );
+    if (expected === undefined)
+      throw new NotFoundException('System profile not found');
+    const profile = await this.prisma.handwritingProfile.upsert({
+      where: { systemCode: code },
+      create: {
+        type: HandwritingProfileType.PRESET,
+        systemCode: code,
+        name: expected.name,
+        status: HandwritingProfileStatus.ACTIVE,
+        formatVersion: 1,
+      },
+      update: {
+        ownerId: null,
+        type: HandwritingProfileType.PRESET,
+        status: HandwritingProfileStatus.ACTIVE,
+        formatVersion: 1,
+      },
+    });
+    return this.ensureSystemAsset(profile.id, code, true);
   }
 
   private async ensureActivePrototypeAsset(profileId: string, admin?: User) {
@@ -104,6 +133,57 @@ export class CompilerResourcesService implements OnApplicationBootstrap {
       if (!isUniqueConstraintError(error)) throw error;
       const concurrent = await this.prisma.handwritingAsset.findFirst({
         where: { profileId, status: HandwritingAssetStatus.ACTIVE },
+      });
+      if (concurrent === null) throw error;
+      return concurrent;
+    }
+  }
+
+  private async ensureSystemAsset(
+    profileId: string,
+    code: 'INTER' | 'MONTSERRAT',
+    force = false,
+  ) {
+    const expected = createSystemHandwritingAsset(code);
+    const expectedChecksum = sha256(stableJson(expected));
+    const existing = await this.prisma.handwritingAsset.findFirst({
+      where: { profileId, status: HandwritingAssetStatus.ACTIVE },
+    });
+    if (existing?.sha256 === expectedChecksum) return existing;
+    const prototypeChecksum = sha256(
+      stableJson(createPrototypeHandwritingAsset()),
+    );
+    if (!force && existing !== null && existing.sha256 !== prototypeChecksum) {
+      return existing;
+    }
+    const latest = await this.prisma.handwritingAsset.findFirst({
+      where: { profileId },
+      orderBy: { version: 'desc' },
+    });
+    try {
+      return await this.prisma.$transaction(async (transaction) => {
+        await transaction.handwritingAsset.updateMany({
+          where: { profileId, status: HandwritingAssetStatus.ACTIVE },
+          data: { status: HandwritingAssetStatus.RETIRED },
+        });
+        return transaction.handwritingAsset.create({
+          data: {
+            profileId,
+            version: (latest?.version ?? 0) + 1,
+            schemaVersion: expected.schemaVersion,
+            data: expected as unknown as Prisma.InputJsonValue,
+            sha256: expectedChecksum,
+          },
+        });
+      });
+    } catch (error) {
+      if (!isUniqueConstraintError(error)) throw error;
+      const concurrent = await this.prisma.handwritingAsset.findFirst({
+        where: {
+          profileId,
+          status: HandwritingAssetStatus.ACTIVE,
+          sha256: expectedChecksum,
+        },
       });
       if (concurrent === null) throw error;
       return concurrent;

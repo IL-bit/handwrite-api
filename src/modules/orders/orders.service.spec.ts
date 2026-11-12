@@ -50,7 +50,11 @@ describe('OrdersService', () => {
         id: 'foreign-custom-id',
         assets: { some: { status: 'ACTIVE' } },
         OR: expect.arrayContaining([
-          expect.objectContaining({ type: 'CUSTOM', ownerId: 'user-id' }),
+          expect.objectContaining({
+            type: 'CUSTOM',
+            ownerId: 'user-id',
+            preparation: { is: { status: 'COMPLETED' } },
+          }),
           expect.objectContaining({
             type: 'PRESET',
             systemCode: { in: ['INTER', 'MONTSERRAT'] },

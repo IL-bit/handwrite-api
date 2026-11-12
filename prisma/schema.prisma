@@ -47,6 +47,8 @@ model User {
   pricingConfigurations   PricingConfigurationVersion[] @relation("PricingConfigurationCreator")
   publishedPricing        PricingConfigurationVersion[] @relation("PricingConfigurationPublisher")
   handwritingProfiles     HandwritingProfile[]
+  handwritingPreparations HandwritingPreparation[]
+  botNotifications        BotNotification[]
   drawingAssessments      OrderDrawingAssessment[]      @relation("DrawingAssessmentActor")
   adminAuditEvents        AdminAuditEvent[]
   reviewedPayments        PaymentAttempt[]              @relation("PaymentAttemptReviewer")
@@ -138,6 +140,7 @@ enum BotSessionState {
   ADMIN_TARIFF_WIZARD
   ADMIN_PRICING_INPUT
   ADMIN_PRICING_PUBLISH_CONFIRMATION
+  CUSTOM_HANDWRITING_WIZARD
 }
 
 enum TelegramNotificationStatus {
@@ -438,10 +441,93 @@ model HandwritingProfile {
   orders            Order[]
   assets            HandwritingAsset[]
   compilations      Compilation[]
+  preparation       HandwritingPreparation?
 
   @@index([type, status])
   @@index([ownerId, status])
   @@map("handwriting_profiles")
+}
+
+enum HandwritingPreparationStatus {
+  AWAITING_UPLOAD
+  AWAITING_CONFIRMATION
+  PENDING
+  PROCESSING
+  NEEDS_SAMPLES
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+model HandwritingPreparation {
+  id               String                       @id @default(cuid())
+  profileId        String                       @unique @map("profile_id")
+  profile          HandwritingProfile           @relation(fields: [profileId], references: [id], onDelete: Restrict)
+  ownerId          String                       @map("owner_id")
+  owner            User                         @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  status           HandwritingPreparationStatus @default(AWAITING_UPLOAD)
+  storageKey       String?                      @unique @map("storage_key") @db.VarChar(512)
+  sampleSha256     String?                      @map("sample_sha256") @db.Char(64)
+  sampleSizeBytes  BigInt?                      @map("sample_size_bytes")
+  detectedMimeType String?                      @map("detected_mime_type") @db.VarChar(127)
+  preview          Json?
+  missingGlyphs    Json?                        @map("missing_glyphs")
+  errorCode        String?                      @map("error_code") @db.VarChar(64)
+  attempts         Int                          @default(0)
+  availableAt      DateTime                     @default(now()) @map("available_at")
+  lockedAt         DateTime?                    @map("locked_at")
+  completedAt      DateTime?                    @map("completed_at")
+  createdAt        DateTime                     @default(now()) @map("created_at")
+  updatedAt        DateTime                     @updatedAt @map("updated_at")
+
+  @@index([status, availableAt])
+  @@index([ownerId, status])
+  @@map("handwriting_preparations")
+}
+
+model BotNotification {
+  id             String                     @id @default(cuid())
+  userId         String                     @map("user_id")
+  user           User                       @relation(fields: [userId], references: [id], onDelete: Restrict)
+  type           String                     @db.VarChar(64)
+  payload        Json
+  idempotencyKey String                     @unique @map("idempotency_key") @db.VarChar(191)
+  status         TelegramNotificationStatus @default(PENDING)
+  attempts       Int                        @default(0)
+  availableAt    DateTime                   @default(now()) @map("available_at")
+  lockedAt       DateTime?                  @map("locked_at")
+  lastErrorCode  String?                    @map("last_error_code") @db.VarChar(64)
+  createdAt      DateTime                   @default(now()) @map("created_at")
+  updatedAt      DateTime                   @updatedAt @map("updated_at")
+
+  @@index([status, availableAt])
+  @@map("bot_notifications")
+}
+
+enum CatalogIssueSeverity {
+  BLOCKING
+  WARNING
+}
+
+enum CatalogIssueStatus {
+  OPEN
+  RESOLVED
+}
+
+model CatalogIssueState {
+  fingerprint     String               @id @db.Char(64)
+  code            String               @db.VarChar(64)
+  severity        CatalogIssueSeverity
+  status          CatalogIssueStatus   @default(OPEN)
+  details         Json
+  firstDetectedAt DateTime             @default(now()) @map("first_detected_at")
+  lastDetectedAt  DateTime             @default(now()) @map("last_detected_at")
+  lastNotifiedAt  DateTime?            @map("last_notified_at")
+  resolvedAt      DateTime?            @map("resolved_at")
+  updatedAt       DateTime             @updatedAt @map("updated_at")
+
+  @@index([status, severity])
+  @@map("catalog_issue_states")
 }
 
 enum ContentCategory {

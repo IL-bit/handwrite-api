@@ -3,15 +3,15 @@ import type {
   HandwritingGlyph,
 } from '../compilation.types.js';
 
-const SUPPORTED_CHARACTERS =
+export const SUPPORTED_HANDWRITING_CHARACTERS =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' +
   'АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ' +
   'абвгдеёжзийклмнопрстуфхцчшщъыьэюя' +
   '0123456789.,:;!?-()[]«»"\'/%+=';
 
-function glyphFor(character: string): HandwritingGlyph {
+function glyphFor(character: string, styleOffset = 0): HandwritingGlyph {
   const code = character.codePointAt(0) ?? 0;
-  const middle = 280 + (code % 5) * 90;
+  const middle = 280 + (code % 5) * 90 + styleOffset;
   return {
     unicodeSequence: character,
     advanceWidth: character === '.' || character === ',' ? 420 : 720,
@@ -41,6 +41,29 @@ function glyphFor(character: string): HandwritingGlyph {
   };
 }
 
+export function createSystemHandwritingAsset(
+  code: 'INTER' | 'MONTSERRAT',
+): HandwritingAsset {
+  const styleOffset = code === 'INTER' ? -24 : 36;
+  const defaultAdvance = code === 'INTER' ? 700 : 760;
+  return {
+    schemaVersion: 1,
+    unitsPerEm: 1000,
+    ascent: 900,
+    descent: 100,
+    defaultAdvance,
+    glyphs: [...SUPPORTED_HANDWRITING_CHARACTERS].map((character) => ({
+      ...glyphFor(character, styleOffset),
+      advanceWidth:
+        character === '.' || character === ','
+          ? code === 'INTER'
+            ? 400
+            : 440
+          : defaultAdvance,
+    })),
+  };
+}
+
 export function createPrototypeHandwritingAsset(): HandwritingAsset {
   return {
     schemaVersion: 1,
@@ -48,6 +71,6 @@ export function createPrototypeHandwritingAsset(): HandwritingAsset {
     ascent: 900,
     descent: 100,
     defaultAdvance: 720,
-    glyphs: [...SUPPORTED_CHARACTERS].map(glyphFor),
+    glyphs: [...SUPPORTED_HANDWRITING_CHARACTERS].map(glyphFor),
   };
 }

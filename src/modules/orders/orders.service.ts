@@ -7,6 +7,7 @@ import {
 import type { Order, Prisma, User } from '../../generated/prisma/client.js';
 import {
   HandwritingAssetStatus,
+  HandwritingPreparationStatus,
   HandwritingProfileStatus,
   HandwritingProfileType,
   DocumentAnalysisStatus,
@@ -290,7 +291,13 @@ export class OrdersService {
                 ownerId: null,
                 systemCode: { in: SYSTEM_HANDWRITING_CODES },
               },
-              { type: HandwritingProfileType.CUSTOM, ownerId: user.id },
+              {
+                type: HandwritingProfileType.CUSTOM,
+                ownerId: user.id,
+                preparation: {
+                  is: { status: HandwritingPreparationStatus.COMPLETED },
+                },
+              },
             ],
           },
         }),

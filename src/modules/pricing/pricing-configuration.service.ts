@@ -18,6 +18,7 @@ import {
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import {
+  CUSTOM_HANDWRITING_PRICING_KEY,
   SYSTEM_HANDWRITING_CODES,
   SYSTEM_HANDWRITING_PROFILES,
 } from '../catalog/system-handwriting.js';
@@ -272,6 +273,7 @@ export class PricingConfigurationService {
   ) {
     if (
       amountKgs !== null &&
+      profileId !== CUSTOM_HANDWRITING_PRICING_KEY &&
       (await this.prisma.handwritingProfile.count({
         where: { id: profileId, type: 'CUSTOM', status: 'ACTIVE' },
       })) !== 1
@@ -501,6 +503,7 @@ export class PricingConfigurationService {
     profileId: string,
     value: string | null,
   ): Promise<void> {
+    if (profileId === CUSTOM_HANDWRITING_PRICING_KEY) return;
     if (
       value !== null &&
       (await this.prisma.handwritingProfile.count({
@@ -571,7 +574,7 @@ export class PricingConfigurationService {
         ...Object.keys(rules.handwritingCoefficients ?? {}),
         ...Object.keys(rules.customHandwritingSetupPrices ?? {}),
       ]),
-    ];
+    ].filter((id) => id !== CUSTOM_HANDWRITING_PRICING_KEY);
     if (
       (await this.prisma.handwritingProfile.count({
         where: {
