@@ -4,20 +4,19 @@ import { CatalogQueryService } from './catalog-query.service.js';
 
 describe('CatalogQueryService', () => {
   it('uses the published pricing projection for the current tariff query', async () => {
-    const findFirst = jest.fn(
-      async ({ where }: { where: { status: string } }) =>
-        where.status === 'PUBLISHED'
-          ? {
-              id: 'published-id',
-              version: 4,
-              rules: {
-                tariffPricesByVersion: {
-                  current: '10',
-                  scheduled: '12',
-                },
+    const findFirst = jest.fn(({ where }: { where: { status: string } }) =>
+      where.status === 'PUBLISHED'
+        ? {
+            id: 'published-id',
+            version: 4,
+            rules: {
+              tariffPricesByVersion: {
+                current: '10',
+                scheduled: '12',
               },
-            }
-          : null,
+            },
+          }
+        : null,
     );
     const findMany = jest.fn().mockResolvedValue([]);
     const service = new CatalogQueryService({
@@ -40,19 +39,18 @@ describe('CatalogQueryService', () => {
   });
 
   it('offers only active tools with an explicit published category rule', async () => {
-    const findFirst = jest.fn(
-      async ({ where }: { where: { status: string } }) =>
-        where.status === 'PUBLISHED'
-          ? {
-              id: 'published-id',
-              version: 1,
-              rules: {
-                toolChargesByToolAndCategory: {
-                  'priced-tool:MAIN_TEXT': '0',
-                },
+    const findFirst = jest.fn(({ where }: { where: { status: string } }) =>
+      where.status === 'PUBLISHED'
+        ? {
+            id: 'published-id',
+            version: 1,
+            rules: {
+              toolChargesByToolAndCategory: {
+                'priced-tool:MAIN_TEXT': '0',
               },
-            }
-          : null,
+            },
+          }
+        : null,
     );
     const service = new CatalogQueryService({
       pricingConfigurationVersion: { findFirst },

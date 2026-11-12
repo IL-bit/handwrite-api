@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { UserRole } from '../../generated/prisma/enums.js';
 import { jest } from '@jest/globals';
 import { BOT_CALLBACKS, BOT_MESSAGES } from './bot.constants.js';
@@ -346,5 +347,96 @@ describe('BotService', () => {
     expect(keyboard).toContain('admin:catalog:media');
     expect(keyboard).toContain('admin:catalog:handwriting');
     expect(keyboard).not.toContain('скоро');
+  });
+
+  it('shows the missing pricing field and a recovery action to an admin', async () => {
+    const prisma = {
+      processedTelegramUpdate: {
+        create: jest.fn().mockResolvedValue({}),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      botSession: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+    const user = {
+      id: 'admin-user',
+      telegramId: BigInt(TELEGRAM_ID),
+      role: UserRole.ADMIN,
+      isBlocked: false,
+    };
+    const pricing = {
+      createDraft: jest.fn().mockResolvedValue({ id: 'draft-id' }),
+      preview: jest.fn().mockResolvedValue({
+        version: 1,
+        checksum: 'checksum',
+        changed: true,
+        changedSections: [],
+      }),
+      validateDraft: jest
+        .fn()
+        .mockRejectedValue(
+          new BadRequestException('quoteValidityMinutes is invalid'),
+        ),
+    };
+    const service = new BotService(
+      prisma as never,
+      { upsertTelegramUser: jest.fn().mockResolvedValue(user) } as never,
+      { canActivate: jest.fn().mockResolvedValue(true) } as never,
+      { warn: jest.fn() } as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      pricing as never,
+    );
+
+    const response = await service.process(
+      callbackUpdate(13, BOT_CALLBACKS.ADMIN_PRICING_PREVIEW),
+    );
+
+    expect(response?.text).toContain('Не настроен срок действия расчёта');
+    expect(JSON.stringify(response?.keyboard)).toContain(
+      BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+    );
+  });
+
+  it('opens quote validity input with explicit callback feedback', async () => {
+    const prisma = {
+      processedTelegramUpdate: {
+        create: jest.fn().mockResolvedValue({}),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      botSession: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const user = {
+      id: 'admin-user',
+      telegramId: BigInt(TELEGRAM_ID),
+      role: UserRole.ADMIN,
+      isBlocked: false,
+    };
+    const pricing = {
+      createDraft: jest.fn().mockResolvedValue({ id: 'draft-id' }),
+    };
+    const service = new BotService(
+      prisma as never,
+      { upsertTelegramUser: jest.fn().mockResolvedValue(user) } as never,
+      { canActivate: jest.fn().mockResolvedValue(true) } as never,
+      { warn: jest.fn() } as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      pricing as never,
+    );
+
+    const response = await service.process(
+      callbackUpdate(14, BOT_CALLBACKS.ADMIN_PRICING_VALIDITY),
+    );
+
+    expect(response?.text).toContain('Введите целое количество минут');
+    expect(response?.callbackAnswer).toBe('Теперь отправьте количество минут');
+    expect(prisma.botSession.upsert).toHaveBeenCalled();
   });
 });

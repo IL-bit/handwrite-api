@@ -555,6 +555,17 @@ export class BotService {
         session?.screenMessageId !== undefined &&
         session.screenMessageId !== update.sourceMessageId
       ) {
+        if (
+          callback.startsWith('admin:pricing:') &&
+          (await this.isPricingAdmin(user))
+        ) {
+          const refreshed = await this.showPricingDraft(update, user);
+          return {
+            ...refreshed,
+            presentation: 'new-screen',
+            callbackAnswer: 'Экран обновлён',
+          };
+        }
         return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
       }
     }
@@ -1709,7 +1720,7 @@ export class BotService {
           )
         : [];
     const hasValidity = Number.isSafeInteger(rules?.quoteValidityMinutes);
-    const hasRounding = this.record(rules?.roundingPolicy) !== null;
+    const roundingPolicy = this.record(rules?.roundingPolicy);
     const ruleCount = (name: string) =>
       Object.keys(this.record(rules?.[name]) ?? {}).length;
     const text = [
@@ -1718,7 +1729,7 @@ export class BotService {
       `Статус: Черновик`,
       `Версий тарифов: ${Object.keys(prices ?? {}).length}`,
       `Срок действия расчёта: ${hasValidity ? `${String(rules?.quoteValidityMinutes)} мин.` : 'не настроен'}`,
-      `Округление: ${hasRounding ? 'настроено' : 'не настроено'}`,
+      `Округление: ${roundingPolicy === null ? 'не настроено' : `${String(roundingPolicy.mode)} · ${String(roundingPolicy.scale)}`}`,
       `Доплаты за чертежи: ${ruleCount('drawingPricesByTypeAndComplexity')}`,
       `Правила инструментов: ${ruleCount('toolChargesByToolAndCategory')}`,
       `Правила носителей: ${ruleCount('mediaPrices')}`,
@@ -2446,11 +2457,14 @@ export class BotService {
         step: 'validity',
         draftId: draft.id,
       });
-      return this.screen(
-        update,
-        '<b>⏱ Срок действия расчёта</b>\n\nВведите целое количество минут от 1 до 43200. Это бизнес-решение администратора: бот не подставляет неутверждённое значение.',
-        navigationKeyboard([], BOT_CALLBACKS.ADMIN_PRICING_DRAFT),
-      );
+      return {
+        ...this.screen(
+          update,
+          '<b>⏱ Срок действия расчёта</b>\n\nВведите целое количество минут от 1 до 43200 обычным сообщением. Например, <code>1440</code> — это 24 часа. Значение сохранится только после отправки сообщения.',
+          navigationKeyboard([], BOT_CALLBACKS.ADMIN_PRICING_DRAFT),
+        ),
+        callbackAnswer: 'Теперь отправьте количество минут',
+      };
     }
     const rounding = /^admin:pricing:round:(HALF_UP|UP):(0|2)$/u.exec(callback);
     if (rounding !== null && this.pricingConfiguration !== undefined) {
@@ -2461,7 +2475,8 @@ export class BotService {
         rounding[1] as 'HALF_UP' | 'UP',
         Number(rounding[2]) as 0 | 2,
       );
-      return this.showPricingDraft(update, user);
+      const response = await this.showPricingDraft(update, user);
+      return { ...response, callbackAnswer: 'Округление сохранено' };
     }
     if (callback === BOT_CALLBACKS.ADMIN_PRICING_PREVIEW) {
       return this.previewPricingFromUi(update, user);
@@ -2969,7 +2984,7 @@ export class BotService {
       BotSessionState.ADMIN_TARIFF_WIZARD,
       preview,
     );
-    let changes: string[] = [];
+    const changes: string[] = [];
     if (preview.baseVersionId !== undefined) {
       const base = await this.catalogQuery?.getAdminTariffVersion(
         preview.baseVersionId,
@@ -6027,11 +6042,27 @@ export class BotService {
     let errorCode: string;
     let title: string;
     let description: string;
+    let recoveryRows: BotInlineKeyboard['inline_keyboard'] = [];
     if (error instanceof BadRequestException) {
       errorCode = 'BOT_INVALID_INPUT';
       title = 'Проверьте введённые данные';
+      const pricingValidation =
+        user.role === UserRole.ADMIN
+          ? this.pricingValidationMessage(error.message)
+          : null;
       description =
+        pricingValidation ??
         'Значение не прошло проверку. Исправьте его и повторите действие.';
+      if (pricingValidation !== null) {
+        recoveryRows = [
+          [
+            {
+              text: '🧾 Открыть черновик прайса',
+              callback_data: BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+            },
+          ],
+        ];
+      }
     } else if (error instanceof NotFoundException) {
       errorCode = 'BOT_ENTITY_NOT_FOUND';
       title = 'Объект уже недоступен';
@@ -6066,8 +6097,46 @@ export class BotService {
     return this.screen(
       update,
       `<b>⚠️ ${title}</b>\n\n${description}${adminReference}`,
-      navigationKeyboard(),
+      navigationKeyboard(recoveryRows),
     );
+  }
+
+  private pricingValidationMessage(message: string): string | null {
+    if (message.includes('quoteValidityMinutes')) {
+      return 'Не настроен срок действия расчёта. Откройте черновик, нажмите «Настроить срок расчёта» и отправьте целое количество минут от 1 до 43200.';
+    }
+    if (
+      message.includes('roundingPolicy') ||
+      message.includes('rounding mode') ||
+      message.includes('rounding scale')
+    ) {
+      return 'Не настроено округление. Откройте черновик и выберите один из вариантов HALF_UP или UP.';
+    }
+    if (message.includes('at least one tariff price')) {
+      return 'В черновике нет версии тарифа. Добавьте действующую версию тарифа кнопкой и повторите проверку.';
+    }
+    if (message.includes('inactive tariff')) {
+      return 'Черновик ссылается на неактивный тариф. Активируйте тариф либо удалите его версию из черновика.';
+    }
+    if (message.includes('Tariff prices do not match')) {
+      return 'Цена версии тарифа изменилась или правило устарело. Удалите версию из черновика и добавьте её заново.';
+    }
+    if (message.includes('unknown tariff versions')) {
+      return 'Черновик содержит удалённую или недоступную версию тарифа. Удалите устаревшее правило.';
+    }
+    if (message.includes('unknown drawing rule')) {
+      return 'Черновик содержит неподдерживаемое правило чертежа. Откройте доплаты за чертежи и исправьте правило.';
+    }
+    if (message.includes('unknown tool')) {
+      return 'Черновик ссылается на неактивный или удалённый инструмент. Активируйте его в каталоге либо удалите правило доплаты.';
+    }
+    if (message.includes('unknown media type')) {
+      return 'Черновик ссылается на неактивный или удалённый носитель. Активируйте его в каталоге либо удалите правило доплаты.';
+    }
+    if (message.includes('unknown handwriting profile')) {
+      return 'Черновик ссылается на неактивный или удалённый профиль почерка. Активируйте профиль либо удалите правило.';
+    }
+    return null;
   }
 
   private screen(
