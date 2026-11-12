@@ -333,4 +333,18 @@ describe('BotService', () => {
       'tariff-version-id',
     );
   });
+
+  it('opens every implemented catalog section without placeholder labels', async () => {
+    const { service } = createService(UserRole.ADMIN, true);
+
+    const response = await service.process(
+      callbackUpdate(12, BOT_CALLBACKS.ADMIN_CATALOG),
+    );
+    const keyboard = JSON.stringify(response?.keyboard);
+
+    expect(keyboard).toContain('admin:catalog:tools');
+    expect(keyboard).toContain('admin:catalog:media');
+    expect(keyboard).toContain('admin:catalog:handwriting');
+    expect(keyboard).not.toContain('скоро');
+  });
 });

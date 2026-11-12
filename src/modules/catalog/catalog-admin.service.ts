@@ -132,6 +132,101 @@ export class CatalogAdminService {
     });
   }
 
+  async rescheduleFutureTariffVersion(
+    actor: User,
+    tariffVersionId: string,
+    validFrom: Date,
+  ) {
+    this.assertAdmin(actor);
+    if (!Number.isFinite(validFrom.getTime()) || validFrom <= new Date()) {
+      throw new BadRequestException('validFrom must be in the future');
+    }
+    return this.prisma.$transaction(
+      async (transaction) => {
+        const version = await transaction.tariffVersion.findUnique({
+          where: { id: tariffVersionId },
+          include: { tariff: true },
+        });
+        if (version === null) {
+          throw new NotFoundException('Tariff version not found');
+        }
+        if (version.validFrom <= new Date()) {
+          throw new ConflictException('Only a future version can be moved');
+        }
+        const newer = await transaction.tariffVersion.findFirst({
+          where: {
+            tariffId: version.tariffId,
+            version: { gt: version.version },
+          },
+        });
+        if (newer !== null) {
+          throw new ConflictException('Only the latest version can be moved');
+        }
+        const [orders, quotes, configurations, previous] = await Promise.all([
+          transaction.order.count({ where: { tariffVersionId } }),
+          transaction.priceQuote.count({ where: { tariffVersionId } }),
+          transaction.pricingConfigurationVersion.findMany({
+            where: { status: { in: ['DRAFT', 'PUBLISHED'] } },
+            select: { rules: true },
+          }),
+          transaction.tariffVersion.findFirst({
+            where: {
+              tariffId: version.tariffId,
+              version: { lt: version.version },
+            },
+            orderBy: { version: 'desc' },
+          }),
+        ]);
+        if (
+          orders > 0 ||
+          quotes > 0 ||
+          configurations.some((configuration) =>
+            this.pricingContains(configuration.rules, tariffVersionId),
+          )
+        ) {
+          throw new ConflictException(
+            'Published or used tariff version cannot be moved',
+          );
+        }
+        if (previous !== null && validFrom <= previous.validFrom) {
+          throw new ConflictException(
+            'validFrom must follow the previous version',
+          );
+        }
+        const updated = await transaction.tariffVersion.updateMany({
+          where: { id: version.id, validFrom: version.validFrom },
+          data: { validFrom },
+        });
+        if (updated.count !== 1) {
+          throw new ConflictException('Tariff version was changed');
+        }
+        if (previous !== null) {
+          await transaction.tariffVersion.update({
+            where: { id: previous.id },
+            data: { validTo: validFrom },
+          });
+        }
+        await transaction.adminAuditEvent.create({
+          data: {
+            actorUserId: actor.id,
+            action: 'TARIFF_VERSION_RESCHEDULED',
+            entityType: 'TariffVersion',
+            entityId: version.id,
+            metadata: {
+              previousValidFrom: version.validFrom.toISOString(),
+              validFrom: validFrom.toISOString(),
+            },
+          },
+        });
+        return transaction.tariffVersion.findUniqueOrThrow({
+          where: { id: version.id },
+          include: { tariff: true },
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+  }
+
   async createTool(actor: User, input: CreateToolInput) {
     this.assertAdmin(actor);
     this.assertCode(input.code);
@@ -305,5 +400,18 @@ export class CatalogAdminService {
     if (length === 0 || length > max) {
       throw new BadRequestException(`${field} is invalid`);
     }
+  }
+
+  private pricingContains(value: unknown, tariffVersionId: string): boolean {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      return false;
+    }
+    const prices = (value as Record<string, unknown>).tariffPricesByVersion;
+    return (
+      typeof prices === 'object' &&
+      prices !== null &&
+      !Array.isArray(prices) &&
+      tariffVersionId in prices
+    );
   }
 }

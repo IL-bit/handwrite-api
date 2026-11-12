@@ -77,22 +77,28 @@ export class PricingConfigurationService {
     tariffVersionId: string,
     priceKgs: string,
   ) {
-    return this.updateDraft(actor, draftId, async (rules) => {
-      const tariff = await this.prisma.tariffVersion.findUnique({
-        where: { id: tariffVersionId },
-      });
-      if (tariff === null)
-        throw new NotFoundException('Tariff version not found');
-      const normalized = this.money(priceKgs);
-      if (!tariff.pricePerPageKgs.equals(normalized)) {
-        throw new ConflictException(
-          'Price must match the immutable tariff version',
-        );
-      }
-      const prices = this.ruleMap(rules.tariffPricesByVersion);
-      prices[tariffVersionId] = normalized;
-      rules.tariffPricesByVersion = prices;
-    });
+    return this.updateDraft(
+      actor,
+      draftId,
+      'PRICING_TARIFF_RULE_CHANGED',
+      async (rules) => {
+        const tariff = await this.prisma.tariffVersion.findUnique({
+          where: { id: tariffVersionId },
+        });
+        if (tariff === null)
+          throw new NotFoundException('Tariff version not found');
+        const normalized = this.money(priceKgs);
+        if (!tariff.pricePerPageKgs.equals(normalized)) {
+          throw new ConflictException(
+            'Price must match the immutable tariff version',
+          );
+        }
+        const prices = this.ruleMap(rules.tariffPricesByVersion);
+        prices[tariffVersionId] = normalized;
+        rules.tariffPricesByVersion = prices;
+      },
+      { tariffVersionId },
+    );
   }
 
   async addTariffVersion(
@@ -105,7 +111,7 @@ export class PricingConfigurationService {
       where: {
         id: tariffVersionId,
         tariff: { isActive: true },
-        validTo: null,
+        OR: [{ validTo: null }, { validTo: { gt: new Date() } }],
       },
     });
     if (tariff === null) {
@@ -119,13 +125,33 @@ export class PricingConfigurationService {
     );
   }
 
+  removeTariffVersion(actor: User, draftId: string, tariffVersionId: string) {
+    return this.updateDraft(
+      actor,
+      draftId,
+      'PRICING_TARIFF_RULE_REMOVED',
+      (rules) => {
+        const prices = this.ruleMap(rules.tariffPricesByVersion);
+        delete prices[tariffVersionId];
+        rules.tariffPricesByVersion = prices;
+      },
+      { tariffVersionId },
+    );
+  }
+
   setQuoteValidityMinutes(actor: User, draftId: string, minutes: number) {
     if (!Number.isSafeInteger(minutes) || minutes < 1 || minutes > 43_200) {
       throw new BadRequestException('Quote validity is invalid');
     }
-    return this.updateDraft(actor, draftId, (rules) => {
-      rules.quoteValidityMinutes = minutes;
-    });
+    return this.updateDraft(
+      actor,
+      draftId,
+      'PRICING_VALIDITY_CHANGED',
+      (rules) => {
+        rules.quoteValidityMinutes = minutes;
+      },
+      { minutes },
+    );
   }
 
   setRoundingPolicy(
@@ -134,9 +160,125 @@ export class PricingConfigurationService {
     mode: 'HALF_UP' | 'UP',
     scale: 0 | 2,
   ) {
-    return this.updateDraft(actor, draftId, (rules) => {
-      rules.roundingPolicy = { mode, scale };
-    });
+    return this.updateDraft(
+      actor,
+      draftId,
+      'PRICING_ROUNDING_CHANGED',
+      (rules) => {
+        rules.roundingPolicy = { mode, scale };
+      },
+      { mode, scale },
+    );
+  }
+
+  async setDrawingPrice(
+    actor: User,
+    draftId: string,
+    type: DrawingType,
+    complexity: DrawingComplexity,
+    amountKgs: string | null,
+  ) {
+    return this.setMappedRule(
+      actor,
+      draftId,
+      'drawingPricesByTypeAndComplexity',
+      `${type}:${complexity}`,
+      amountKgs,
+      'PRICING_DRAWING_RULE_CHANGED',
+    );
+  }
+
+  async setToolCharge(
+    actor: User,
+    draftId: string,
+    toolId: string,
+    category: ContentCategory,
+    amountKgs: string | null,
+  ) {
+    if (
+      amountKgs !== null &&
+      (await this.prisma.tool.count({
+        where: { id: toolId, isActive: true },
+      })) !== 1
+    ) {
+      throw new NotFoundException('Active tool not found');
+    }
+    return this.setMappedRule(
+      actor,
+      draftId,
+      'toolChargesByToolAndCategory',
+      `${toolId}:${category}`,
+      amountKgs,
+      'PRICING_TOOL_RULE_CHANGED',
+    );
+  }
+
+  async setMediaPrice(
+    actor: User,
+    draftId: string,
+    mediaTypeId: string,
+    amountKgs: string | null,
+  ) {
+    if (
+      amountKgs !== null &&
+      (await this.prisma.mediaType.count({
+        where: { id: mediaTypeId, isActive: true },
+      })) !== 1
+    ) {
+      throw new NotFoundException('Active media type not found');
+    }
+    return this.setMappedRule(
+      actor,
+      draftId,
+      'mediaPrices',
+      mediaTypeId,
+      amountKgs,
+      'PRICING_MEDIA_RULE_CHANGED',
+    );
+  }
+
+  async setHandwritingCoefficient(
+    actor: User,
+    draftId: string,
+    profileId: string,
+    coefficient: string | null,
+  ) {
+    await this.assertActiveHandwriting(profileId, coefficient);
+    const normalized =
+      coefficient === null ? null : this.coefficient(coefficient);
+    return this.setMappedRule(
+      actor,
+      draftId,
+      'handwritingCoefficients',
+      profileId,
+      normalized,
+      'PRICING_HANDWRITING_COEFFICIENT_CHANGED',
+      true,
+    );
+  }
+
+  async setCustomHandwritingSetupPrice(
+    actor: User,
+    draftId: string,
+    profileId: string,
+    amountKgs: string | null,
+  ) {
+    if (
+      amountKgs !== null &&
+      (await this.prisma.handwritingProfile.count({
+        where: { id: profileId, type: 'CUSTOM', status: 'ACTIVE' },
+      })) !== 1
+    ) {
+      throw new NotFoundException('Active custom handwriting not found');
+    }
+    return this.setMappedRule(
+      actor,
+      draftId,
+      'customHandwritingSetupPrices',
+      profileId,
+      amountKgs,
+      'PRICING_HANDWRITING_SETUP_CHANGED',
+    );
   }
 
   async preview(draftId: string) {
@@ -146,13 +288,24 @@ export class PricingConfigurationService {
     if (draft === null) throw new NotFoundException('Pricing draft not found');
     const published = await this.prisma.pricingConfigurationVersion.findFirst({
       where: { status: PricingConfigurationStatus.PUBLISHED },
+      orderBy: { version: 'desc' },
     });
+    const draftRules = this.ruleMap(draft.rules);
+    const publishedRules = this.ruleMap(published?.rules);
+    const changedSections = [
+      ...new Set([...Object.keys(draftRules), ...Object.keys(publishedRules)]),
+    ].filter(
+      (key) =>
+        canonicalJson(draftRules[key] ?? null) !==
+        canonicalJson(publishedRules[key] ?? null),
+    );
     return {
       version: draft.version,
       checksum: draft.checksum,
       previousChecksum: published?.checksum ?? null,
       changed:
         canonicalJson(draft.rules) !== canonicalJson(published?.rules ?? null),
+      changedSections,
       rules: draft.rules,
     };
   }
@@ -166,6 +319,7 @@ export class PricingConfigurationService {
     const tariffIds = Object.keys(rules.tariffPricesByVersion);
     const tariffs = await this.prisma.tariffVersion.findMany({
       where: { id: { in: tariffIds } },
+      include: { tariff: true },
     });
     if (tariffs.length !== tariffIds.length) {
       throw new BadRequestException(
@@ -173,6 +327,9 @@ export class PricingConfigurationService {
       );
     }
     for (const tariff of tariffs) {
+      if (!tariff.tariff.isActive) {
+        throw new BadRequestException('Pricing references an inactive tariff');
+      }
       const configured = rules.tariffPricesByVersion[tariff.id];
       if (
         configured === undefined ||
@@ -253,7 +410,9 @@ export class PricingConfigurationService {
   private async updateDraft(
     actor: User,
     draftId: string,
+    auditAction: string,
     mutate: (rules: MutableRules) => void | Promise<void>,
+    auditMetadata: Record<string, string | number> = {},
   ) {
     this.assertAdmin(actor);
     const draft = await this.prisma.pricingConfigurationVersion.findFirst({
@@ -263,16 +422,27 @@ export class PricingConfigurationService {
     const rules = structuredClone(draft.rules) as MutableRules;
     await mutate(rules);
     const nextChecksum = checksum(rules);
-    const updated = await this.prisma.pricingConfigurationVersion.updateMany({
-      where: {
-        id: draft.id,
-        status: PricingConfigurationStatus.DRAFT,
-        checksum: draft.checksum,
-      },
-      data: { rules: rules as Prisma.InputJsonValue, checksum: nextChecksum },
+    await this.prisma.$transaction(async (transaction) => {
+      const updated = await transaction.pricingConfigurationVersion.updateMany({
+        where: {
+          id: draft.id,
+          status: PricingConfigurationStatus.DRAFT,
+          checksum: draft.checksum,
+        },
+        data: { rules: rules as Prisma.InputJsonValue, checksum: nextChecksum },
+      });
+      if (updated.count !== 1)
+        throw new ConflictException('Pricing draft was changed');
+      await transaction.adminAuditEvent.create({
+        data: {
+          actorUserId: actor.id,
+          action: auditAction,
+          entityType: 'PricingConfigurationVersion',
+          entityId: draft.id,
+          metadata: auditMetadata,
+        },
+      });
     });
-    if (updated.count !== 1)
-      throw new ConflictException('Pricing draft was changed');
     return this.prisma.pricingConfigurationVersion.findUniqueOrThrow({
       where: { id: draft.id },
     });
@@ -283,6 +453,55 @@ export class PricingConfigurationService {
       throw new BadRequestException('Money value is invalid');
     }
     return new Prisma.Decimal(value).toString();
+  }
+
+  private coefficient(value: string): string {
+    if (!/^(?:1|[2-9]\d{0,7}|1\d{1,7})(?:\.\d{1,4})?$/u.test(value)) {
+      throw new BadRequestException('Coefficient must be at least 1');
+    }
+    return new Prisma.Decimal(value).toString();
+  }
+
+  private async setMappedRule(
+    actor: User,
+    draftId: string,
+    mapName:
+      | 'drawingPricesByTypeAndComplexity'
+      | 'toolChargesByToolAndCategory'
+      | 'mediaPrices'
+      | 'handwritingCoefficients'
+      | 'customHandwritingSetupPrices',
+    key: string,
+    value: string | null,
+    auditAction: string,
+    normalized = false,
+  ) {
+    return this.updateDraft(
+      actor,
+      draftId,
+      auditAction,
+      (rules) => {
+        const map = this.ruleMap(rules[mapName]);
+        if (value === null) delete map[key];
+        else map[key] = normalized ? value : this.money(value);
+        rules[mapName] = map;
+      },
+      { rule: key, operation: value === null ? 'removed' : 'set' },
+    );
+  }
+
+  private async assertActiveHandwriting(
+    profileId: string,
+    value: string | null,
+  ): Promise<void> {
+    if (
+      value !== null &&
+      (await this.prisma.handwritingProfile.count({
+        where: { id: profileId, status: 'ACTIVE' },
+      })) !== 1
+    ) {
+      throw new NotFoundException('Active handwriting profile not found');
+    }
   }
 
   private ruleMap(value: unknown): Record<string, unknown> {
@@ -326,7 +545,7 @@ export class PricingConfigurationService {
     }
     if (
       (await this.prisma.tool.count({
-        where: { id: { in: [...toolIds] } },
+        where: { id: { in: [...toolIds] }, isActive: true },
       })) !== toolIds.size
     ) {
       throw new BadRequestException('Pricing references an unknown tool');
@@ -335,7 +554,7 @@ export class PricingConfigurationService {
     const mediaIds = Object.keys(rules.mediaPrices ?? {});
     if (
       (await this.prisma.mediaType.count({
-        where: { id: { in: mediaIds } },
+        where: { id: { in: mediaIds }, isActive: true },
       })) !== mediaIds.length
     ) {
       throw new BadRequestException('Pricing references an unknown media type');
@@ -348,7 +567,7 @@ export class PricingConfigurationService {
     ];
     if (
       (await this.prisma.handwritingProfile.count({
-        where: { id: { in: handwritingIds } },
+        where: { id: { in: handwritingIds }, status: 'ACTIVE' },
       })) !== handwritingIds.length
     ) {
       throw new BadRequestException(

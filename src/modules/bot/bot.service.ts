@@ -14,6 +14,9 @@ import { Prisma, type User } from '../../generated/prisma/client.js';
 import {
   BotSessionState,
   ContentCategory,
+  DrawingComplexity,
+  DrawingType,
+  HandwritingProfileType,
   HandwritingProfileStatus,
   IncludedDrawingType,
   OrderMediaType,
@@ -53,6 +56,7 @@ import { createAdminMenu } from './keyboards/admin-menu.keyboard.js';
 import { TelegramFileClient } from './telegram-file.client.js';
 import {
   createMainMenu,
+  type BotInlineButton,
   type BotInlineKeyboard,
 } from './keyboards/main-menu.keyboard.js';
 import {
@@ -108,7 +112,12 @@ interface TariffWizardData {
     | 'drawings'
     | 'drawingCount'
     | 'validFrom'
-    | 'preview';
+    | 'preview'
+    | 'reschedule'
+    | 'reschedulePreview';
+  mode?: 'create' | 'edit' | 'reschedule';
+  tariffId?: string;
+  baseVersionId?: string;
   code: TariffCode;
   displayName?: string;
   description?: string;
@@ -117,6 +126,9 @@ interface TariffWizardData {
   includedDrawingCount?: number;
   validFrom?: string;
 }
+
+type PricingRuleKind =
+  'drawing' | 'tool' | 'media' | 'handwriting' | 'handwritingSetup';
 
 interface RateLimitEntry {
   count: number;
@@ -637,8 +649,8 @@ export class BotService {
     }
     const dynamicAdminCallback =
       callback.startsWith('admin:tariff:') ||
-      callback.startsWith('admin:pricing:add:') ||
-      callback.startsWith('admin:pricing:round:') ||
+      callback.startsWith('admin:tariffs:') ||
+      callback.startsWith('admin:pricing:') ||
       callback === BOT_CALLBACKS.ADMIN_PRICING_TARIFFS ||
       callback === BOT_CALLBACKS.ADMIN_PRICING_VALIDITY ||
       callback === BOT_CALLBACKS.ADMIN_PRICING_PREVIEW ||
@@ -1113,7 +1125,7 @@ export class BotService {
   private showCatalogMenu(update: ParsedBotUpdate): BotResponse {
     return this.screen(
       update,
-      '<b>🧰 Каталог</b>\n\nВыберите тип сущности. Сейчас кнопочный мастер доступен для тарифов; остальные разделы остаются защищёнными операторскими функциями до отдельной UX-приёмки.',
+      '<b>🧰 Каталог</b>\n\nВыберите тип сущности. В карточках доступны фактический статус, технический ID и допустимые действия.',
       navigationKeyboard(
         [
           [
@@ -1124,19 +1136,19 @@ export class BotService {
           ],
           [
             {
-              text: '🖊 Инструменты — скоро',
+              text: '🖊 Инструменты',
               callback_data: 'admin:catalog:tools',
             },
           ],
           [
             {
-              text: '📄 Носители — скоро',
+              text: '📄 Носители',
               callback_data: 'admin:catalog:media',
             },
           ],
           [
             {
-              text: '✍️ Профили почерка — скоро',
+              text: '✍️ Профили почерка',
               callback_data: 'admin:catalog:handwriting',
             },
           ],
@@ -1146,10 +1158,404 @@ export class BotService {
     );
   }
 
+  private async showAdminTools(
+    update: ParsedBotUpdate,
+    page = 0,
+  ): Promise<BotResponse> {
+    const result = (await this.catalogQuery?.listAdminTools(page)) ?? [];
+    const tools = result.slice(0, 8);
+    return this.screen(
+      update,
+      tools.length === 0
+        ? '<b>🖊 Инструменты</b>\n\nИнструментов пока нет. Создайте первый через мастер.'
+        : '<b>🖊 Инструменты</b>\n\n🟢 активен · ⚪ неактивен. В заказ попадают только активные инструменты с опубликованным правилом цены.',
+      navigationKeyboard(
+        [
+          ...tools.map((tool) => [
+            {
+              text: `${tool.isActive ? '🟢' : '⚪'} ${tool.displayName}`,
+              callback_data: `admin:catalog:tool:${tool.id}`,
+            },
+          ]),
+          ...this.adminPaginationRows('tools', page, result.length > 8),
+          [
+            {
+              text: '➕ Создать инструмент',
+              callback_data: 'admin:catalog:create:tool',
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_CATALOG,
+      ),
+    );
+  }
+
+  private async showAdminMedia(
+    update: ParsedBotUpdate,
+    page = 0,
+  ): Promise<BotResponse> {
+    const result = (await this.catalogQuery?.listAdminMediaTypes(page)) ?? [];
+    const media = result.slice(0, 8);
+    return this.screen(
+      update,
+      media.length === 0
+        ? '<b>📄 Носители</b>\n\nНосителей пока нет. Создайте первый через мастер.'
+        : '<b>📄 Носители</b>\n\nВ заказ попадают только активные носители с опубликованной ценой, включая явно бесплатную цену 0.',
+      navigationKeyboard(
+        [
+          ...media.map((item) => [
+            {
+              text: `${item.isActive ? '🟢' : '⚪'} ${item.displayName}`,
+              callback_data: `admin:catalog:media:${item.id}`,
+            },
+          ]),
+          ...this.adminPaginationRows('media', page, result.length > 8),
+          [
+            {
+              text: '➕ Создать носитель',
+              callback_data: 'admin:catalog:create:media',
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_CATALOG,
+      ),
+    );
+  }
+
+  private async showAdminHandwritings(
+    update: ParsedBotUpdate,
+    page = 0,
+  ): Promise<BotResponse> {
+    const result =
+      (await this.catalogQuery?.listAdminHandwritingProfiles(page)) ?? [];
+    const profiles = result.slice(0, 8);
+    return this.screen(
+      update,
+      profiles.length === 0
+        ? '<b>✍️ Профили почерка</b>\n\nПрофилей пока нет. Создайте готовый профиль через мастер.'
+        : '<b>✍️ Профили почерка</b>\n\nКлиент видит активные готовые профили и только собственные активные индивидуальные профили с опубликованными правилами.',
+      navigationKeyboard(
+        [
+          ...profiles.map((profile) => [
+            {
+              text: `${profile.status === HandwritingProfileStatus.ACTIVE ? '🟢' : '⚪'} ${profile.name}`,
+              callback_data: `admin:catalog:handwriting:${profile.id}`,
+            },
+          ]),
+          ...this.adminPaginationRows('handwriting', page, result.length > 8),
+          [
+            {
+              text: '➕ Создать готовый профиль',
+              callback_data: 'admin:catalog:create:handwriting',
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_CATALOG,
+      ),
+    );
+  }
+
+  private adminPaginationRows(
+    section: 'tariffs' | 'tools' | 'media' | 'handwriting',
+    page: number,
+    hasNext: boolean,
+  ): BotInlineKeyboard['inline_keyboard'] {
+    if (page === 0 && !hasNext) return [];
+    const prefix =
+      section === 'tariffs' ? 'admin:tariffs:p' : `admin:catalog:${section}:p`;
+    return [
+      [
+        ...(page > 0
+          ? [
+              {
+                text: '◀️',
+                callback_data: `${prefix}:${page - 1}`,
+              } as BotInlineButton,
+            ]
+          : []),
+        { text: `Страница ${page + 1}`, callback_data: `${prefix}:${page}` },
+        ...(hasNext
+          ? [
+              {
+                text: '▶️',
+                callback_data: `${prefix}:${page + 1}`,
+              } as BotInlineButton,
+            ]
+          : []),
+      ],
+    ];
+  }
+
+  private async showAdminCatalogCard(
+    update: ParsedBotUpdate,
+    kind: 'tool' | 'media' | 'handwriting',
+    id: string,
+  ): Promise<BotResponse> {
+    if (kind === 'tool') {
+      const tool = await this.catalogQuery?.getAdminTool(id);
+      if (tool === null || tool === undefined) throw new NotFoundException();
+      return this.screen(
+        update,
+        [
+          `<b>🖊 ${escapeHtml(tool.displayName)}</b>`,
+          '',
+          `Код: ${escapeHtml(tool.code)}`,
+          `Тип: ${tool.type === ToolType.PEN ? 'Ручка' : 'Карандаш'}`,
+          `Цвет: ${escapeHtml(tool.color)}`,
+          `Вариант: ${tool.variant === null ? 'не указан' : escapeHtml(tool.variant)}`,
+          `Статус: ${tool.isActive ? 'Активен' : 'Неактивен'}`,
+          `ID: <code>${escapeHtml(tool.id)}</code>`,
+        ].join('\n'),
+        navigationKeyboard(
+          [
+            [copyButton('📋 Скопировать ID', tool.id)],
+            [
+              {
+                text: tool.isActive ? '⏸ Деактивировать' : '✅ Активировать',
+                callback_data: `admin:catalog:tool:${tool.isActive ? 'off' : 'on'}:${tool.id}`,
+              },
+            ],
+          ],
+          'admin:catalog:tools',
+        ),
+      );
+    }
+    if (kind === 'media') {
+      const media = await this.catalogQuery?.getAdminMediaType(id);
+      if (media === null || media === undefined) throw new NotFoundException();
+      return this.screen(
+        update,
+        [
+          `<b>📄 ${escapeHtml(media.displayName)}</b>`,
+          '',
+          `Код: ${escapeHtml(media.code)}`,
+          `Нужна встреча: ${media.requiresMeeting ? 'да' : 'нет'}`,
+          `Статус: ${media.isActive ? 'Активен' : 'Неактивен'}`,
+          `ID: <code>${escapeHtml(media.id)}</code>`,
+        ].join('\n'),
+        navigationKeyboard(
+          [
+            [copyButton('📋 Скопировать ID', media.id)],
+            [
+              {
+                text: media.isActive ? '⏸ Деактивировать' : '✅ Активировать',
+                callback_data: `admin:catalog:media:${media.isActive ? 'off' : 'on'}:${media.id}`,
+              },
+            ],
+          ],
+          'admin:catalog:media',
+        ),
+      );
+    }
+    const profile = await this.catalogQuery?.getAdminHandwritingProfile(id);
+    if (profile === null || profile === undefined)
+      throw new NotFoundException();
+    const statusRows = Object.values(HandwritingProfileStatus)
+      .filter((status) => status !== profile.status)
+      .map((status) => [
+        {
+          text:
+            status === HandwritingProfileStatus.ACTIVE
+              ? '✅ Активировать'
+              : status === HandwritingProfileStatus.INACTIVE
+                ? '⏸ Деактивировать'
+                : '📝 Вернуть в черновик',
+          callback_data: `admin:catalog:handwriting:${status}:${profile.id}`,
+        },
+      ]);
+    return this.screen(
+      update,
+      [
+        `<b>✍️ ${escapeHtml(profile.name)}</b>`,
+        '',
+        `Тип: ${profile.type === HandwritingProfileType.PRESET ? 'Готовый' : 'Индивидуальный'}`,
+        `Статус: ${profile.status}`,
+        `Версия формата: ${profile.formatVersion}`,
+        `ID: <code>${escapeHtml(profile.id)}</code>`,
+      ].join('\n'),
+      navigationKeyboard(
+        [[copyButton('📋 Скопировать ID', profile.id)], ...statusRows],
+        'admin:catalog:handwriting',
+      ),
+    );
+  }
+
+  private async startCatalogCreate(
+    update: ParsedBotUpdate,
+    user: User,
+    kind: 'tool' | 'media' | 'handwriting',
+  ): Promise<BotResponse> {
+    const step =
+      kind === 'tool'
+        ? 'catalogToolCode'
+        : kind === 'media'
+          ? 'catalogMediaCode'
+          : 'catalogHandwritingName';
+    await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+      step,
+    });
+    const text =
+      kind === 'handwriting'
+        ? '<b>Новый готовый профиль почерка</b>\n\nВведите понятное клиенту название.'
+        : `<b>${kind === 'tool' ? 'Новый инструмент' : 'Новый носитель'} · код</b>\n\nВведите стабильный код латиницей в верхнем регистре, например <code>${kind === 'tool' ? 'BLUE_PEN' : 'SEPARATE_SHEETS'}</code>.`;
+    return this.screen(
+      update,
+      text,
+      navigationKeyboard(
+        [],
+        kind === 'tool'
+          ? 'admin:catalog:tools'
+          : kind === 'media'
+            ? 'admin:catalog:media'
+            : 'admin:catalog:handwriting',
+      ),
+    );
+  }
+
+  private async handleCatalogCreateText(
+    update: ParsedBotUpdate,
+    user: User,
+    flow: Record<string, unknown>,
+    text: string,
+  ): Promise<BotResponse | null> {
+    if (flow.step === 'catalogToolCode' || flow.step === 'catalogMediaCode') {
+      if (!/^[A-Z][A-Z0-9_]{1,63}$/u.test(text)) {
+        return this.screen(
+          update,
+          '<b>⚠️ Некорректный код</b>\n\nИспользуйте 2–64 символа: A–Z, цифры и подчёркивание; первый символ — буква.',
+          navigationKeyboard([], BOT_CALLBACKS.ADMIN_CATALOG),
+        );
+      }
+      const tool = flow.step === 'catalogToolCode';
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+        step: tool ? 'catalogToolName' : 'catalogMediaName',
+        code: text,
+      });
+      return this.screen(
+        update,
+        `<b>${tool ? 'Новый инструмент' : 'Новый носитель'} · название</b>\n\nВведите понятное клиенту название.`,
+        navigationKeyboard(
+          [],
+          tool ? 'admin:catalog:tools' : 'admin:catalog:media',
+        ),
+      );
+    }
+    if (flow.step === 'catalogToolName' || flow.step === 'catalogMediaName') {
+      if ([...text].length < 1 || [...text].length > 100) {
+        return this.screen(
+          update,
+          '<b>⚠️ Некорректное название</b>\n\nВведите от 1 до 100 символов.',
+          navigationKeyboard([], BOT_CALLBACKS.ADMIN_CATALOG),
+        );
+      }
+      const tool = flow.step === 'catalogToolName';
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+        ...flow,
+        step: tool ? 'catalogToolType' : 'catalogMediaMeeting',
+        displayName: text,
+      });
+      return this.screen(
+        update,
+        tool
+          ? '<b>Новый инструмент · тип</b>\n\nВыберите физический тип.'
+          : '<b>Новый носитель · передача</b>\n\nТребуется ли встреча с клиентом для передачи носителя?',
+        navigationKeyboard(
+          tool
+            ? [
+                [
+                  {
+                    text: '🖊 Ручка',
+                    callback_data: 'admin:catalog:create:tool:type:PEN',
+                  },
+                  {
+                    text: '✏️ Карандаш',
+                    callback_data: 'admin:catalog:create:tool:type:PENCIL',
+                  },
+                ],
+              ]
+            : [
+                [
+                  {
+                    text: 'Да',
+                    callback_data: 'admin:catalog:create:media:meeting:yes',
+                  },
+                  {
+                    text: 'Нет',
+                    callback_data: 'admin:catalog:create:media:meeting:no',
+                  },
+                ],
+              ],
+          tool ? 'admin:catalog:tools' : 'admin:catalog:media',
+        ),
+      );
+    }
+    if (flow.step === 'catalogToolColor') {
+      if (
+        typeof flow.code !== 'string' ||
+        typeof flow.displayName !== 'string' ||
+        (flow.type !== ToolType.PEN && flow.type !== ToolType.PENCIL) ||
+        this.catalogAdmin === undefined
+      ) {
+        return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+      }
+      const tool = await this.catalogAdmin.createTool(user, {
+        code: flow.code,
+        displayName: flow.displayName,
+        type: flow.type,
+        color: text,
+      });
+      await this.clearFlow(user.id);
+      return this.showAdminCatalogCard(update, 'tool', tool.id);
+    }
+    if (flow.step === 'catalogHandwritingName') {
+      if ([...text].length < 1 || [...text].length > 100) {
+        return this.screen(
+          update,
+          '<b>⚠️ Некорректное название</b>\n\nВведите от 1 до 100 символов.',
+          navigationKeyboard([], 'admin:catalog:handwriting'),
+        );
+      }
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+        step: 'catalogHandwritingVersion',
+        name: text,
+      });
+      return this.screen(
+        update,
+        '<b>Новый готовый профиль · версия формата</b>\n\nВведите положительное целое число, соответствующее фактическому формату ассета.',
+        navigationKeyboard([], 'admin:catalog:handwriting'),
+      );
+    }
+    if (flow.step === 'catalogHandwritingVersion') {
+      const formatVersion = Number(text);
+      if (
+        typeof flow.name !== 'string' ||
+        !Number.isSafeInteger(formatVersion) ||
+        formatVersion < 1 ||
+        this.catalogAdmin === undefined
+      ) {
+        return this.screen(
+          update,
+          '<b>⚠️ Некорректная версия</b>\n\nВведите положительное целое число.',
+          navigationKeyboard([], 'admin:catalog:handwriting'),
+        );
+      }
+      const profile = await this.catalogAdmin.createPresetHandwriting(
+        user,
+        flow.name,
+        formatVersion,
+      );
+      await this.clearFlow(user.id);
+      return this.showAdminCatalogCard(update, 'handwriting', profile.id);
+    }
+    return null;
+  }
+
   private async showAdminTariffs(
     update: ParsedBotUpdate,
+    page = 0,
   ): Promise<BotResponse> {
-    const tariffs = (await this.catalogQuery?.listAdminTariffs()) ?? [];
+    const result = (await this.catalogQuery?.listAdminTariffs(page)) ?? [];
+    const tariffs = result.slice(0, 8);
     const rows = tariffs.map((tariff) => {
       const version = tariff.versions[0];
       return [
@@ -1167,6 +1573,7 @@ export class BotService {
       navigationKeyboard(
         [
           ...rows,
+          ...this.adminPaginationRows('tariffs', page, result.length > 8),
           [
             {
               text: '➕ Создать версию тарифа',
@@ -1183,7 +1590,12 @@ export class BotService {
     update: ParsedBotUpdate,
     tariffId: string,
   ): Promise<BotResponse> {
-    const tariff = await this.catalogQuery?.getAdminTariff(tariffId);
+    const projection =
+      typeof this.catalogQuery?.getTariffVersionAvailability === 'function'
+        ? await this.catalogQuery.getTariffVersionAvailability(tariffId)
+        : null;
+    const tariff =
+      projection?.tariff ?? (await this.catalogQuery?.getAdminTariff(tariffId));
     if (tariff === null || tariff === undefined) {
       throw new NotFoundException('Tariff not found');
     }
@@ -1200,6 +1612,7 @@ export class BotService {
       .map((config) =>
         config.status === 'PUBLISHED' ? 'опубликован' : 'черновик',
       );
+    const availability = projection?.availability ?? null;
     const text = [
       `<b>💳 ${version === undefined ? tariff.code : escapeHtml(version.displayName)}</b>`,
       '',
@@ -1214,7 +1627,18 @@ export class BotService {
             `Действует с: ${formatBishkekDate(version.validFrom)}`,
             `Действует до: ${version.validTo === null ? 'без указанной даты' : formatBishkekDate(version.validTo)}`,
             `ID версии: <code>${escapeHtml(version.id)}</code>`,
-            `В прайсе: ${pricingStatuses.length === 0 ? 'Нет' : pricingStatuses.join(', ')}`,
+            `В прайсе: ${availability === null ? (pricingStatuses.length === 0 ? 'Нет' : pricingStatuses.join(', ')) : availability.inPublishedPricing ? 'Опубликован' : availability.inDraftPricing ? 'Только в черновике' : 'Нет'}`,
+            '',
+            '<b>Доступность клиенту</b>',
+            `Сам тариф активен: ${tariff.isActive ? 'да' : 'нет'}`,
+            `Версия действует сейчас: ${availability?.effectiveNow === true ? 'да' : version.validFrom > new Date() ? `нет, начнёт ${formatBishkekDate(version.validFrom)}` : 'нет'}`,
+            `Добавлена в черновик прайса: ${availability?.inDraftPricing === true ? 'да' : 'нет'}`,
+            `В опубликованном прайсе: ${availability?.inPublishedPricing === true ? 'да' : 'нет'}`,
+            `Доступна клиенту сейчас: ${availability?.availableToClient === true ? 'да' : 'нет'}`,
+            ...(availability?.unavailableReason === null ||
+            availability === null
+              ? []
+              : [`Причина: ${escapeHtml(availability.unavailableReason)}`]),
           ]),
     ].join('\n');
     const rows = [
@@ -1240,7 +1664,23 @@ export class BotService {
       ],
       [
         {
-          text: '✏️ Создать новую версию',
+          text: '✏️ Изменить тариф',
+          callback_data: `admin:tariff:edit:${tariff.id}`,
+        },
+      ],
+      ...(version === undefined
+        ? []
+        : [
+            [
+              {
+                text: '📅 Сменить дату начала',
+                callback_data: `admin:tariff:date:${version.id}`,
+              },
+            ],
+          ]),
+      [
+        {
+          text: '➕ Создать новую версию',
           callback_data: `admin:tariff:version:${tariff.code}`,
         },
       ],
@@ -1262,8 +1702,16 @@ export class BotService {
     const draft = await this.pricingConfiguration.createDraft(user);
     const rules = this.record(draft.rules);
     const prices = this.record(rules?.tariffPricesByVersion);
+    const configuredVersions =
+      typeof this.catalogQuery?.getTariffVersionsByIds === 'function'
+        ? await this.catalogQuery.getTariffVersionsByIds(
+            Object.keys(prices ?? {}),
+          )
+        : [];
     const hasValidity = Number.isSafeInteger(rules?.quoteValidityMinutes);
     const hasRounding = this.record(rules?.roundingPolicy) !== null;
+    const ruleCount = (name: string) =>
+      Object.keys(this.record(rules?.[name]) ?? {}).length;
     const text = [
       `<b>🧾 Черновик прайса v${draft.version}</b>`,
       '',
@@ -1271,6 +1719,11 @@ export class BotService {
       `Версий тарифов: ${Object.keys(prices ?? {}).length}`,
       `Срок действия расчёта: ${hasValidity ? `${String(rules?.quoteValidityMinutes)} мин.` : 'не настроен'}`,
       `Округление: ${hasRounding ? 'настроено' : 'не настроено'}`,
+      `Доплаты за чертежи: ${ruleCount('drawingPricesByTypeAndComplexity')}`,
+      `Правила инструментов: ${ruleCount('toolChargesByToolAndCategory')}`,
+      `Правила носителей: ${ruleCount('mediaPrices')}`,
+      `Коэффициенты почерка: ${ruleCount('handwritingCoefficients')}`,
+      `Подготовка почерка: ${ruleCount('customHandwritingSetupPrices')}`,
       '',
       'Checksum используется системой автоматически и не требует ручного ввода.',
     ].join('\n');
@@ -1285,10 +1738,46 @@ export class BotService {
               callback_data: BOT_CALLBACKS.ADMIN_PRICING_TARIFFS,
             },
           ],
+          ...configuredVersions.map((version) => [
+            {
+              text: `➖ ${version.displayName} · v${version.version}`,
+              callback_data: `admin:pricing:remove-tariff:${version.id}`,
+            },
+          ]),
           [
             {
               text: '⏱ Настроить срок расчёта',
               callback_data: BOT_CALLBACKS.ADMIN_PRICING_VALIDITY,
+            },
+          ],
+          [
+            {
+              text: '📐 Доплаты за чертежи',
+              callback_data: 'admin:pricing:rules:drawing',
+            },
+          ],
+          [
+            {
+              text: '🖊 Доплаты за инструменты',
+              callback_data: 'admin:pricing:rules:tool',
+            },
+          ],
+          [
+            {
+              text: '📄 Доплаты за носители',
+              callback_data: 'admin:pricing:rules:media',
+            },
+          ],
+          [
+            {
+              text: '✍️ Коэффициенты почерка',
+              callback_data: 'admin:pricing:rules:handwriting',
+            },
+          ],
+          [
+            {
+              text: '👤 Подготовка своего почерка',
+              callback_data: 'admin:pricing:rules:handwritingSetup',
             },
           ],
           [
@@ -1318,6 +1807,298 @@ export class BotService {
         BOT_CALLBACKS.ADMIN_PRICING,
       ),
     );
+  }
+
+  private async showPricingRules(
+    update: ParsedBotUpdate,
+    kind: PricingRuleKind,
+  ): Promise<BotResponse> {
+    const snapshot = await this.catalogQuery?.getPricingRulesSnapshot();
+    const draftRules = this.record(snapshot?.draft?.rules);
+    const mapNames: Record<PricingRuleKind, string> = {
+      drawing: 'drawingPricesByTypeAndComplexity',
+      tool: 'toolChargesByToolAndCategory',
+      media: 'mediaPrices',
+      handwriting: 'handwritingCoefficients',
+      handwritingSetup: 'customHandwritingSetupPrices',
+    };
+    const values = this.record(draftRules?.[mapNames[kind]]) ?? {};
+    if (kind === 'drawing') {
+      const typeLabels: Record<DrawingType, string> = {
+        SKETCH: 'Эскиз',
+        DRAWING: 'Чертёж',
+      };
+      const complexityLabels: Record<DrawingComplexity, string> = {
+        SIMPLE: 'простой',
+        MEDIUM: 'средний',
+        COMPLEX: 'сложный',
+      };
+      const rows = Object.values(DrawingType).flatMap((type) =>
+        Object.values(DrawingComplexity).map((complexity) => {
+          const key = `${type}:${complexity}`;
+          return [
+            {
+              text: `${typeLabels[type]} · ${complexityLabels[complexity]} · ${this.ruleValue(values[key])}`,
+              callback_data: `admin:pricing:rule:d:${type}:${complexity}`,
+            },
+          ];
+        }),
+      );
+      return this.pricingRulesScreen(
+        update,
+        '📐 Доплаты за чертежи',
+        'Цена применяется к каждому подтверждённому чертежу сверх включённого в тариф количества.',
+        rows,
+      );
+    }
+    if (kind === 'tool') {
+      const tools = (await this.catalogQuery?.listTools()) ?? [];
+      return this.pricingRulesScreen(
+        update,
+        '🖊 Доплаты за инструменты',
+        tools.length === 0
+          ? 'Нет активных инструментов. Сначала активируйте инструмент в каталоге.'
+          : 'Выберите инструмент, затем категорию содержимого. Текущее значение будет показано перед вводом.',
+        tools.map((tool) => [
+          {
+            text: tool.displayName,
+            callback_data: `admin:pricing:tool:${tool.id}`,
+          },
+        ]),
+      );
+    }
+    if (kind === 'media') {
+      const media = (await this.catalogQuery?.listMediaTypes()) ?? [];
+      return this.pricingRulesScreen(
+        update,
+        '📄 Доплаты за носители',
+        media.length === 0
+          ? 'Нет активных носителей. Сначала активируйте носитель в каталоге.'
+          : 'Цена 0 означает явно бесплатный носитель и позволяет показать его клиенту.',
+        media.map((item) => [
+          {
+            text: `${item.displayName} · ${this.ruleValue(values[item.id])}`,
+            callback_data: `admin:pricing:rule:m:${item.id}`,
+          },
+        ]),
+      );
+    }
+    const profiles = (
+      (await this.catalogQuery?.listActiveHandwritingProfilesForAdmin()) ?? []
+    ).filter(
+      (profile) =>
+        kind !== 'handwritingSetup' ||
+        profile.type === HandwritingProfileType.CUSTOM,
+    );
+    return this.pricingRulesScreen(
+      update,
+      kind === 'handwriting'
+        ? '✍️ Коэффициенты почерка'
+        : '👤 Подготовка своего почерка',
+      profiles.length === 0
+        ? 'Нет подходящих активных профилей почерка.'
+        : kind === 'handwriting'
+          ? 'Коэффициент должен быть не меньше 1.'
+          : 'Одноразовая стоимость подготовки применяется к индивидуальному профилю.',
+      profiles.map((profile) => [
+        {
+          text: `${profile.name} · ${this.ruleValue(values[profile.id], kind === 'handwriting')}`,
+          callback_data: `admin:pricing:rule:${kind === 'handwriting' ? 'h' : 's'}:${profile.id}`,
+        },
+      ]),
+    );
+  }
+
+  private pricingRulesScreen(
+    update: ParsedBotUpdate,
+    title: string,
+    description: string,
+    rows: BotInlineKeyboard['inline_keyboard'],
+  ): BotResponse {
+    return this.screen(
+      update,
+      `<b>${title}</b>\n\n${description}\n\nЗначения берутся из текущего черновика. Изменения попадут клиенту только после preview и отдельной публикации.`,
+      navigationKeyboard(rows, BOT_CALLBACKS.ADMIN_PRICING_DRAFT),
+    );
+  }
+
+  private async showToolRuleCategories(
+    update: ParsedBotUpdate,
+    toolId: string,
+  ): Promise<BotResponse> {
+    const tool = await this.catalogQuery?.getAdminTool(toolId);
+    if (tool === null || tool === undefined || !tool.isActive) {
+      throw new NotFoundException('Active tool not found');
+    }
+    const snapshot = await this.catalogQuery?.getPricingRulesSnapshot();
+    const draftRules = this.record(snapshot?.draft?.rules);
+    const values = this.record(draftRules?.toolChargesByToolAndCategory) ?? {};
+    const labels: Record<ContentCategory, string> = {
+      MAIN_TEXT: 'Основной текст',
+      HEADINGS: 'Заголовки',
+      LABELS: 'Обозначения',
+      EMPHASIS: 'Выделения',
+      DRAWINGS: 'Рисунки',
+    };
+    return this.screen(
+      update,
+      `<b>🖊 ${escapeHtml(tool.displayName)}</b>\n\nВыберите категорию содержимого.`,
+      navigationKeyboard(
+        Object.values(ContentCategory).map((category) => [
+          {
+            text: `${labels[category]} · ${this.ruleValue(values[`${tool.id}:${category}`])}`,
+            callback_data: `admin:pricing:rule:t:${tool.id}:${category}`,
+          },
+        ]),
+        'admin:pricing:rules:tool',
+      ),
+    );
+  }
+
+  private async beginPricingRuleInput(
+    update: ParsedBotUpdate,
+    user: User,
+    kind: PricingRuleKind,
+    key: string,
+  ): Promise<BotResponse> {
+    if (this.pricingConfiguration === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const draft = await this.pricingConfiguration.createDraft(user);
+    const snapshot = await this.catalogQuery?.getPricingRulesSnapshot();
+    const mapNames: Record<PricingRuleKind, string> = {
+      drawing: 'drawingPricesByTypeAndComplexity',
+      tool: 'toolChargesByToolAndCategory',
+      media: 'mediaPrices',
+      handwriting: 'handwritingCoefficients',
+      handwritingSetup: 'customHandwritingSetupPrices',
+    };
+    const draftValue = this.record(draft.rules)?.[mapNames[kind]];
+    const publishedValue = this.record(snapshot?.published?.rules)?.[
+      mapNames[kind]
+    ];
+    const current = this.record(draftValue)?.[key];
+    const published = this.record(publishedValue)?.[key];
+    await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+      step: 'pricingRule',
+      draftId: draft.id,
+      kind,
+      key,
+    });
+    return this.screen(
+      update,
+      [
+        '<b>Изменить правило прайса</b>',
+        '',
+        `Текущее значение в черновике: ${this.ruleValue(current, kind === 'handwriting')}`,
+        `Опубликовано: ${this.ruleValue(published, kind === 'handwriting')}`,
+        '',
+        kind === 'handwriting'
+          ? 'Введите коэффициент не меньше 1, до четырёх знаков после точки или запятой.'
+          : 'Введите сумму в сомах: 0 означает явно бесплатную опцию.',
+      ].join('\n'),
+      navigationKeyboard(
+        current === undefined
+          ? []
+          : [
+              [
+                {
+                  text: '🗑 Удалить правило',
+                  callback_data: 'admin:pricing:rule:remove',
+                },
+              ],
+            ],
+        `admin:pricing:rules:${kind}`,
+      ),
+    );
+  }
+
+  private async removePricingRule(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    const flow = this.record(session?.flowData);
+    if (
+      session?.state !== BotSessionState.ADMIN_PRICING_INPUT ||
+      flow?.step !== 'pricingRule' ||
+      typeof flow.draftId !== 'string' ||
+      typeof flow.kind !== 'string' ||
+      typeof flow.key !== 'string'
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.updatePricingRule(
+      user,
+      flow.draftId,
+      flow.kind as PricingRuleKind,
+      flow.key,
+      null,
+    );
+    const kind = flow.kind as PricingRuleKind;
+    await this.clearFlow(user.id);
+    return this.showPricingRules(update, kind);
+  }
+
+  private async updatePricingRule(
+    user: User,
+    draftId: string,
+    kind: PricingRuleKind,
+    key: string,
+    value: string | null,
+  ): Promise<void> {
+    if (this.pricingConfiguration === undefined) {
+      throw new ServiceUnavailableException();
+    }
+    if (kind === 'drawing') {
+      const [type, complexity] = key.split(':');
+      await this.pricingConfiguration.setDrawingPrice(
+        user,
+        draftId,
+        type as DrawingType,
+        complexity as DrawingComplexity,
+        value,
+      );
+      return;
+    }
+    if (kind === 'tool') {
+      const separator = key.lastIndexOf(':');
+      await this.pricingConfiguration.setToolCharge(
+        user,
+        draftId,
+        key.slice(0, separator),
+        key.slice(separator + 1) as ContentCategory,
+        value,
+      );
+      return;
+    }
+    if (kind === 'media') {
+      await this.pricingConfiguration.setMediaPrice(user, draftId, key, value);
+      return;
+    }
+    if (kind === 'handwriting') {
+      await this.pricingConfiguration.setHandwritingCoefficient(
+        user,
+        draftId,
+        key,
+        value,
+      );
+      return;
+    }
+    await this.pricingConfiguration.setCustomHandwritingSetupPrice(
+      user,
+      draftId,
+      key,
+      value,
+    );
+  }
+
+  private ruleValue(value: unknown, coefficient = false): string {
+    return typeof value === 'string'
+      ? coefficient
+        ? `×${value}`
+        : formatKgs(value)
+      : 'не настроено';
   }
 
   private showAdminPlaceholder(
@@ -1571,6 +2352,10 @@ export class BotService {
     if (callback === BOT_CALLBACKS.ADMIN_TARIFF_CREATE) {
       return this.startTariffWizard(update, user);
     }
+    const tariffsPage = /^admin:tariffs:p:(\d{1,4})$/u.exec(callback);
+    if (tariffsPage !== null) {
+      return this.showAdminTariffs(update, Number(tariffsPage[1]));
+    }
     const tariffCard = /^admin:tariff:view:([a-z0-9-]{1,40})$/u.exec(callback);
     if (tariffCard !== null) {
       return this.showAdminTariffCard(update, tariffCard[1] ?? '');
@@ -1596,6 +2381,26 @@ export class BotService {
         tariffVersion[1] as TariffCode,
       );
     }
+    const tariffEdit = /^admin:tariff:edit:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (tariffEdit !== null) {
+      return this.startTariffEdit(update, user, tariffEdit[1] ?? '');
+    }
+    if (callback === 'admin:tariff:date:confirm') {
+      return this.confirmTariffReschedule(update, user);
+    }
+    const tariffDate = /^admin:tariff:date:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (tariffDate !== null) {
+      return this.startTariffReschedule(update, user, tariffDate[1] ?? '');
+    }
+    const keepTariffField =
+      /^admin:tariff:keep:(name|description|price|drawings)$/u.exec(callback);
+    if (keepTariffField !== null) {
+      return this.keepTariffField(
+        update,
+        user,
+        keepTariffField[1] as 'name' | 'description' | 'price' | 'drawings',
+      );
+    }
     const tariffCode = /^admin:tariff:code:(BASIC|MEDICAL|DRAFTING)$/u.exec(
       callback,
     );
@@ -1619,6 +2424,17 @@ export class BotService {
         user,
         draft.id,
         addTariff[1] ?? '',
+      );
+      return this.showPricingDraft(update, user);
+    }
+    const removeTariff =
+      /^admin:pricing:remove-tariff:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (removeTariff !== null && this.pricingConfiguration !== undefined) {
+      const draft = await this.pricingConfiguration.createDraft(user);
+      await this.pricingConfiguration.removeTariffVersion(
+        user,
+        draft.id,
+        removeTariff[1] ?? '',
       );
       return this.showPricingDraft(update, user);
     }
@@ -1653,15 +2469,181 @@ export class BotService {
     if (callback === BOT_CALLBACKS.ADMIN_PRICING_PUBLISH) {
       return this.publishPricingFromUi(update, user);
     }
-    if (
-      callback === 'admin:catalog:tools' ||
-      callback === 'admin:catalog:media' ||
-      callback === 'admin:catalog:handwriting'
-    ) {
-      return this.showAdminPlaceholder(
+    const pricingRules =
+      /^admin:pricing:rules:(drawing|tool|media|handwriting|handwritingSetup)$/u.exec(
+        callback,
+      );
+    if (pricingRules !== null) {
+      return this.showPricingRules(update, pricingRules[1] as PricingRuleKind);
+    }
+    const drawingRule =
+      /^admin:pricing:rule:d:(SKETCH|DRAWING):(SIMPLE|MEDIUM|COMPLEX)$/u.exec(
+        callback,
+      );
+    if (drawingRule !== null) {
+      return this.beginPricingRuleInput(
         update,
-        '🧰 Каталог',
-        'Для этого раздела кнопочный мастер ещё не принят. Защищённые операторские команды сохранены как временный аварийный интерфейс.',
+        user,
+        'drawing',
+        `${drawingRule[1]}:${drawingRule[2]}`,
+      );
+    }
+    const toolRule = /^admin:pricing:tool:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (toolRule !== null) {
+      return this.showToolRuleCategories(update, toolRule[1] ?? '');
+    }
+    const toolCategoryRule =
+      /^admin:pricing:rule:t:([a-z0-9-]{1,40}):(MAIN_TEXT|HEADINGS|LABELS|EMPHASIS|DRAWINGS)$/u.exec(
+        callback,
+      );
+    if (toolCategoryRule !== null) {
+      return this.beginPricingRuleInput(
+        update,
+        user,
+        'tool',
+        `${toolCategoryRule[1]}:${toolCategoryRule[2]}`,
+      );
+    }
+    const entityRule = /^admin:pricing:rule:(m|h|s):([a-z0-9-]{1,40})$/u.exec(
+      callback,
+    );
+    if (entityRule !== null) {
+      const kind: PricingRuleKind =
+        entityRule[1] === 'm'
+          ? 'media'
+          : entityRule[1] === 'h'
+            ? 'handwriting'
+            : 'handwritingSetup';
+      return this.beginPricingRuleInput(
+        update,
+        user,
+        kind,
+        entityRule[2] ?? '',
+      );
+    }
+    if (callback === 'admin:pricing:rule:remove') {
+      return this.removePricingRule(update, user);
+    }
+    if (callback === 'admin:catalog:tools') {
+      return this.showAdminTools(update);
+    }
+    if (callback === 'admin:catalog:media') {
+      return this.showAdminMedia(update);
+    }
+    if (callback === 'admin:catalog:handwriting') {
+      return this.showAdminHandwritings(update);
+    }
+    const catalogPage =
+      /^admin:catalog:(tools|media|handwriting):p:(\d{1,4})$/u.exec(callback);
+    if (catalogPage !== null) {
+      const page = Number(catalogPage[2]);
+      if (catalogPage[1] === 'tools') return this.showAdminTools(update, page);
+      if (catalogPage[1] === 'media') return this.showAdminMedia(update, page);
+      return this.showAdminHandwritings(update, page);
+    }
+    const catalogCreate =
+      /^admin:catalog:create:(tool|media|handwriting)$/u.exec(callback);
+    if (catalogCreate !== null) {
+      return this.startCatalogCreate(
+        update,
+        user,
+        catalogCreate[1] as 'tool' | 'media' | 'handwriting',
+      );
+    }
+    const toolType = /^admin:catalog:create:tool:type:(PEN|PENCIL)$/u.exec(
+      callback,
+    );
+    if (toolType !== null) {
+      const session = await this.getSession(user.id);
+      const flow = this.record(session?.flowData);
+      if (
+        session?.state !== BotSessionState.ADMIN_PRICING_INPUT ||
+        flow?.step !== 'catalogToolType'
+      ) {
+        return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+      }
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+        ...flow,
+        step: 'catalogToolColor',
+        type: toolType[1],
+      });
+      return this.screen(
+        update,
+        '<b>Новый инструмент · цвет</b>\n\nВведите понятное название цвета, например «Синий».',
+        navigationKeyboard([], 'admin:catalog:tools'),
+      );
+    }
+    const mediaMeeting = /^admin:catalog:create:media:meeting:(yes|no)$/u.exec(
+      callback,
+    );
+    if (mediaMeeting !== null) {
+      const session = await this.getSession(user.id);
+      const flow = this.record(session?.flowData);
+      if (
+        session?.state !== BotSessionState.ADMIN_PRICING_INPUT ||
+        flow?.step !== 'catalogMediaMeeting' ||
+        typeof flow.code !== 'string' ||
+        typeof flow.displayName !== 'string' ||
+        this.catalogAdmin === undefined
+      ) {
+        return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+      }
+      const media = await this.catalogAdmin.createMediaType(user, {
+        code: flow.code,
+        displayName: flow.displayName,
+        requiresMeeting: mediaMeeting[1] === 'yes',
+      });
+      await this.clearFlow(user.id);
+      return this.showAdminCatalogCard(update, 'media', media.id);
+    }
+    const catalogCard =
+      /^admin:catalog:(tool|media|handwriting):([a-z0-9-]{1,40})$/u.exec(
+        callback,
+      );
+    if (catalogCard !== null) {
+      return this.showAdminCatalogCard(
+        update,
+        catalogCard[1] as 'tool' | 'media' | 'handwriting',
+        catalogCard[2] ?? '',
+      );
+    }
+    const catalogToggle =
+      /^admin:catalog:(tool|media):(on|off):([a-z0-9-]{1,40})$/u.exec(callback);
+    if (catalogToggle !== null && this.catalogAdmin !== undefined) {
+      const active = catalogToggle[2] === 'on';
+      if (catalogToggle[1] === 'tool') {
+        await this.catalogAdmin.setToolActive(
+          user,
+          catalogToggle[3] ?? '',
+          active,
+        );
+      } else {
+        await this.catalogAdmin.setMediaTypeActive(
+          user,
+          catalogToggle[3] ?? '',
+          active,
+        );
+      }
+      return this.showAdminCatalogCard(
+        update,
+        catalogToggle[1] as 'tool' | 'media',
+        catalogToggle[3] ?? '',
+      );
+    }
+    const handwritingStatus =
+      /^admin:catalog:handwriting:(DRAFT|ACTIVE|INACTIVE):([a-z0-9-]{1,40})$/u.exec(
+        callback,
+      );
+    if (handwritingStatus !== null && this.catalogAdmin !== undefined) {
+      await this.catalogAdmin.setHandwritingStatus(
+        user,
+        handwritingStatus[2] ?? '',
+        handwritingStatus[1] as HandwritingProfileStatus,
+      );
+      return this.showAdminCatalogCard(
+        update,
+        'handwriting',
+        handwritingStatus[2] ?? '',
       );
     }
     return null;
@@ -1695,12 +2677,238 @@ export class BotService {
   ): Promise<BotResponse> {
     await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, {
       step: 'name',
+      mode: 'create',
       code,
     } satisfies TariffWizardData);
     return this.screen(
       update,
       `<b>Новая версия тарифа · шаг 2 из 7</b>\n\nКод: ${code}\n\nВведите понятное клиенту название, например «Базовый».`,
       navigationKeyboard([], BOT_CALLBACKS.ADMIN_TARIFFS),
+    );
+  }
+
+  private async startTariffEdit(
+    update: ParsedBotUpdate,
+    user: User,
+    tariffId: string,
+  ): Promise<BotResponse> {
+    const tariff = await this.catalogQuery?.getAdminTariff(tariffId);
+    const version = tariff?.versions[0];
+    if (tariff === null || tariff === undefined || version === undefined) {
+      throw new NotFoundException('Tariff version not found');
+    }
+    const data: TariffWizardData = {
+      step: 'name',
+      mode: 'edit',
+      tariffId: tariff.id,
+      baseVersionId: version.id,
+      code: tariff.code,
+      displayName: version.displayName,
+      description: version.description,
+      pricePerPageKgs: version.pricePerPageKgs.toString(),
+      includedDrawingType: version.includedDrawingType ?? undefined,
+      includedDrawingCount: version.includedDrawingCount,
+    };
+    await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, data);
+    return this.screen(
+      update,
+      `<b>Изменить тариф · название</b>\n\nТекущее значение: <b>${escapeHtml(version.displayName)}</b>\n\nВведите новое название или оставьте текущее. Историческая версия не изменится: после подтверждения будет создана новая версия.`,
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '➡️ Далее · оставить как есть',
+              callback_data: 'admin:tariff:keep:name',
+            },
+          ],
+        ],
+        `admin:tariff:view:${tariff.id}`,
+      ),
+    );
+  }
+
+  private async keepTariffField(
+    update: ParsedBotUpdate,
+    user: User,
+    field: 'name' | 'description' | 'price' | 'drawings',
+  ): Promise<BotResponse> {
+    const session = await this.requireTariffWizard(user.id, field);
+    const data = this.tariffWizardData(session.flowData);
+    if (data.mode !== 'edit') {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    if (field === 'name') {
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, {
+        ...data,
+        step: 'description',
+      });
+      return this.tariffDescriptionScreen(update, data);
+    }
+    if (field === 'description') {
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, {
+        ...data,
+        step: 'price',
+      });
+      return this.tariffPriceScreen(update, data);
+    }
+    if (field === 'price') {
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, {
+        ...data,
+        step: 'drawings',
+      });
+      return this.tariffDrawingsScreen(update, data);
+    }
+    await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, {
+      ...data,
+      step: 'validFrom',
+    });
+    return this.tariffValidFromScreen(update, data);
+  }
+
+  private async startTariffReschedule(
+    update: ParsedBotUpdate,
+    user: User,
+    versionId: string,
+  ): Promise<BotResponse> {
+    const version = await this.catalogQuery?.getAdminTariffVersion(versionId);
+    if (version === null || version === undefined)
+      throw new NotFoundException();
+    if (version.validFrom <= new Date()) {
+      return this.screen(
+        update,
+        '<b>📅 Дату этой версии нельзя изменить</b>\n\nВерсия уже действует или относится к истории. Чтобы не менять существующие расчёты задним числом, создайте новую версию с новой датой.',
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '➕ Создать новую версию',
+                callback_data: `admin:tariff:edit:${version.tariffId}`,
+              },
+            ],
+          ],
+          `admin:tariff:view:${version.tariffId}`,
+        ),
+      );
+    }
+    await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, {
+      step: 'reschedule',
+      mode: 'reschedule',
+      tariffId: version.tariffId,
+      baseVersionId: version.id,
+      code: version.tariff.code,
+      validFrom: version.validFrom.toISOString(),
+    });
+    return this.screen(
+      update,
+      `<b>📅 Сменить дату начала</b>\n\nТекущая дата: ${formatBishkekDate(version.validFrom)}\n\nВведите новую будущую дату в формате <code>ДД.ММ.ГГГГ ЧЧ:ММ</code>. Дата изменится только после проверки использования версии и отдельного подтверждения.`,
+      navigationKeyboard([], `admin:tariff:view:${version.tariffId}`),
+    );
+  }
+
+  private async confirmTariffReschedule(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.catalogAdmin === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const session = await this.requireTariffWizard(
+      user.id,
+      'reschedulePreview',
+    );
+    const data = this.tariffWizardData(session.flowData);
+    if (
+      data.mode !== 'reschedule' ||
+      data.baseVersionId === undefined ||
+      data.tariffId === undefined ||
+      data.validFrom === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.catalogAdmin.rescheduleFutureTariffVersion(
+      user,
+      data.baseVersionId,
+      new Date(data.validFrom),
+    );
+    await this.clearFlow(user.id);
+    return this.showAdminTariffCard(update, data.tariffId);
+  }
+
+  private tariffDescriptionScreen(
+    update: ParsedBotUpdate,
+    data: TariffWizardData,
+  ): BotResponse {
+    return this.screen(
+      update,
+      `<b>${data.mode === 'edit' ? 'Изменить тариф' : 'Новая версия тарифа · шаг 3 из 7'} · описание</b>\n\n${data.mode === 'edit' ? `Текущее значение: ${escapeHtml(data.description ?? '')}\n\n` : ''}Введите короткое описание: кому подходит тариф и что получает клиент.`,
+      navigationKeyboard(
+        data.mode === 'edit'
+          ? [
+              [
+                {
+                  text: '➡️ Далее · оставить как есть',
+                  callback_data: 'admin:tariff:keep:description',
+                },
+              ],
+            ]
+          : [],
+        BOT_CALLBACKS.ADMIN_TARIFFS,
+      ),
+    );
+  }
+
+  private tariffPriceScreen(
+    update: ParsedBotUpdate,
+    data: TariffWizardData,
+  ): BotResponse {
+    return this.screen(
+      update,
+      `<b>${data.mode === 'edit' ? 'Изменить тариф' : 'Новая версия тарифа · шаг 4 из 7'} · цена</b>\n\n${data.mode === 'edit' ? `Текущее значение: ${formatKgs(data.pricePerPageKgs ?? '')}/страница\n\n` : ''}Введите цену за страницу в сомах: <code>15</code> или <code>15,50</code>.`,
+      navigationKeyboard(
+        data.mode === 'edit'
+          ? [
+              [
+                {
+                  text: '➡️ Далее · оставить как есть',
+                  callback_data: 'admin:tariff:keep:price',
+                },
+              ],
+            ]
+          : [],
+        BOT_CALLBACKS.ADMIN_TARIFFS,
+      ),
+    );
+  }
+
+  private tariffDrawingsScreen(
+    update: ParsedBotUpdate,
+    data: TariffWizardData,
+  ): BotResponse {
+    const current =
+      data.includedDrawingCount === 0
+        ? 'не входят'
+        : `${data.includedDrawingCount} · ${data.includedDrawingType}`;
+    return this.screen(
+      update,
+      `<b>${data.mode === 'edit' ? 'Изменить тариф' : 'Новая версия тарифа · шаг 5 из 7'} · чертежи</b>\n\n${data.mode === 'edit' ? `Текущее значение: ${current}\n\n` : ''}Выберите новый состав.`,
+      navigationKeyboard(
+        [
+          ...(data.mode === 'edit'
+            ? [
+                [
+                  {
+                    text: '➡️ Далее · оставить как есть',
+                    callback_data: 'admin:tariff:keep:drawings',
+                  },
+                ] as BotInlineButton[],
+              ]
+            : []),
+          [{ text: 'Не входят', callback_data: 'admin:tariff:draw:none' }],
+          [{ text: 'Эскизы', callback_data: 'admin:tariff:draw:SKETCH' }],
+          [{ text: 'Чертежи', callback_data: 'admin:tariff:draw:DRAWING' }],
+        ],
+        BOT_CALLBACKS.ADMIN_TARIFFS,
+      ),
     );
   }
 
@@ -1723,7 +2931,7 @@ export class BotService {
         BotSessionState.ADMIN_TARIFF_WIZARD,
         next,
       );
-      return this.tariffValidFromScreen(update);
+      return this.tariffValidFromScreen(update, next);
     }
     const next: TariffWizardData = {
       ...data,
@@ -1733,15 +2941,18 @@ export class BotService {
     await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, next);
     return this.screen(
       update,
-      '<b>Новая версия тарифа · шаг 5 из 7</b>\n\nВведите целое количество включённых чертежей больше нуля.',
+      `<b>${data.mode === 'edit' ? 'Изменить тариф' : 'Новая версия тарифа · шаг 5 из 7'}</b>\n\nВведите целое количество включённых чертежей больше нуля.`,
       navigationKeyboard([], BOT_CALLBACKS.ADMIN_TARIFFS),
     );
   }
 
-  private tariffValidFromScreen(update: ParsedBotUpdate): BotResponse {
+  private tariffValidFromScreen(
+    update: ParsedBotUpdate,
+    data?: TariffWizardData,
+  ): BotResponse {
     return this.screen(
       update,
-      '<b>Новая версия тарифа · шаг 6 из 7</b>\n\nВведите будущую дату начала действия по времени Бишкека.\nПример: <code>13.11.2026 09:00</code>',
+      `<b>${data?.mode === 'edit' ? 'Изменить тариф' : 'Новая версия тарифа · шаг 6 из 7'} · дата начала</b>\n\nВведите будущую дату начала действия по времени Бишкека. Новая версия должна начинаться после последней существующей версии.\nПример: <code>13.11.2026 09:00</code>`,
       navigationKeyboard([], BOT_CALLBACKS.ADMIN_TARIFFS),
     );
   }
@@ -1758,6 +2969,43 @@ export class BotService {
       BotSessionState.ADMIN_TARIFF_WIZARD,
       preview,
     );
+    let changes: string[] = [];
+    if (preview.baseVersionId !== undefined) {
+      const base = await this.catalogQuery?.getAdminTariffVersion(
+        preview.baseVersionId,
+      );
+      if (base !== null && base !== undefined) {
+        if (base.displayName !== preview.displayName)
+          changes.push(
+            `Название: ${escapeHtml(base.displayName)} → ${escapeHtml(preview.displayName ?? '')}`,
+          );
+        if (base.description !== preview.description)
+          changes.push('Описание: изменено');
+        if (!base.pricePerPageKgs.equals(preview.pricePerPageKgs ?? ''))
+          changes.push(
+            `Цена: ${formatKgs(base.pricePerPageKgs)} → ${formatKgs(preview.pricePerPageKgs ?? '')}`,
+          );
+        if (
+          base.includedDrawingType !== (preview.includedDrawingType ?? null) ||
+          base.includedDrawingCount !== preview.includedDrawingCount
+        ) {
+          changes.push('Включённые чертежи: изменены');
+        }
+      }
+    }
+    if (preview.mode === 'edit' && changes.length === 0) {
+      await this.clearFlow(userId);
+      return this.screen(
+        update,
+        '<b>Изменений нет</b>\n\nВсе бизнес-поля совпадают с текущей версией, поэтому пустая новая версия не создана.',
+        navigationKeyboard(
+          [],
+          preview.tariffId === undefined
+            ? BOT_CALLBACKS.ADMIN_TARIFFS
+            : `admin:tariff:view:${preview.tariffId}`,
+        ),
+      );
+    }
     return this.screen(
       update,
       [
@@ -1769,6 +3017,13 @@ export class BotService {
         `Цена: ${formatKgs(preview.pricePerPageKgs ?? '')}/страница`,
         `Чертежи: ${preview.includedDrawingCount === 0 ? 'не входят' : `${preview.includedDrawingCount} · ${preview.includedDrawingType}`}`,
         `Действует с: ${formatBishkekDate(validFrom)}`,
+        ...(changes.length === 0
+          ? []
+          : [
+              '',
+              '<b>Изменения</b>',
+              ...changes.map((change) => `• ${change}`),
+            ]),
         '',
         'Проверьте данные. Создание версии не активирует тариф и не публикует прайс.',
       ].join('\n'),
@@ -1861,6 +3116,20 @@ export class BotService {
     const draft = await this.pricingConfiguration.createDraft(user);
     const preview = await this.pricingConfiguration.preview(draft.id);
     await this.pricingConfiguration.validateDraft(draft.id);
+    const sectionLabels: Record<string, string> = {
+      quoteValidityMinutes: 'срок действия расчёта',
+      tariffPricesByVersion: 'версии тарифов',
+      drawingPricesByTypeAndComplexity: 'доплаты за чертежи',
+      toolChargesByToolAndCategory: 'доплаты за инструменты',
+      mediaPrices: 'доплаты за носители',
+      handwritingCoefficients: 'коэффициенты почерка',
+      customHandwritingSetupPrices: 'подготовка своего почерка',
+      volumeDiscounts: 'скидки за объём',
+      firstOrderDiscount: 'скидка на первый заказ',
+      minimumOrderKgs: 'минимальная сумма',
+      roundingPolicy: 'округление',
+      schemaVersion: 'версия схемы',
+    };
     await this.setAdminFlow(
       user.id,
       BotSessionState.ADMIN_PRICING_PUBLISH_CONFIRMATION,
@@ -1876,6 +3145,13 @@ export class BotService {
         `<b>🔎 Проверка прайса v${preview.version}</b>`,
         '',
         `Изменения относительно опубликованной версии: ${preview.changed ? 'есть' : 'нет'}.`,
+        ...(preview.changedSections.length === 0
+          ? []
+          : [
+              `Изменены разделы: ${preview.changedSections
+                .map((section) => sectionLabels[section] ?? section)
+                .join(', ')}.`,
+            ]),
         'Все обязательные поля заполнены, ссылки на каталог и immutable-цены проверены.',
         '',
         'Публикация заменит текущую опубликованную версию. Подтверждение действует 10 минут и привязано к текущему checksum.',
@@ -3402,6 +4678,40 @@ export class BotService {
     const text = update.action.text.trim();
     if (session.state === BotSessionState.ADMIN_PRICING_INPUT) {
       const flow = this.record(session.flowData);
+      if (flow !== null && String(flow.step).startsWith('catalog')) {
+        const response = await this.handleCatalogCreateText(
+          update,
+          user,
+          flow,
+          text,
+        );
+        if (response !== null) return response;
+      }
+      if (
+        flow?.step === 'pricingRule' &&
+        typeof flow.draftId === 'string' &&
+        typeof flow.kind === 'string' &&
+        typeof flow.key === 'string'
+      ) {
+        const kind = flow.kind as PricingRuleKind;
+        const value = text.replace(',', '.');
+        const valid =
+          kind === 'handwriting'
+            ? /^(?:1|[2-9]\d{0,7}|1\d{1,7})(?:\.\d{1,4})?$/u.test(value)
+            : /^(0|[1-9]\d{0,15})(\.\d{1,2})?$/u.test(value);
+        if (!valid) {
+          return this.screen(
+            update,
+            kind === 'handwriting'
+              ? '<b>⚠️ Некорректный коэффициент</b>\n\nВведите число не меньше 1 и не более четырёх знаков после запятой.'
+              : '<b>⚠️ Некорректная сумма</b>\n\nВведите неотрицательную сумму с точностью до двух знаков.',
+            navigationKeyboard([], `admin:pricing:rules:${flow.kind}`),
+          );
+        }
+        await this.updatePricingRule(user, flow.draftId, kind, flow.key, value);
+        await this.clearFlow(user.id);
+        return this.showPricingRules(update, kind);
+      }
       const minutes = Number(text);
       if (
         flow?.step !== 'validity' ||
@@ -3442,11 +4752,7 @@ export class BotService {
         BotSessionState.ADMIN_TARIFF_WIZARD,
         next,
       );
-      return this.screen(
-        update,
-        '<b>Новая версия тарифа · шаг 3 из 7</b>\n\nВведите короткое описание: кому подходит тариф и что получает клиент.',
-        navigationKeyboard([], BOT_CALLBACKS.ADMIN_TARIFFS),
-      );
+      return this.tariffDescriptionScreen(update, next);
     }
     if (data.step === 'description') {
       if ([...text].length < 1 || [...text].length > 1000) {
@@ -3465,11 +4771,7 @@ export class BotService {
         BotSessionState.ADMIN_TARIFF_WIZARD,
         next,
       );
-      return this.screen(
-        update,
-        '<b>Новая версия тарифа · шаг 4 из 7</b>\n\nВведите цену за страницу в сомах. Допустимы точка или запятая и не более двух знаков: <code>15</code> или <code>15,50</code>.',
-        navigationKeyboard([], BOT_CALLBACKS.ADMIN_TARIFFS),
-      );
+      return this.tariffPriceScreen(update, next);
     }
     if (data.step === 'price') {
       const price = text.replace(',', '.');
@@ -3482,23 +4784,17 @@ export class BotService {
           'Цена должна быть больше нуля и иметь не более двух знаков после запятой.',
         );
       }
-      await this.setAdminFlow(user.id, BotSessionState.ADMIN_TARIFF_WIZARD, {
+      const next = {
         ...data,
         step: 'drawings',
         pricePerPageKgs: price,
-      } satisfies TariffWizardData);
-      return this.screen(
-        update,
-        '<b>Новая версия тарифа · шаг 5 из 7</b>\n\nВключены ли чертежи в цену?',
-        navigationKeyboard(
-          [
-            [{ text: 'Не входят', callback_data: 'admin:tariff:draw:none' }],
-            [{ text: 'Эскизы', callback_data: 'admin:tariff:draw:SKETCH' }],
-            [{ text: 'Чертежи', callback_data: 'admin:tariff:draw:DRAWING' }],
-          ],
-          BOT_CALLBACKS.ADMIN_TARIFFS,
-        ),
+      } satisfies TariffWizardData;
+      await this.setAdminFlow(
+        user.id,
+        BotSessionState.ADMIN_TARIFF_WIZARD,
+        next,
       );
+      return this.tariffDrawingsScreen(update, next);
     }
     if (data.step === 'drawingCount') {
       const count = Number(text);
@@ -3513,7 +4809,7 @@ export class BotService {
         step: 'validFrom',
         includedDrawingCount: count,
       } satisfies TariffWizardData);
-      return this.tariffValidFromScreen(update);
+      return this.tariffValidFromScreen(update, data);
     }
     if (data.step === 'validFrom') {
       const validFrom = this.parseBishkekDeadline(text);
@@ -3527,6 +4823,43 @@ export class BotService {
         ...data,
         validFrom: validFrom.toISOString(),
       });
+    }
+    if (data.step === 'reschedule') {
+      const validFrom = this.parseBishkekDeadline(text);
+      if (validFrom === null) {
+        return this.invalidTariffInput(
+          update,
+          'Введите будущую существующую дату в формате ДД.ММ.ГГГГ ЧЧ:ММ по времени Бишкека.',
+        );
+      }
+      const previousDate = new Date(data.validFrom ?? '');
+      const preview: TariffWizardData = {
+        ...data,
+        step: 'reschedulePreview',
+        validFrom: validFrom.toISOString(),
+      };
+      await this.setAdminFlow(
+        user.id,
+        BotSessionState.ADMIN_TARIFF_WIZARD,
+        preview,
+      );
+      return this.screen(
+        update,
+        `<b>Подтвердите смену даты</b>\n\nБыло: ${formatBishkekDate(previousDate)}\nСтанет: ${formatBishkekDate(validFrom)}\n\nПеред изменением сервер повторно проверит, что будущая версия не опубликована и не использована в заказах или расчётах. Граница предыдущей версии будет обновлена транзакционно.`,
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '✅ Сменить дату',
+                callback_data: 'admin:tariff:date:confirm',
+              },
+            ],
+          ],
+          data.tariffId === undefined
+            ? BOT_CALLBACKS.ADMIN_TARIFFS
+            : `admin:tariff:view:${data.tariffId}`,
+        ),
+      );
     }
     return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
   }
@@ -3594,9 +4927,9 @@ export class BotService {
       mediaType === OrderMediaType.SEPARATE_SHEETS
         ? 'SEPARATE_SHEETS'
         : 'CLIENT_NOTEBOOK';
-    const media = ((await this.catalogQuery?.listMediaTypes()) ?? []).find(
-      (item) => item.code === code,
-    );
+    const media = (
+      (await this.catalogQuery?.listPricedMediaTypes()) ?? []
+    ).find((item) => item.code === code);
     if (media === undefined) {
       return this.acknowledge(update, 'Этот носитель сейчас недоступен.');
     }
@@ -3637,7 +4970,7 @@ export class BotService {
     flow: OrderFlowData,
   ): Promise<BotResponse> {
     const profiles =
-      (await this.catalogQuery?.listHandwritingProfiles(user)) ?? [];
+      (await this.catalogQuery?.listPricedHandwritingProfiles(user)) ?? [];
     if (profiles.length === 0) {
       return this.screen(
         update,
@@ -3759,7 +5092,11 @@ export class BotService {
     if (index >= categories.length) {
       return this.createQuoteResponse(update, user, orderId, flow);
     }
-    const tools = (await this.catalogQuery?.listTools()) ?? [];
+    const category = categories[index];
+    const tools =
+      category === undefined
+        ? []
+        : ((await this.catalogQuery?.listPricedTools(category)) ?? []);
     if (tools.length === 0) {
       return this.screen(
         update,
@@ -3767,7 +5104,6 @@ export class BotService {
         navigationKeyboard(),
       );
     }
-    const category = categories[index];
     const labels: Record<ContentCategory, string> = {
       MAIN_TEXT: 'Основной текст',
       HEADINGS: 'Заголовки',
@@ -3812,6 +5148,10 @@ export class BotService {
     const index = flow.categoryIndex ?? 0;
     const category = flow.categories?.[index];
     if (flow.analysisId === undefined || category === undefined) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const tools = (await this.catalogQuery?.listPricedTools(category)) ?? [];
+    if (!tools.some((tool) => tool.id === toolId)) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
     await this.orders.selectTool(
@@ -4573,6 +5913,8 @@ export class BotService {
       'drawingCount',
       'validFrom',
       'preview',
+      'reschedule',
+      'reschedulePreview',
     ]);
     if (
       code === undefined ||
@@ -4775,22 +6117,27 @@ export class BotService {
     );
   }
 
-  private mediaResponse(update: ParsedBotUpdate): BotResponse {
+  private async mediaResponse(update: ParsedBotUpdate): Promise<BotResponse> {
+    const media = (await this.catalogQuery?.listPricedMediaTypes()) ?? [];
+    const rows: BotInlineKeyboard['inline_keyboard'] = media.flatMap((item) => {
+      const callbackData =
+        item.code === 'SEPARATE_SHEETS'
+          ? BOT_CALLBACKS.ORDER_MEDIA_SHEETS
+          : item.code === 'CLIENT_NOTEBOOK'
+            ? BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK
+            : null;
+      return callbackData === null
+        ? []
+        : [[{ text: item.displayName, callback_data: callbackData }]];
+    });
     return this.screen(
       update,
-      `<b>Оформление · шаг 4</b>\n\n${BOT_MESSAGES.ORDER_MEDIA}\n\nТетрадь клиента требует отдельного согласования передачи.`,
+      media.length === 0
+        ? '<b>Оформление · шаг 4</b>\n\nСейчас нет носителей с опубликованной ценой. Заказ сохранён — попробуйте позже или обратитесь в поддержку.'
+        : `<b>Оформление · шаг 4</b>\n\n${BOT_MESSAGES.ORDER_MEDIA}\n\nПоказываются только активные носители с опубликованной ценой. Тетрадь клиента требует отдельного согласования передачи.`,
       navigationKeyboard(
         [
-          [
-            {
-              text: 'Отдельные листы',
-              callback_data: BOT_CALLBACKS.ORDER_MEDIA_SHEETS,
-            },
-            {
-              text: 'Тетрадь клиента',
-              callback_data: BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK,
-            },
-          ],
+          ...rows,
           [
             {
               text: '✖️ Отменить',
