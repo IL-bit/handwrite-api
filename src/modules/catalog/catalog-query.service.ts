@@ -188,9 +188,10 @@ export class CatalogQueryService {
       this.listTools(),
       this.getPricingRuleMaps(),
     ]);
-    return tools.filter((tool) =>
-      pricing.toolCharges.has(`${tool.id}:${category}`),
-    );
+    return tools.flatMap((tool) => {
+      const priceKgs = pricing.toolChargeValues[`${tool.id}:${category}`];
+      return priceKgs === undefined ? [] : [{ ...tool, priceKgs }];
+    });
   }
 
   listMediaTypes() {
@@ -217,7 +218,10 @@ export class CatalogQueryService {
       this.listMediaTypes(),
       this.getPricingRuleMaps(),
     ]);
-    return media.filter((item) => pricing.mediaPrices.has(item.id));
+    return media.flatMap((item) => {
+      const priceKgs = pricing.mediaPriceValues[item.id];
+      return priceKgs === undefined ? [] : [{ ...item, priceKgs }];
+    });
   }
 
   async listHandwritingProfiles(user: User) {
@@ -276,23 +280,40 @@ export class CatalogQueryService {
   }
 
   async listPricedHandwritingProfiles(user: User) {
-    const [profiles, pricing] = await Promise.all([
+    const [profiles, pricing, paidSetupProfileIds] = await Promise.all([
       this.listHandwritingProfiles(user),
       this.getPricingRuleMaps(),
+      this.paidCustomHandwritingSetupProfileIds(user.id),
     ]);
-    return profiles.filter(
-      (profile) =>
-        (pricing.handwritingCoefficients.has(profile.id) ||
-          (profile.type === HandwritingProfileType.CUSTOM &&
-            pricing.handwritingCoefficients.has(
-              CUSTOM_HANDWRITING_PRICING_KEY,
-            ))) &&
-        (profile.type !== HandwritingProfileType.CUSTOM ||
-          pricing.customHandwritingSetupPrices.has(profile.id) ||
-          pricing.customHandwritingSetupPrices.has(
-            CUSTOM_HANDWRITING_PRICING_KEY,
-          )),
-    );
+    return profiles.flatMap((profile) => {
+      const coefficient =
+        pricing.handwritingCoefficientValues[profile.id] ??
+        (profile.type === HandwritingProfileType.CUSTOM
+          ? pricing.handwritingCoefficientValues[CUSTOM_HANDWRITING_PRICING_KEY]
+          : undefined);
+      const setupPriceKgs =
+        profile.type === HandwritingProfileType.CUSTOM
+          ? (pricing.customHandwritingSetupPriceValues[profile.id] ??
+            pricing.customHandwritingSetupPriceValues[
+              CUSTOM_HANDWRITING_PRICING_KEY
+            ])
+          : undefined;
+      if (
+        coefficient === undefined ||
+        (profile.type === HandwritingProfileType.CUSTOM &&
+          setupPriceKgs === undefined)
+      ) {
+        return [];
+      }
+      return [
+        {
+          ...profile,
+          coefficient,
+          setupPriceKgs,
+          setupAlreadyPaid: paidSetupProfileIds.has(profile.id),
+        },
+      ];
+    });
   }
 
   async getPricingRulesSnapshot() {
@@ -315,6 +336,16 @@ export class CatalogQueryService {
     const { draft, published } = await this.getPricingRulesSnapshot();
     const draftRules = this.record(draft?.rules);
     const publishedRules = this.record(published?.rules);
+    const toolChargeValues = this.stringRecord(
+      publishedRules?.toolChargesByToolAndCategory,
+    );
+    const mediaPriceValues = this.stringRecord(publishedRules?.mediaPrices);
+    const handwritingCoefficientValues = this.stringRecord(
+      publishedRules?.handwritingCoefficients,
+    );
+    const customHandwritingSetupPriceValues = this.stringRecord(
+      publishedRules?.customHandwritingSetupPrices,
+    );
     return {
       draftTariffVersionIds: new Set(
         Object.keys(this.record(draftRules?.tariffPricesByVersion) ?? {}),
@@ -322,22 +353,10 @@ export class CatalogQueryService {
       publishedTariffVersionIds: new Set(
         Object.keys(this.record(publishedRules?.tariffPricesByVersion) ?? {}),
       ),
-      toolCharges: new Set(
-        Object.keys(
-          this.record(publishedRules?.toolChargesByToolAndCategory) ?? {},
-        ),
-      ),
-      mediaPrices: new Set(
-        Object.keys(this.record(publishedRules?.mediaPrices) ?? {}),
-      ),
-      handwritingCoefficients: new Set(
-        Object.keys(this.record(publishedRules?.handwritingCoefficients) ?? {}),
-      ),
-      customHandwritingSetupPrices: new Set(
-        Object.keys(
-          this.record(publishedRules?.customHandwritingSetupPrices) ?? {},
-        ),
-      ),
+      toolChargeValues,
+      mediaPriceValues,
+      handwritingCoefficientValues,
+      customHandwritingSetupPriceValues,
     };
   }
 
@@ -345,5 +364,49 @@ export class CatalogQueryService {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
       ? (value as Record<string, unknown>)
       : null;
+  }
+
+  private stringRecord(value: unknown): Record<string, string> {
+    const record = this.record(value);
+    if (record === null) return {};
+    return Object.fromEntries(
+      Object.entries(record).filter(
+        (entry): entry is [string, string] => typeof entry[1] === 'string',
+      ),
+    );
+  }
+
+  private async paidCustomHandwritingSetupProfileIds(
+    userId: string,
+  ): Promise<Set<string>> {
+    const invoices = await this.prisma.invoice.findMany({
+      where: {
+        status: 'PAID',
+        order: { userId },
+        priceSnapshot: {
+          path: ['inputs', 'isCustomHandwriting'],
+          equals: true,
+        },
+      },
+      select: { priceSnapshot: true },
+    });
+    const profileIds = new Set<string>();
+    for (const { priceSnapshot } of invoices) {
+      const breakdown = this.record(this.record(priceSnapshot)?.breakdown);
+      const lineItems = Array.isArray(breakdown?.lineItems)
+        ? breakdown.lineItems
+        : [];
+      for (const value of lineItems) {
+        const item = this.record(value);
+        if (
+          item?.kind === 'HANDWRITING_SETUP' &&
+          typeof item.ruleCode === 'string' &&
+          item.ruleCode.startsWith('handwriting-setup:')
+        ) {
+          profileIds.add(item.ruleCode.slice('handwriting-setup:'.length));
+        }
+      }
+    }
+    return profileIds;
   }
 }

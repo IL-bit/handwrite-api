@@ -33,6 +33,8 @@
 - [Отчёт проверки этапа 10](development/stage-10-verification-report.md)
 - [Финальная проверка этапов 0–10](development/final-verification.md)
 - [Доработка Telegram-бота: UI/UX, навигация и тарифы](development/bot-uiux-tariff-fix.md)
+- [Самостоятельные шрифты, UI и контроль каталога](development/bot-self-service-fonts-catalog-alerts.md)
+- [Ценообразование инструментов и дополнительных услуг](development/bot-tool-addon-pricing.md)
 - [Статус реализации](development/implementation-status.md)
 - [Окружение](development/environment.md)
 - [Стратегия тестирования](development/testing.md)

@@ -11,6 +11,23 @@ import { CUSTOM_HANDWRITING_PRICING_KEY } from '../catalog/system-handwriting.js
 
 const ZERO = new Prisma.Decimal(0);
 
+const CATEGORY_LABELS: Record<string, string> = {
+  MAIN_TEXT: 'основной текст',
+  HEADINGS: 'заголовки',
+  EMPHASIS: 'выделения',
+  LABELS: 'обозначения',
+  DRAWINGS: 'рисунки',
+};
+
+const DRAWING_LABELS: Record<string, string> = {
+  'SKETCH:SIMPLE': 'Простой эскиз',
+  'SKETCH:MEDIUM': 'Средний эскиз',
+  'SKETCH:COMPLEX': 'Сложный эскиз',
+  'DRAWING:SIMPLE': 'Простой чертёж',
+  'DRAWING:MEDIUM': 'Средний чертёж',
+  'DRAWING:COMPLEX': 'Сложный чертёж',
+};
+
 function money(value: Prisma.Decimal): string {
   return value.toFixed(2);
 }
@@ -47,7 +64,7 @@ export class PricingService {
         baseUnitPrice,
         running,
         running,
-        'Pages at the published tariff rate',
+        `${input.tariffDisplayName ?? 'Базовый тариф'} · ${input.pageCount} стр. по опубликованной цене`,
       ),
     );
 
@@ -70,7 +87,7 @@ export class PricingService {
             minimum.minus(running),
             minimum.minus(running),
             minimum.minus(running),
-            'Published minimum order adjustment',
+            'Доплата до минимальной стоимости заказа',
           ),
         );
         running = minimum;
@@ -94,7 +111,7 @@ export class PricingService {
           rounded.minus(running),
           rounded.minus(running).abs(),
           rounded.minus(running),
-          'Published currency rounding policy',
+          'Округление итоговой суммы',
         ),
       );
     }
@@ -158,7 +175,7 @@ export class PricingService {
           unit,
           unit,
           unit,
-          'Confirmed billable drawing',
+          `${DRAWING_LABELS[key] ?? 'Чертёж'} · сверх включённого в тариф`,
         ),
       );
     }
@@ -190,7 +207,7 @@ export class PricingService {
           unit,
           unit,
           unit,
-          'Tool charge for a detected content category',
+          `${selection.toolDisplayName ?? 'Инструмент'} · ${CATEGORY_LABELS[selection.category] ?? selection.category}`,
         ),
       );
     }
@@ -224,7 +241,7 @@ export class PricingService {
           before,
           adjustment,
           adjustment,
-          'Published handwriting coefficient',
+          `${input.handwritingProfileName ?? 'Шрифт'} · коэффициент ×${coefficient.toString()}`,
         ),
       );
     }
@@ -250,7 +267,7 @@ export class PricingService {
           setup,
           setup,
           setup,
-          'One-time custom handwriting setup',
+          `${input.handwritingProfileName ?? 'Свой шрифт'} · подготовка один раз`,
         ),
       );
     }
@@ -278,7 +295,7 @@ export class PricingService {
         unit,
         unit,
         unit,
-        'Published media charge',
+        `${input.mediaDisplayName ?? 'Носитель'} · один раз за заказ`,
       ),
     );
     return running;
@@ -302,7 +319,7 @@ export class PricingService {
         tier.percent,
         'VOLUME_DISCOUNT',
         `volume:${tier.minPages}:${tier.maxPages ?? 'unbounded'}`,
-        'Published page-volume discount',
+        'Скидка за объём страниц',
         lineItems,
       );
     }
@@ -315,7 +332,7 @@ export class PricingService {
         rules.firstOrderDiscount.percent,
         'FIRST_ORDER_DISCOUNT',
         'first-order',
-        'Published first paid order discount',
+        'Скидка на первый оплаченный заказ',
         lineItems,
       );
     }

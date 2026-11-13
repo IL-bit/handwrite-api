@@ -39,6 +39,10 @@ import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
 import { CatalogQueryService } from '../catalog/catalog-query.service.js';
 import { CustomHandwritingService } from '../catalog/custom-handwriting.service.js';
 import { CatalogReadinessService } from '../catalog/catalog-readiness.service.js';
+import {
+  CatalogPricingAdminService,
+  SUPPORTED_TOOL_PRICING_CATEGORIES,
+} from '../catalog/catalog-pricing-admin.service.js';
 import { CUSTOM_HANDWRITING_PRICING_KEY } from '../catalog/system-handwriting.js';
 import { CompilationApplicationService } from '../compiler/compilation-application.service.js';
 import { CompilerResourcesService } from '../compiler/compiler-resources.service.js';
@@ -134,6 +138,27 @@ interface TariffWizardData {
 
 type PricingRuleKind =
   'drawing' | 'tool' | 'media' | 'handwriting' | 'handwritingSetup';
+
+const TOOL_CATEGORY_LABELS: Record<ContentCategory, string> = {
+  MAIN_TEXT: 'Основной текст',
+  HEADINGS: 'Заголовки',
+  LABELS: 'Обозначения',
+  EMPHASIS: 'Выделения',
+  DRAWINGS: 'Рисунки',
+};
+
+function normalizeSurcharge(value: string): string | null {
+  const normalized = value.replace(',', '.');
+  if (!/^(0|[1-9]\d{0,6})(?:\.\d{1,2})?$/u.test(normalized)) return null;
+  const amount = new Prisma.Decimal(normalized);
+  return amount.lte('1000000') ? amount.toString() : null;
+}
+
+function surchargeLabel(value: string): string {
+  return new Prisma.Decimal(value).isZero()
+    ? 'без доплаты'
+    : `+${formatKgs(value)}`;
+}
 
 interface RateLimitEntry {
   count: number;
@@ -349,6 +374,8 @@ export class BotService {
     @Optional() private readonly paymentReview?: PaymentReviewService,
     @Optional() private readonly customHandwriting?: CustomHandwritingService,
     @Optional() private readonly catalogReadiness?: CatalogReadinessService,
+    @Optional()
+    private readonly catalogPricingAdmin?: CatalogPricingAdminService,
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
@@ -1651,6 +1678,9 @@ export class BotService {
     kind: 'tool' | 'media' | 'handwriting',
     id: string,
   ): Promise<BotResponse> {
+    const pricing = await this.catalogQuery?.getPricingRulesSnapshot();
+    const draftRules = this.record(pricing?.draft?.rules);
+    const publishedRules = this.record(pricing?.published?.rules);
     if (kind === 'tool') {
       const tool = await this.catalogQuery?.getAdminTool(id);
       if (tool === null || tool === undefined) throw new NotFoundException();
@@ -1664,11 +1694,26 @@ export class BotService {
           `Цвет: ${escapeHtml(tool.color)}`,
           `Вариант: ${tool.variant === null ? 'не указан' : escapeHtml(tool.variant)}`,
           `Статус: ${tool.isActive ? 'Активен' : 'Неактивен'}`,
+          `Применение: за каждую найденную категорию текста`,
+          `Опубликовано: ${this.toolPricingSummary(publishedRules, tool.id)}`,
+          `В изменениях: ${this.toolPricingSummary(draftRules, tool.id)}`,
           `ID: <code>${escapeHtml(tool.id)}</code>`,
         ].join('\n'),
         navigationKeyboard(
           [
             [copyButton('📋 Скопировать ID', tool.id)],
+            [
+              {
+                text: '💰 Изменить доплату',
+                callback_data: `admin:pricing:tool:${tool.id}`,
+              },
+            ],
+            [
+              {
+                text: '👁 Проверить изменения прайса',
+                callback_data: BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+              },
+            ],
             [
               {
                 text: tool.isActive ? '⏸ Деактивировать' : '✅ Активировать',
@@ -1691,11 +1736,26 @@ export class BotService {
           `Код: ${escapeHtml(media.code)}`,
           `Нужна встреча: ${media.requiresMeeting ? 'да' : 'нет'}`,
           `Статус: ${media.isActive ? 'Активен' : 'Неактивен'}`,
+          `Применение: один раз за заказ`,
+          `Опубликовано: ${this.mediaPricingSummary(publishedRules, media.id)}`,
+          `В изменениях: ${this.mediaPricingSummary(draftRules, media.id)}`,
           `ID: <code>${escapeHtml(media.id)}</code>`,
         ].join('\n'),
         navigationKeyboard(
           [
             [copyButton('📋 Скопировать ID', media.id)],
+            [
+              {
+                text: '💰 Изменить доплату',
+                callback_data: `admin:pricing:rule:m:${media.id}`,
+              },
+            ],
+            [
+              {
+                text: '👁 Проверить изменения прайса',
+                callback_data: BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+              },
+            ],
             [
               {
                 text: media.isActive ? '⏸ Деактивировать' : '✅ Активировать',
@@ -1749,6 +1809,29 @@ export class BotService {
     );
   }
 
+  private toolPricingSummary(
+    rules: Record<string, unknown> | null,
+    toolId: string,
+  ): string {
+    const values = this.record(rules?.toolChargesByToolAndCategory);
+    if (values === null) return 'не настроено';
+    const configured = SUPPORTED_TOOL_PRICING_CATEGORIES.flatMap((category) => {
+      const value = values[`${toolId}:${category}`];
+      return typeof value === 'string'
+        ? [`${TOOL_CATEGORY_LABELS[category]} — ${surchargeLabel(value)}`]
+        : [];
+    });
+    return configured.length === 0 ? 'не настроено' : configured.join('; ');
+  }
+
+  private mediaPricingSummary(
+    rules: Record<string, unknown> | null,
+    mediaId: string,
+  ): string {
+    const value = this.record(rules?.mediaPrices)?.[mediaId];
+    return typeof value === 'string' ? surchargeLabel(value) : 'не настроено';
+  }
+
   private async showHandwritingTechnicalDetails(
     update: ParsedBotUpdate,
     profileId: string,
@@ -1798,6 +1881,7 @@ export class BotService {
           : 'catalogHandwritingName';
     await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
       step,
+      operationId: `tg:${update.updateId.toString()}:catalog:${kind}`,
     });
     const text =
       kind === 'handwriting'
@@ -1813,6 +1897,255 @@ export class BotService {
           : kind === 'media'
             ? 'admin:catalog:media'
             : 'admin:catalog:handwriting',
+      ),
+    );
+  }
+
+  private async showCatalogCreatePreview(
+    update: ParsedBotUpdate,
+    user: User,
+    kind: 'tool' | 'media',
+    flow: Record<string, unknown>,
+  ): Promise<BotResponse> {
+    const displayName =
+      typeof flow.displayName === 'string' ? flow.displayName : '';
+    if (kind === 'tool') {
+      const charges = this.record(flow.charges);
+      if (
+        typeof flow.code !== 'string' ||
+        displayName.length === 0 ||
+        (flow.type !== ToolType.PEN && flow.type !== ToolType.PENCIL) ||
+        typeof flow.color !== 'string' ||
+        charges === null ||
+        !SUPPORTED_TOOL_PRICING_CATEGORIES.every(
+          (category) => typeof charges[category] === 'string',
+        )
+      ) {
+        return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+      }
+      await this.auditCatalogPricePreview(user, kind, flow);
+      return this.screen(
+        update,
+        [
+          '<b>🖊 Новый инструмент</b>',
+          '',
+          `Название: ${escapeHtml(displayName)}`,
+          `Тип: ${flow.type === ToolType.PEN ? 'Ручка' : 'Карандаш'}`,
+          `Цвет: ${escapeHtml(flow.color)}`,
+          'Начисление: отдельно за каждую найденную категорию текста',
+          ...SUPPORTED_TOOL_PRICING_CATEGORIES.map(
+            (category) =>
+              `${TOOL_CATEGORY_LABELS[category]}: ${surchargeLabel(String(charges[category]))}`,
+          ),
+          '',
+          'После сохранения инструмент будет создан неактивным, а правила попадут в неопубликованные изменения прайса. Клиенты увидят его только после активации и публикации.',
+        ].join('\n'),
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '✅ Создать и добавить в прайс',
+                callback_data: 'admin:catalog:create:confirm:tool',
+              },
+            ],
+            [
+              {
+                text: '✏️ Изменить данные',
+                callback_data: 'admin:catalog:create:tool',
+              },
+            ],
+          ],
+          'admin:catalog:tools',
+        ),
+      );
+    }
+    if (
+      typeof flow.code !== 'string' ||
+      displayName.length === 0 ||
+      typeof flow.requiresMeeting !== 'boolean' ||
+      typeof flow.priceKgs !== 'string'
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.auditCatalogPricePreview(user, kind, flow);
+    return this.screen(
+      update,
+      [
+        `<b>📓 ${escapeHtml(displayName)}</b>`,
+        '',
+        `Требуется встреча: ${flow.requiresMeeting ? 'Да' : 'Нет'}`,
+        `Доплата: ${surchargeLabel(flow.priceKgs)} один раз за заказ`,
+        '',
+        'После сохранения носитель будет создан неактивным, а правило попадёт в неопубликованные изменения прайса. Клиенты увидят его только после активации и публикации.',
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '✅ Создать и добавить в прайс',
+              callback_data: 'admin:catalog:create:confirm:media',
+            },
+          ],
+          [
+            {
+              text: '✏️ Изменить данные',
+              callback_data: 'admin:catalog:create:media',
+            },
+          ],
+        ],
+        'admin:catalog:media',
+      ),
+    );
+  }
+
+  private async auditCatalogPricePreview(
+    user: User,
+    kind: 'tool' | 'media',
+    flow: Record<string, unknown>,
+  ): Promise<void> {
+    const operationId =
+      typeof flow.operationId === 'string' ? flow.operationId : 'unknown';
+    await this.prisma.adminAuditEvent.create({
+      data: {
+        actorUserId: user.id,
+        action: 'CATALOG_PRICE_PREVIEWED',
+        entityType: kind === 'tool' ? 'Tool' : 'MediaType',
+        entityId: operationId,
+        metadata: {
+          operationId,
+          code: typeof flow.code === 'string' ? flow.code : '',
+          pricingKey:
+            kind === 'tool' ? 'toolChargesByToolAndCategory' : 'mediaPrices',
+          values:
+            kind === 'tool'
+              ? (flow.charges ?? {})
+              : { fixedPerOrderKgs: flow.priceKgs ?? '' },
+        },
+      },
+    });
+  }
+
+  private async completeCatalogCreation(
+    update: ParsedBotUpdate,
+    user: User,
+    kind: 'tool' | 'media',
+  ): Promise<BotResponse> {
+    if (this.catalogPricingAdmin === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const session = await this.getSession(user.id);
+    const flow = this.record(session?.flowData);
+    if (
+      session?.state !== BotSessionState.ADMIN_PRICING_INPUT ||
+      flow === null ||
+      flow.step !== `catalog${kind === 'tool' ? 'Tool' : 'Media'}Preview` ||
+      typeof flow.code !== 'string' ||
+      typeof flow.displayName !== 'string' ||
+      typeof flow.operationId !== 'string'
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const result =
+      kind === 'tool'
+        ? await this.catalogPricingAdmin.createTool(user, {
+            code: flow.code,
+            displayName: flow.displayName,
+            type: flow.type as ToolType,
+            color: String(flow.color),
+            operationId: flow.operationId,
+            charges: Object.fromEntries(
+              SUPPORTED_TOOL_PRICING_CATEGORIES.map((category) => [
+                category,
+                String(this.record(flow.charges)?.[category]),
+              ]),
+            ) as Record<
+              (typeof SUPPORTED_TOOL_PRICING_CATEGORIES)[number],
+              string
+            >,
+          })
+        : await this.catalogPricingAdmin.createMedia(user, {
+            code: flow.code,
+            displayName: flow.displayName,
+            requiresMeeting: Boolean(flow.requiresMeeting),
+            priceKgs: String(flow.priceKgs),
+            operationId: flow.operationId,
+          });
+    if (result.state === 'CONFLICTING_CODE') {
+      await this.clearFlow(user.id);
+      return this.screen(
+        update,
+        '<b>⚠️ Код уже занят</b>\n\nСущность с таким кодом существует, но её данные отличаются. Выберите другой стабильный код.',
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '➕ Начать заново',
+                callback_data: `admin:catalog:create:${kind}`,
+              },
+            ],
+          ],
+          `admin:catalog:${kind === 'tool' ? 'tools' : 'media'}`,
+        ),
+      );
+    }
+    if (result.state === 'CREATED_PRICE_PENDING_RETRY') {
+      return this.screen(
+        update,
+        `<b>⚠️ Доплата пока не сохранена</b>\n\nСущность создана неактивной, поэтому клиентам она недоступна. Повторите сохранение правила в черновик прайса.`,
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '🔁 Повторить сохранение доплаты',
+                callback_data: `admin:catalog:create:confirm:${kind}`,
+              },
+            ],
+            [
+              {
+                text: '📝 Открыть изменения прайса',
+                callback_data: BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+              },
+            ],
+          ],
+          `admin:catalog:${kind === 'tool' ? 'tools' : 'media'}`,
+        ),
+      );
+    }
+    await this.clearFlow(user.id);
+    const itemId = result.item?.id;
+    return this.screen(
+      update,
+      [
+        `<b>✅ ${result.state === 'ALREADY_CREATED_WITH_SAME_RULE' ? 'Уже сохранено' : 'Сущность создана'}</b>`,
+        '',
+        `Доплата сохранена в черновике прайса v${result.draftVersion}.`,
+        'Сущность пока неактивна, а цена не опубликована.',
+        '',
+        '<b>Осталось:</b>',
+        '1. Активировать позицию.',
+        '2. Проверить общий diff прайса.',
+        '3. Отдельно опубликовать изменения.',
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          ...(itemId === undefined
+            ? []
+            : [
+                [
+                  {
+                    text: '👁 Открыть карточку',
+                    callback_data: `admin:catalog:${kind}:${itemId}`,
+                  },
+                ],
+              ]),
+          [
+            {
+              text: '📝 Проверить изменения прайса',
+              callback_data: BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+            },
+          ],
+        ],
+        `admin:catalog:${kind === 'tool' ? 'tools' : 'media'}`,
       ),
     );
   }
@@ -1903,14 +2236,127 @@ export class BotService {
       ) {
         return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
       }
-      const tool = await this.catalogAdmin.createTool(user, {
-        code: flow.code,
-        displayName: flow.displayName,
-        type: flow.type,
+      if ([...text].length < 1 || [...text].length > 64) {
+        return this.screen(
+          update,
+          '<b>⚠️ Некорректный цвет</b>\n\nВведите от 1 до 64 символов.',
+          navigationKeyboard([], 'admin:catalog:tools'),
+        );
+      }
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+        ...flow,
+        step: 'catalogToolPricingMode',
         color: text,
       });
-      await this.clearFlow(user.id);
-      return this.showAdminCatalogCard(update, 'tool', tool.id);
+      return this.screen(
+        update,
+        '<b>Новый инструмент · начисление</b>\n\nТекущая версия прайса поддерживает доплату за каждую реально найденную категорию текста. Можно задать одну сумму для всех категорий, настроить их отдельно или явно сохранить нулевую доплату.',
+        navigationKeyboard(
+          [
+            [
+              {
+                text: 'Одинаковая для всех категорий',
+                callback_data: 'admin:catalog:create:tool:price:same',
+              },
+            ],
+            [
+              {
+                text: 'Настроить отдельно',
+                callback_data: 'admin:catalog:create:tool:price:separate',
+              },
+            ],
+            [
+              {
+                text: 'Без доплаты',
+                callback_data: 'admin:catalog:create:tool:price:free',
+              },
+            ],
+          ],
+          'admin:catalog:tools',
+        ),
+      );
+    }
+    if (
+      flow.step === 'catalogToolPriceAll' ||
+      flow.step === 'catalogToolPriceSeparate' ||
+      flow.step === 'catalogMediaPrice'
+    ) {
+      const priceKgs = normalizeSurcharge(text);
+      if (priceKgs === null) {
+        return this.screen(
+          update,
+          '<b>⚠️ Некорректная доплата</b>\n\nВведите сумму от 0 до 1 000 000 сом, максимум с двумя знаками после точки или запятой. Отрицательные значения и степень не поддерживаются.',
+          navigationKeyboard(
+            [],
+            flow.step === 'catalogMediaPrice'
+              ? 'admin:catalog:media'
+              : 'admin:catalog:tools',
+          ),
+        );
+      }
+      if (flow.step === 'catalogMediaPrice') {
+        const next = {
+          ...flow,
+          step: 'catalogMediaPreview',
+          priceKgs,
+        };
+        await this.setAdminFlow(
+          user.id,
+          BotSessionState.ADMIN_PRICING_INPUT,
+          next,
+        );
+        return this.showCatalogCreatePreview(update, user, 'media', next);
+      }
+      if (flow.step === 'catalogToolPriceAll') {
+        const next = {
+          ...flow,
+          step: 'catalogToolPreview',
+          charges: Object.fromEntries(
+            SUPPORTED_TOOL_PRICING_CATEGORIES.map((category) => [
+              category,
+              priceKgs,
+            ]),
+          ),
+        };
+        await this.setAdminFlow(
+          user.id,
+          BotSessionState.ADMIN_PRICING_INPUT,
+          next,
+        );
+        return this.showCatalogCreatePreview(update, user, 'tool', next);
+      }
+      const index =
+        typeof flow.categoryIndex === 'number' ? flow.categoryIndex : 0;
+      const category = SUPPORTED_TOOL_PRICING_CATEGORIES[index];
+      if (category === undefined) {
+        return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+      }
+      const charges = {
+        ...(this.record(flow.charges) ?? {}),
+        [category]: priceKgs,
+      };
+      const nextCategory = SUPPORTED_TOOL_PRICING_CATEGORIES[index + 1];
+      const next = {
+        ...flow,
+        step:
+          nextCategory === undefined
+            ? 'catalogToolPreview'
+            : 'catalogToolPriceSeparate',
+        categoryIndex: index + 1,
+        charges,
+      };
+      await this.setAdminFlow(
+        user.id,
+        BotSessionState.ADMIN_PRICING_INPUT,
+        next,
+      );
+      return nextCategory === undefined
+        ? this.showCatalogCreatePreview(update, user, 'tool', next)
+        : this.screen(
+            update,
+            `<b>💰 ${TOOL_CATEGORY_LABELS[nextCategory]}</b>\n\nВведите доплату за эту категорию. 0 означает «Без доплаты».`,
+            navigationKeyboard([], 'admin:catalog:tools'),
+          );
     }
     if (flow.step === 'catalogHandwritingName') {
       if ([...text].length < 1 || [...text].length > 100) {
@@ -2319,26 +2765,19 @@ export class BotService {
     toolId: string,
   ): Promise<BotResponse> {
     const tool = await this.catalogQuery?.getAdminTool(toolId);
-    if (tool === null || tool === undefined || !tool.isActive) {
-      throw new NotFoundException('Active tool not found');
+    if (tool === null || tool === undefined) {
+      throw new NotFoundException('Tool not found');
     }
     const snapshot = await this.catalogQuery?.getPricingRulesSnapshot();
     const draftRules = this.record(snapshot?.draft?.rules);
     const values = this.record(draftRules?.toolChargesByToolAndCategory) ?? {};
-    const labels: Record<ContentCategory, string> = {
-      MAIN_TEXT: 'Основной текст',
-      HEADINGS: 'Заголовки',
-      LABELS: 'Обозначения',
-      EMPHASIS: 'Выделения',
-      DRAWINGS: 'Рисунки',
-    };
     return this.screen(
       update,
       `<b>🖊 ${escapeHtml(tool.displayName)}</b>\n\nВыберите категорию содержимого.`,
       navigationKeyboard(
-        Object.values(ContentCategory).map((category) => [
+        SUPPORTED_TOOL_PRICING_CATEGORIES.map((category) => [
           {
-            text: `${labels[category]} · ${this.ruleValue(values[`${tool.id}:${category}`])}`,
+            text: `${TOOL_CATEGORY_LABELS[category]} · ${this.ruleValue(values[`${tool.id}:${category}`])}`,
             callback_data: `admin:pricing:rule:t:${tool.id}:${category}`,
           },
         ]),
@@ -3058,6 +3497,55 @@ export class BotService {
         navigationKeyboard([], 'admin:catalog:tools'),
       );
     }
+    const toolPricingMode =
+      /^admin:catalog:create:tool:price:(same|separate|free)$/u.exec(callback);
+    if (toolPricingMode !== null) {
+      const session = await this.getSession(user.id);
+      const flow = this.record(session?.flowData);
+      if (
+        session?.state !== BotSessionState.ADMIN_PRICING_INPUT ||
+        flow?.step !== 'catalogToolPricingMode'
+      ) {
+        return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+      }
+      if (toolPricingMode[1] === 'free') {
+        const next = {
+          ...flow,
+          step: 'catalogToolPreview',
+          charges: Object.fromEntries(
+            SUPPORTED_TOOL_PRICING_CATEGORIES.map((category) => [
+              category,
+              '0',
+            ]),
+          ),
+        };
+        await this.setAdminFlow(
+          user.id,
+          BotSessionState.ADMIN_PRICING_INPUT,
+          next,
+        );
+        return this.showCatalogCreatePreview(update, user, 'tool', next);
+      }
+      const separate = toolPricingMode[1] === 'separate';
+      const next = {
+        ...flow,
+        step: separate ? 'catalogToolPriceSeparate' : 'catalogToolPriceAll',
+        ...(separate ? { categoryIndex: 0, charges: {} } : {}),
+      };
+      await this.setAdminFlow(
+        user.id,
+        BotSessionState.ADMIN_PRICING_INPUT,
+        next,
+      );
+      const firstCategory = SUPPORTED_TOOL_PRICING_CATEGORIES[0];
+      return this.screen(
+        update,
+        separate
+          ? `<b>💰 ${TOOL_CATEGORY_LABELS[firstCategory]}</b>\n\nВведите доплату за эту категорию. 0 означает «Без доплаты».`
+          : `<b>💰 Доплата за «${escapeHtml(String(flow.displayName))}»</b>\n\nВведите одну сумму для каждой поддерживаемой категории текста. Например: 0, 5 или 12,50.`,
+        navigationKeyboard([], 'admin:catalog:tools'),
+      );
+    }
     const mediaMeeting = /^admin:catalog:create:media:meeting:(yes|no)$/u.exec(
       callback,
     );
@@ -3073,13 +3561,25 @@ export class BotService {
       ) {
         return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
       }
-      const media = await this.catalogAdmin.createMediaType(user, {
-        code: flow.code,
-        displayName: flow.displayName,
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+        ...flow,
+        step: 'catalogMediaPrice',
         requiresMeeting: mediaMeeting[1] === 'yes',
       });
-      await this.clearFlow(user.id);
-      return this.showAdminCatalogCard(update, 'media', media.id);
+      return this.screen(
+        update,
+        `<b>💰 Доплата за «${escapeHtml(flow.displayName)}»</b>\n\nУкажите фиксированную доплату один раз за заказ. 0 означает осознанное «Без доплаты». Примеры: 0, 20 или 12,50.`,
+        navigationKeyboard([], 'admin:catalog:media'),
+      );
+    }
+    const catalogCreateConfirm =
+      /^admin:catalog:create:confirm:(tool|media)$/u.exec(callback);
+    if (catalogCreateConfirm !== null) {
+      return this.completeCatalogCreation(
+        update,
+        user,
+        catalogCreateConfirm[1] as 'tool' | 'media',
+      );
     }
     const catalogCard =
       /^admin:catalog:(tool|media|handwriting):([a-z0-9-]{1,40})$/u.exec(
@@ -3101,8 +3601,66 @@ export class BotService {
       );
     }
     const catalogToggle =
-      /^admin:catalog:(tool|media):(on|off):([a-z0-9-]{1,40})$/u.exec(callback);
+      /^admin:catalog:(tool|media):(on|off|off-confirm):([a-z0-9-]{1,40})$/u.exec(
+        callback,
+      );
     if (catalogToggle !== null && this.catalogAdmin !== undefined) {
+      if (catalogToggle[2] === 'off') {
+        const kind = catalogToggle[1] as 'tool' | 'media';
+        const id = catalogToggle[3] ?? '';
+        const snapshot = await this.catalogQuery?.getPricingRulesSnapshot();
+        const publishedRules = this.record(snapshot?.published?.rules);
+        const hasPublishedRule =
+          kind === 'tool'
+            ? this.toolPricingSummary(publishedRules, id) !== 'не настроено'
+            : this.mediaPricingSummary(publishedRules, id) !== 'не настроено';
+        const selections =
+          kind === 'tool'
+            ? await this.prisma.orderToolSelection.count({
+                where: {
+                  toolId: id,
+                  order: {
+                    status: {
+                      notIn: ['COMPLETED', 'EXPIRED', 'CANCELLED'],
+                    },
+                  },
+                },
+              })
+            : await this.prisma.order.count({
+                where: {
+                  mediaTypeId: id,
+                  status: { notIn: ['COMPLETED', 'EXPIRED', 'CANCELLED'] },
+                },
+              });
+        return this.screen(
+          update,
+          [
+            '<b>⚠️ Подтвердите деактивацию</b>',
+            '',
+            `Опубликованное правило: ${hasPublishedRule ? 'есть и останется висячим' : 'нет'}`,
+            `Незавершённые заказы с выбором: ${selections}`,
+            '',
+            'Новые заказы перестанут видеть позицию. Старые заказы и их финансовые snapshots сохранятся. Новая публикация будет заблокирована, пока правило ссылается на неактивную позицию.',
+          ].join('\n'),
+          navigationKeyboard(
+            [
+              [
+                {
+                  text: '⏸ Деактивировать',
+                  callback_data: `admin:catalog:${kind}:off-confirm:${id}`,
+                },
+              ],
+              [
+                {
+                  text: 'Отменить',
+                  callback_data: `admin:catalog:${kind}:${id}`,
+                },
+              ],
+            ],
+            `admin:catalog:${kind === 'tool' ? 'tools' : 'media'}`,
+          ),
+        );
+      }
       const active = catalogToggle[2] === 'on';
       if (catalogToggle[1] === 'tool') {
         await this.catalogAdmin.setToolActive(
@@ -4983,31 +5541,46 @@ export class BotService {
     update: ParsedBotUpdate,
     user: User,
   ): Promise<BotResponse> {
-    if (!(await this.isPricingAdmin(user)) || this.catalogAdmin === undefined) {
+    if (
+      !(await this.isPricingAdmin(user)) ||
+      this.catalogPricingAdmin === undefined
+    ) {
       return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
     }
-    const [code, rawType, color, rawName] = this.commandArgs(update);
+    const [code, rawType, color, rawPrice, rawName] = this.commandArgs(update);
     const type = Object.values(ToolType).find((item) => item === rawType);
     if (
       code === undefined ||
       type === undefined ||
       color === undefined ||
+      rawPrice === undefined ||
       rawName === undefined
     ) {
       return this.reply(
         update,
-        'Формат: /catalog_tool_create <code> <PEN|PENCIL> <color> <name_with_underscores>',
+        'Формат: /catalog_tool_create <code> <PEN|PENCIL> <color> <surcharge_per_category> <name_with_underscores>',
       );
     }
-    const tool = await this.catalogAdmin.createTool(user, {
+    const result = await this.catalogPricingAdmin.createTool(user, {
       code,
       type,
       color,
       displayName: rawName.replaceAll('_', ' '),
+      operationId: `tg:${update.updateId.toString()}:catalog:tool`,
+      charges: Object.fromEntries(
+        SUPPORTED_TOOL_PRICING_CATEGORIES.map((category) => [
+          category,
+          rawPrice,
+        ]),
+      ) as Record<(typeof SUPPORTED_TOOL_PRICING_CATEGORIES)[number], string>,
     });
     return this.reply(
       update,
-      `Tool создан: ${tool.id}. По умолчанию неактивен.`,
+      result.state === 'CREATED_PRICE_PENDING_RETRY'
+        ? `Инструмент создан неактивным, но доплата не сохранена. Повторите команду с теми же данными.`
+        : result.state === 'CONFLICTING_CODE'
+          ? 'Код уже занят сущностью с другими данными.'
+          : `Инструмент ${result.item?.id ?? ''} и доплата сохранены в черновике прайса v${result.draftVersion}. Осталось активировать позицию и опубликовать прайс.`,
     );
   }
 
@@ -5015,28 +5588,39 @@ export class BotService {
     update: ParsedBotUpdate,
     user: User,
   ): Promise<BotResponse> {
-    if (!(await this.isPricingAdmin(user)) || this.catalogAdmin === undefined) {
+    if (
+      !(await this.isPricingAdmin(user)) ||
+      this.catalogPricingAdmin === undefined
+    ) {
       return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
     }
-    const [code, rawRequiresMeeting, rawName] = this.commandArgs(update);
+    const [code, rawRequiresMeeting, rawPrice, rawName] =
+      this.commandArgs(update);
     if (
       code === undefined ||
       (rawRequiresMeeting !== 'true' && rawRequiresMeeting !== 'false') ||
+      rawPrice === undefined ||
       rawName === undefined
     ) {
       return this.reply(
         update,
-        'Формат: /catalog_media_create <code> <true|false> <name_with_underscores>',
+        'Формат: /catalog_media_create <code> <true|false> <surcharge_once> <name_with_underscores>',
       );
     }
-    const media = await this.catalogAdmin.createMediaType(user, {
+    const result = await this.catalogPricingAdmin.createMedia(user, {
       code,
       displayName: rawName.replaceAll('_', ' '),
       requiresMeeting: rawRequiresMeeting === 'true',
+      priceKgs: rawPrice,
+      operationId: `tg:${update.updateId.toString()}:catalog:media`,
     });
     return this.reply(
       update,
-      `MediaType создан: ${media.id}. По умолчанию неактивен.`,
+      result.state === 'CREATED_PRICE_PENDING_RETRY'
+        ? `Носитель создан неактивным, но доплата не сохранена. Повторите команду с теми же данными.`
+        : result.state === 'CONFLICTING_CODE'
+          ? 'Код уже занят сущностью с другими данными.'
+          : `Носитель ${result.item?.id ?? ''} и доплата сохранены в черновике прайса v${result.draftVersion}. Осталось активировать позицию и опубликовать прайс.`,
     );
   }
 
@@ -5245,11 +5829,15 @@ export class BotService {
         typeof flow.key === 'string'
       ) {
         const kind = flow.kind as PricingRuleKind;
-        const value = text.replace(',', '.');
+        const coefficientValue = text.replace(',', '.');
+        const value =
+          kind === 'handwriting' ? coefficientValue : normalizeSurcharge(text);
         const valid =
           kind === 'handwriting'
-            ? /^(?:1|[2-9]\d{0,7}|1\d{1,7})(?:\.\d{1,4})?$/u.test(value)
-            : /^(0|[1-9]\d{0,15})(\.\d{1,2})?$/u.test(value);
+            ? /^(?:1|[2-9]\d{0,7}|1\d{1,7})(?:\.\d{1,4})?$/u.test(
+                coefficientValue,
+              )
+            : value !== null;
         if (!valid) {
           return this.screen(
             update,
@@ -5581,7 +6169,7 @@ export class BotService {
       navigationKeyboard([
         ...profiles.map((profile) => [
           {
-            text: `${profile.ownerId === null ? '✍️' : '👤'} ${profile.name}`,
+            text: `${profile.ownerId === null ? '✍️' : '👤'} ${profile.name} · ×${profile.coefficient.replace('.', ',')}${profile.setupPriceKgs === undefined ? '' : profile.setupAlreadyPaid ? ' · подготовка оплачена' : ` · подготовка ${surchargeLabel(profile.setupPriceKgs)}`}`,
             callback_data: `order:h:${profile.id}`,
           },
         ]),
@@ -5660,20 +6248,13 @@ export class BotService {
         navigationKeyboard(),
       );
     }
-    const labels: Record<ContentCategory, string> = {
-      MAIN_TEXT: 'Основной текст',
-      HEADINGS: 'Заголовки',
-      LABELS: 'Обозначения',
-      EMPHASIS: 'Выделения и подчёркивания',
-      DRAWINGS: 'Рисунки и чертежи',
-    };
     return this.screen(
       update,
-      `<b>Оформление · инструменты ${index + 1}/${categories.length}</b>\n\n<b>${labels[category!]}</b>\nВыбери доступный инструмент. Доплата применяется только к категориям, реально найденным в DOCX.`,
+      `<b>Оформление · инструменты ${index + 1}/${categories.length}</b>\n\n<b>${TOOL_CATEGORY_LABELS[category!]}</b>\nВыбери доступный инструмент. Доплата применяется только к категориям, реально найденным в DOCX.`,
       navigationKeyboard([
         ...tools.map((tool) => [
           {
-            text: tool.displayName,
+            text: `${tool.displayName} · ${surchargeLabel(tool.priceKgs)}`,
             callback_data: `order:tool:${tool.id}`,
           },
         ]),
@@ -6819,7 +7400,14 @@ export class BotService {
             : null;
       return callbackData === null
         ? []
-        : [[{ text: item.displayName, callback_data: callbackData }]];
+        : [
+            [
+              {
+                text: `${item.displayName} · ${surchargeLabel(item.priceKgs)}`,
+                callback_data: callbackData,
+              },
+            ],
+          ];
     });
     return this.screen(
       update,

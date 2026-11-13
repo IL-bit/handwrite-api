@@ -197,6 +197,20 @@ export class PricingApplicationService {
       throw new ConflictException('Published pricing is unavailable');
     }
     const rules = validatePricingRules(configuration.rules);
+    const [customHandwritingSetupAlreadyPaid, completedPaidOrderCount] =
+      await Promise.all([
+        handwriting.type === HandwritingProfileType.CUSTOM
+          ? this.hasPaidCustomHandwritingSetup(user.id, handwriting.id)
+          : false,
+        this.prisma.order.count({
+          where: {
+            userId: user.id,
+            invoices: {
+              some: { status: 'PAID', kind: 'INITIAL' },
+            },
+          },
+        }),
+      ]);
     const input: PricingInput = {
       orderId: order.id,
       userId: user.id,
@@ -211,21 +225,25 @@ export class PricingApplicationService {
         complexity: drawing.complexity,
       })),
       tariffVersionId: order.tariffVersion.id,
+      tariffDisplayName: order.tariffVersion.displayName,
       ...(order.tariffVersion.includedDrawingType === null
         ? {}
         : { includedDrawingType: order.tariffVersion.includedDrawingType }),
       includedDrawingCount: order.tariffVersion.includedDrawingCount,
       handwritingProfileId: handwriting.id,
+      handwritingProfileName: handwriting.name,
       isCustomHandwriting: handwriting.type === HandwritingProfileType.CUSTOM,
-      customHandwritingSetupAlreadyPaid: false,
+      customHandwritingSetupAlreadyPaid,
       toolSelections: analysis.toolSelections.map((selection) => ({
         category: selection.category,
         toolId: selection.toolId,
+        toolDisplayName: selection.tool.displayName,
       })),
       mediaTypeId: order.selectedMediaType.id,
+      mediaDisplayName: order.selectedMediaType.displayName,
       urgency: order.urgency,
       requestedDeadline: order.requestedDeadline.toISOString(),
-      customerFacts: { completedPaidOrderCount: 0 },
+      customerFacts: { completedPaidOrderCount },
       pricingConfigurationVersionId: configuration.id,
       calculatedAt: calculatedAt.toISOString(),
     };
@@ -300,5 +318,42 @@ export class PricingApplicationService {
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
+  }
+
+  private async hasPaidCustomHandwritingSetup(
+    userId: string,
+    profileId: string,
+  ): Promise<boolean> {
+    const invoices = await this.prisma.invoice.findMany({
+      where: {
+        status: 'PAID',
+        order: { userId },
+        priceSnapshot: {
+          path: ['inputs', 'handwritingProfileId'],
+          equals: profileId,
+        },
+      },
+      select: { priceSnapshot: true },
+    });
+    return invoices.some(({ priceSnapshot }) => {
+      const snapshot = this.record(priceSnapshot);
+      const breakdown = this.record(snapshot?.breakdown);
+      const lineItems = Array.isArray(breakdown?.lineItems)
+        ? breakdown.lineItems
+        : [];
+      return lineItems.some((value) => {
+        const item = this.record(value);
+        return (
+          item?.kind === 'HANDWRITING_SETUP' &&
+          item.ruleCode === `handwriting-setup:${profileId}`
+        );
+      });
+    });
+  }
+
+  private record(value: unknown): Record<string, unknown> | null {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
   }
 }

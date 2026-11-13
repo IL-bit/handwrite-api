@@ -21,6 +21,7 @@ export interface CreateToolInput {
   color: string;
   variant?: string;
   sortOrder?: number;
+  operationId?: string;
 }
 
 export interface CreateMediaTypeInput {
@@ -28,4 +29,5 @@ export interface CreateMediaTypeInput {
   displayName: string;
   requiresMeeting: boolean;
   metadata?: Record<string, string | number | boolean>;
+  operationId?: string;
 }

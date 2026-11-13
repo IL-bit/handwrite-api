@@ -206,10 +206,10 @@ export class PricingConfigurationService {
     if (
       amountKgs !== null &&
       (await this.prisma.tool.count({
-        where: { id: toolId, isActive: true },
+        where: { id: toolId },
       })) !== 1
     ) {
-      throw new NotFoundException('Active tool not found');
+      throw new NotFoundException('Tool not found');
     }
     return this.setMappedRule(
       actor,
@@ -221,19 +221,60 @@ export class PricingConfigurationService {
     );
   }
 
+  async setToolCharges(
+    actor: User,
+    draftId: string,
+    toolId: string,
+    charges: Partial<Record<ContentCategory, string>>,
+    operationId?: string,
+  ) {
+    if ((await this.prisma.tool.count({ where: { id: toolId } })) !== 1) {
+      throw new NotFoundException('Tool not found');
+    }
+    const entries = Object.entries(charges) as Array<[ContentCategory, string]>;
+    if (entries.length === 0) {
+      throw new BadRequestException('Tool charges are empty');
+    }
+    const validCategories = new Set<string>(Object.values(ContentCategory));
+    if (entries.some(([category]) => !validCategories.has(category))) {
+      throw new BadRequestException('Tool category is invalid');
+    }
+    const normalized = Object.fromEntries(
+      entries.map(([category, value]) => [category, this.surcharge(value)]),
+    );
+    return this.updateDraft(
+      actor,
+      draftId,
+      'PRICING_TOOL_RULES_CHANGED',
+      (rules) => {
+        const map = this.ruleMap(rules.toolChargesByToolAndCategory);
+        for (const [category, value] of Object.entries(normalized)) {
+          map[`${toolId}:${category}`] = value;
+        }
+        rules.toolChargesByToolAndCategory = map;
+      },
+      {
+        toolId,
+        categories: entries.map(([category]) => category).join(','),
+        ...(operationId === undefined ? {} : { operationId }),
+      },
+    );
+  }
+
   async setMediaPrice(
     actor: User,
     draftId: string,
     mediaTypeId: string,
     amountKgs: string | null,
+    operationId?: string,
   ) {
     if (
       amountKgs !== null &&
       (await this.prisma.mediaType.count({
-        where: { id: mediaTypeId, isActive: true },
+        where: { id: mediaTypeId },
       })) !== 1
     ) {
-      throw new NotFoundException('Active media type not found');
+      throw new NotFoundException('Media type not found');
     }
     return this.setMappedRule(
       actor,
@@ -242,6 +283,8 @@ export class PricingConfigurationService {
       mediaTypeId,
       amountKgs,
       'PRICING_MEDIA_RULE_CHANGED',
+      false,
+      operationId === undefined ? {} : { operationId },
     );
   }
 
@@ -471,6 +514,14 @@ export class PricingConfigurationService {
     return new Prisma.Decimal(value).toString();
   }
 
+  private surcharge(value: string): string {
+    const normalized = this.money(value);
+    if (new Prisma.Decimal(normalized).gt('1000000')) {
+      throw new BadRequestException('Surcharge exceeds 1000000 KGS');
+    }
+    return normalized;
+  }
+
   private async setMappedRule(
     actor: User,
     draftId: string,
@@ -484,6 +535,7 @@ export class PricingConfigurationService {
     value: string | null,
     auditAction: string,
     normalized = false,
+    auditMetadata: Record<string, string | number> = {},
   ) {
     return this.updateDraft(
       actor,
@@ -492,10 +544,14 @@ export class PricingConfigurationService {
       (rules) => {
         const map = this.ruleMap(rules[mapName]);
         if (value === null) delete map[key];
-        else map[key] = normalized ? value : this.money(value);
+        else map[key] = normalized ? value : this.surcharge(value);
         rules[mapName] = map;
       },
-      { rule: key, operation: value === null ? 'removed' : 'set' },
+      {
+        rule: key,
+        operation: value === null ? 'removed' : 'set',
+        ...auditMetadata,
+      },
     );
   }
 
@@ -537,6 +593,14 @@ export class PricingConfigurationService {
       throw new BadRequestException(
         'Pricing references an unknown drawing rule',
       );
+    }
+    if (
+      rules.drawingPricesByTypeAndComplexity !== undefined &&
+      [...validDrawingKeys].some(
+        (key) => rules.drawingPricesByTypeAndComplexity?.[key] === undefined,
+      )
+    ) {
+      throw new BadRequestException('Drawing pricing matrix is incomplete');
     }
 
     const toolKeys = Object.keys(rules.toolChargesByToolAndCategory ?? {});

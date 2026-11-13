@@ -32,6 +32,7 @@ export interface PricingDrawing {
 export interface PricingToolSelection {
   category: string;
   toolId: string;
+  toolDisplayName?: string;
 }
 
 export interface PricingInput {
@@ -45,13 +46,16 @@ export interface PricingInput {
   contentCategories: string[];
   drawings: PricingDrawing[];
   tariffVersionId: string;
+  tariffDisplayName?: string;
   includedDrawingType?: PricingDrawing['type'];
   includedDrawingCount: number;
   handwritingProfileId: string;
+  handwritingProfileName?: string;
   isCustomHandwriting: boolean;
   customHandwritingSetupAlreadyPaid: boolean;
   toolSelections: PricingToolSelection[];
   mediaTypeId: string;
+  mediaDisplayName?: string;
   urgency: 'STANDARD' | 'EXPRESS';
   requestedDeadline: string | null;
   customerFacts: { completedPaidOrderCount: number };

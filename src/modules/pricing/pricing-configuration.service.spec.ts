@@ -106,4 +106,36 @@ describe('PricingConfigurationService', () => {
       await expect(service.validateDraft('draft-id')).rejects.toThrow(message);
     },
   );
+
+  it('blocks publishing an incomplete drawing matrix', async () => {
+    const prisma = {
+      pricingConfigurationVersion: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'draft-id',
+          status: 'DRAFT',
+          rules: {
+            schemaVersion: 1,
+            quoteValidityMinutes: 60,
+            tariffPricesByVersion: { 'tariff-version-id': '10' },
+            drawingPricesByTypeAndComplexity: { 'SKETCH:SIMPLE': '10' },
+            roundingPolicy: { mode: 'HALF_UP', scale: 2 },
+          },
+        }),
+      },
+      tariffVersion: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'tariff-version-id',
+            pricePerPageKgs: { equals: () => true },
+            tariff: { isActive: true },
+          },
+        ]),
+      },
+    };
+    const service = new PricingConfigurationService(prisma as never);
+
+    await expect(service.validateDraft('draft-id')).rejects.toThrow(
+      'Drawing pricing matrix is incomplete',
+    );
+  });
 });

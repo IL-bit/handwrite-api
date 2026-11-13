@@ -252,7 +252,12 @@ export class CatalogAdminService {
           action: 'TOOL_CREATED',
           entityType: 'Tool',
           entityId: tool.id,
-          metadata: { code: tool.code },
+          metadata: {
+            code: tool.code,
+            ...(input.operationId === undefined
+              ? {}
+              : { operationId: input.operationId }),
+          },
         },
       });
       return tool;
@@ -298,7 +303,12 @@ export class CatalogAdminService {
           action: 'MEDIA_TYPE_CREATED',
           entityType: 'MediaType',
           entityId: media.id,
-          metadata: { code: media.code },
+          metadata: {
+            code: media.code,
+            ...(input.operationId === undefined
+              ? {}
+              : { operationId: input.operationId }),
+          },
         },
       });
       return media;

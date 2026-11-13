@@ -3,6 +3,7 @@ import type {
   BotInlineKeyboard,
 } from './keyboards/main-menu.keyboard.js';
 import { BOT_CALLBACKS } from './bot.constants.js';
+import { Prisma } from '../../generated/prisma/client.js';
 
 export function escapeHtml(value: string): string {
   return value
@@ -37,8 +38,8 @@ export function navigationKeyboard(
 }
 
 export function formatKgs(value: { toString(): string } | string): string {
-  const amount = value.toString();
-  return `${amount.endsWith('.00') ? amount.slice(0, -3) : amount} сом`;
+  const amount = new Prisma.Decimal(value.toString()).toFixed(2);
+  return `${amount.endsWith('.00') ? amount.slice(0, -3) : amount.replace('.', ',')} сом`;
 }
 
 export function formatBishkekDate(value: Date): string {

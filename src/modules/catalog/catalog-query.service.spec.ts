@@ -64,7 +64,9 @@ describe('CatalogQueryService', () => {
 
     const tools = await service.listPricedTools(ContentCategory.MAIN_TEXT);
 
-    expect(tools).toEqual([{ id: 'priced-tool', isActive: true }]);
+    expect(tools).toEqual([
+      { id: 'priced-tool', isActive: true, priceKgs: '0' },
+    ]);
   });
 
   it('returns ready system fonts first and queries custom fonts by owner', async () => {

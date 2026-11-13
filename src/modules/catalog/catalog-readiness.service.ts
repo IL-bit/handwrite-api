@@ -9,7 +9,6 @@ import type { Prisma } from '../../generated/prisma/client.js';
 import {
   CatalogIssueSeverity,
   CatalogIssueStatus,
-  ContentCategory,
   HandwritingAssetStatus,
   HandwritingProfileStatus,
   HandwritingProfileType,
@@ -23,6 +22,7 @@ import type { PricingRules } from '../pricing/pricing.types.js';
 import { sha256, stableJson } from '../compiler/compiler-configuration.js';
 import { createSystemHandwritingAsset } from '../compiler/handwriting/prototype-handwriting.asset.js';
 import { SYSTEM_HANDWRITING_PROFILES } from './system-handwriting.js';
+import { SUPPORTED_TOOL_PRICING_CATEGORIES } from './catalog-pricing-admin.service.js';
 
 export interface CatalogReadinessIssue {
   code: string;
@@ -79,36 +79,41 @@ export class CatalogReadinessService
   }
 
   async check(at = new Date()): Promise<CatalogReadinessReport> {
-    const [published, tariffs, tools, media, profiles] = await Promise.all([
-      this.prisma.pricingConfigurationVersion.findFirst({
-        where: { status: PricingConfigurationStatus.PUBLISHED },
-        orderBy: { version: 'desc' },
-      }),
-      this.prisma.tariff.findMany({
-        include: { versions: { orderBy: { version: 'desc' } } },
-      }),
-      this.prisma.tool.findMany(),
-      this.prisma.mediaType.findMany(),
-      this.prisma.handwritingProfile.findMany({
-        where: {
-          OR: [
-            {
-              type: HandwritingProfileType.PRESET,
-              systemCode: {
-                in: SYSTEM_HANDWRITING_PROFILES.map(({ code }) => code),
+    const [published, draft, tariffs, tools, media, profiles] =
+      await Promise.all([
+        this.prisma.pricingConfigurationVersion.findFirst({
+          where: { status: PricingConfigurationStatus.PUBLISHED },
+          orderBy: { version: 'desc' },
+        }),
+        this.prisma.pricingConfigurationVersion.findFirst({
+          where: { status: PricingConfigurationStatus.DRAFT },
+          orderBy: { version: 'desc' },
+        }),
+        this.prisma.tariff.findMany({
+          include: { versions: { orderBy: { version: 'desc' } } },
+        }),
+        this.prisma.tool.findMany(),
+        this.prisma.mediaType.findMany(),
+        this.prisma.handwritingProfile.findMany({
+          where: {
+            OR: [
+              {
+                type: HandwritingProfileType.PRESET,
+                systemCode: {
+                  in: SYSTEM_HANDWRITING_PROFILES.map(({ code }) => code),
+                },
               },
-            },
-            { type: HandwritingProfileType.CUSTOM },
-          ],
-        },
-        include: {
-          assets: {
-            where: { status: HandwritingAssetStatus.ACTIVE },
-            orderBy: { version: 'desc' },
+              { type: HandwritingProfileType.CUSTOM },
+            ],
           },
-        },
-      }),
-    ]);
+          include: {
+            assets: {
+              where: { status: HandwritingAssetStatus.ACTIVE },
+              orderBy: { version: 'desc' },
+            },
+          },
+        }),
+      ]);
     const issues: CatalogReadinessIssue[] = [];
     const add = (input: IssueInput) => issues.push(this.issue(input, at));
     let rules: PricingRules | null = null;
@@ -363,7 +368,7 @@ export class CatalogReadinessService
         repairLabel: '🖊 Добавить ручку',
       });
     } else if (rules !== null) {
-      for (const category of Object.values(ContentCategory)) {
+      for (const category of SUPPORTED_TOOL_PRICING_CATEGORIES) {
         const configured = activeTools.some(
           (tool) =>
             rules.toolChargesByToolAndCategory?.[`${tool.id}:${category}`] !==
@@ -406,6 +411,27 @@ export class CatalogReadinessService
     }
     if (rules !== null)
       this.checkPricingReferences(rules, tariffs, tools, media, profiles, add);
+    if (draft !== null) {
+      try {
+        this.checkDraftPricingReferences(
+          validatePricingRules(draft.rules),
+          tools,
+          media,
+          add,
+        );
+      } catch {
+        add({
+          code: 'DRAFT_PRICING_INVALID',
+          severity: CatalogIssueSeverity.WARNING,
+          title: 'Черновик прайса заполнен некорректно',
+          explanation: 'Изменения нельзя опубликовать до исправления правил.',
+          affectedClientFlow: 'Публикация прайса',
+          repairAction: 'admin:pricing:draft',
+          repairLabel: '👁 Проверить изменения прайса',
+          entityId: draft.id,
+        });
+      }
+    }
     return {
       ready: !issues.some(
         (issue) => issue.severity === CatalogIssueSeverity.BLOCKING,
@@ -522,6 +548,41 @@ export class CatalogReadinessService
         explanation:
           'Опубликованное правило относится к удалённой или выключенной позиции каталога.',
         affectedClientFlow: 'Расчёт заказа',
+        repairAction: 'admin:pricing:draft',
+        repairLabel: '👁 Проверить изменения прайса',
+        entityId,
+      });
+    }
+  }
+
+  private checkDraftPricingReferences(
+    rules: PricingRules,
+    tools: Array<{ id: string; isActive: boolean }>,
+    media: Array<{ id: string; isActive: boolean }>,
+    add: (input: IssueInput) => void,
+  ): void {
+    const activeToolIds = new Set(
+      tools.filter(({ isActive }) => isActive).map(({ id }) => id),
+    );
+    const activeMediaIds = new Set(
+      media.filter(({ isActive }) => isActive).map(({ id }) => id),
+    );
+    const unavailable = [
+      ...Object.keys(rules.mediaPrices ?? {}).filter(
+        (id) => !activeMediaIds.has(id),
+      ),
+      ...Object.keys(rules.toolChargesByToolAndCategory ?? {})
+        .map((key) => key.split(':')[0] ?? '')
+        .filter((id) => !activeToolIds.has(id)),
+    ];
+    for (const entityId of new Set(unavailable)) {
+      add({
+        code: 'DRAFT_PRICING_INACTIVE_REFERENCE',
+        severity: CatalogIssueSeverity.WARNING,
+        title: 'Черновик ссылается на неактивную позицию',
+        explanation:
+          'Перед публикацией активируйте позицию или удалите её правило из черновика.',
+        affectedClientFlow: 'Публикация прайса',
         repairAction: 'admin:pricing:draft',
         repairLabel: '👁 Проверить изменения прайса',
         entityId,
