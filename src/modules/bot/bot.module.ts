@@ -16,6 +16,7 @@ import { ArchiveModule } from '../archive/archive.module.js';
 import { DeliveryModule } from '../delivery/delivery.module.js';
 import { InvoicesModule } from '../invoices/invoices.module.js';
 import { PaymentsModule } from '../payments/payments.module.js';
+import { SupportService } from './support.service.js';
 
 @Module({
   imports: [
@@ -38,6 +39,7 @@ import { PaymentsModule } from '../payments/payments.module.js';
     TelegramAdminGuard,
     TelegramTransport,
     TelegramFileClient,
+    SupportService,
   ],
   exports: [BotService],
 })

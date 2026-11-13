@@ -68,7 +68,16 @@ export class PricingApplicationService {
         tariffVersion: { include: { tariff: true } },
         handwritingProfile: {
           include: {
-            preparation: { select: { status: true } },
+            preparation: {
+              select: {
+                status: true,
+                sourceFiles: {
+                  where: { kind: 'CLIENT_PDF', deletedAt: null },
+                  select: { id: true },
+                  take: 1,
+                },
+              },
+            },
             assets: {
               where: { status: HandwritingAssetStatus.ACTIVE },
               select: { id: true },
@@ -134,16 +143,34 @@ export class PricingApplicationService {
       throw new ConflictException('Tariff version is unavailable');
     }
     const handwriting = order.handwritingProfile;
+    const customReady =
+      handwriting?.type === HandwritingProfileType.CUSTOM &&
+      handwriting.ownerId === user.id &&
+      handwriting.status === HandwritingProfileStatus.ACTIVE &&
+      handwriting.preparation?.status ===
+        HandwritingPreparationStatus.COMPLETED &&
+      handwriting.assets.length > 0;
+    const customPriceEligible =
+      handwriting?.type === HandwritingProfileType.CUSTOM &&
+      handwriting.ownerId === user.id &&
+      handwriting.status !== HandwritingProfileStatus.INACTIVE &&
+      handwriting.preparation !== null &&
+      (
+        [
+          HandwritingPreparationStatus.AWAITING_OPERATOR_TTF,
+          HandwritingPreparationStatus.AWAITING_OPERATOR_REVIEW,
+        ] as HandwritingPreparationStatus[]
+      ).includes(handwriting.preparation.status) &&
+      handwriting.preparation.sourceFiles.length > 0;
     if (
       handwriting === null ||
-      handwriting.status !== HandwritingProfileStatus.ACTIVE ||
-      handwriting.assets.length === 0 ||
       (handwriting.type === HandwritingProfileType.CUSTOM &&
-        (handwriting.ownerId !== user.id ||
-          handwriting.preparation?.status !==
-            HandwritingPreparationStatus.COMPLETED)) ||
+        !customReady &&
+        !customPriceEligible) ||
       (handwriting.type === HandwritingProfileType.PRESET &&
-        handwriting.ownerId !== null)
+        (handwriting.ownerId !== null ||
+          handwriting.status !== HandwritingProfileStatus.ACTIVE ||
+          handwriting.assets.length === 0))
     ) {
       throw new ConflictException('Handwriting profile is unavailable');
     }

@@ -3,7 +3,7 @@ import { UserRole } from '../../generated/prisma/enums.js';
 import { OrdersService } from './orders.service.js';
 
 describe('OrdersService', () => {
-  it('checks custom font ownership and an active asset inside the selection query', async () => {
+  it('checks custom font ownership and accepts only ready or submitted profiles', async () => {
     const handwritingFindFirst = jest.fn().mockResolvedValue(null);
     const transaction = {
       order: {
@@ -48,12 +48,25 @@ describe('OrdersService', () => {
     expect(handwritingFindFirst).toHaveBeenCalledWith({
       where: expect.objectContaining({
         id: 'foreign-custom-id',
-        assets: { some: { status: 'ACTIVE' } },
         OR: expect.arrayContaining([
           expect.objectContaining({
             type: 'CUSTOM',
             ownerId: 'user-id',
-            preparation: { is: { status: 'COMPLETED' } },
+            OR: expect.arrayContaining([
+              expect.objectContaining({
+                assets: { some: { status: 'ACTIVE' } },
+                preparation: { is: { status: 'COMPLETED' } },
+              }),
+              expect.objectContaining({
+                preparation: {
+                  is: expect.objectContaining({
+                    sourceFiles: {
+                      some: { kind: 'CLIENT_PDF', deletedAt: null },
+                    },
+                  }),
+                },
+              }),
+            ]),
           }),
           expect.objectContaining({
             type: 'PRESET',
@@ -61,6 +74,70 @@ describe('OrdersService', () => {
           }),
         ]),
       }),
+      include: { preparation: { select: { status: true } } },
     });
+  });
+
+  it('persists a production hold for an owned pending custom font', async () => {
+    const orderUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const transaction = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'order-id',
+          userId: 'user-id',
+          status: 'CONFIGURING',
+          version: 1,
+          tariffVersionId: null,
+          handwritingProfileId: null,
+          mediaTypeId: null,
+        }),
+        updateMany: orderUpdateMany,
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ id: 'order-id' }),
+      },
+      invoice: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        updateMany: jest.fn(),
+      },
+      priceQuote: { updateMany: jest.fn() },
+      orderEvent: { create: jest.fn() },
+      tariffVersion: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'tariff-id' }),
+      },
+      handwritingProfile: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'profile-id',
+          type: 'CUSTOM',
+          ownerId: 'user-id',
+          preparation: { status: 'AWAITING_OPERATOR_TTF' },
+        }),
+      },
+      mediaType: { findFirst: jest.fn().mockResolvedValue({ id: 'media-id' }) },
+    };
+    const service = new OrdersService({
+      $transaction: jest.fn(
+        async (callback: (value: typeof transaction) => Promise<unknown>) =>
+          callback(transaction),
+      ),
+    } as never);
+
+    await service.selectPricingCatalog(
+      { id: 'user-id', role: UserRole.CLIENT, isBlocked: false } as never,
+      'order-id',
+      {
+        tariffVersionId: 'tariff-id',
+        handwritingProfileId: 'profile-id',
+        mediaTypeId: 'media-id',
+      },
+      'selection-key',
+    );
+
+    expect(orderUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          productionHoldReason: 'HANDWRITING_NOT_READY',
+          productionHoldAt: expect.any(Date),
+        }),
+      }),
+    );
   });
 });

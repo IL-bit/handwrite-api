@@ -61,6 +61,9 @@ model User {
   proposedDeliveries      DeliveryProposal[]            @relation("DeliveryProposalCreator")
   handedOverDeliveries    Delivery[]                    @relation("DeliveryHandedOverBy")
   confirmedIntakes        Delivery[]                    @relation("DeliveryIntakeConfirmer")
+  supportTickets          SupportTicket[]               @relation("SupportTicketOwner")
+  supportMessages         SupportMessage[]              @relation("SupportMessageAuthor")
+  handwritingSourceFiles  HandwritingSourceFile[]       @relation("HandwritingSourceUploader")
 
   @@map("users")
 }
@@ -70,12 +73,17 @@ enum OrderStatus {
   CONFIGURING
   AWAITING_PAYMENT
   PAID
+  WAITING_FOR_HANDWRITING
   QUEUED
   IN_PRODUCTION
   READY
   COMPLETED
   EXPIRED
   CANCELLED
+}
+
+enum ProductionHoldReason {
+  HANDWRITING_NOT_READY
 }
 
 enum OrderUrgency {
@@ -141,6 +149,23 @@ enum BotSessionState {
   ADMIN_PRICING_INPUT
   ADMIN_PRICING_PUBLISH_CONFIRMATION
   CUSTOM_HANDWRITING_WIZARD
+  AWAITING_SUPPORT_MESSAGE
+  AWAITING_SUPPORT_REPLY
+  ADMIN_HANDWRITING_TTF_UPLOAD
+  ADMIN_HANDWRITING_ASSET_UPLOAD
+}
+
+enum SupportTicketStatus {
+  OPEN
+  WAITING_FOR_USER
+  WAITING_FOR_ADMIN
+  CLOSED
+}
+
+enum SupportAuthorKind {
+  USER
+  ADMIN
+  SYSTEM
 }
 
 enum TelegramNotificationStatus {
@@ -172,6 +197,8 @@ model Order {
   updatedAt                DateTime                 @updatedAt @map("updated_at")
   cancelledAt              DateTime?                @map("cancelled_at")
   paymentHold              Boolean                  @default(false) @map("payment_hold")
+  productionHoldReason     ProductionHoldReason?    @map("production_hold_reason")
+  productionHoldAt         DateTime?                @map("production_hold_at")
   files                    OrderFile[]
   analyses                 DocumentAnalysis[]
   events                   OrderEvent[]
@@ -187,6 +214,7 @@ model Order {
   productionJobs           ProductionJob[]
   archives                 Archive[]
   deliveries               Delivery[]
+  supportTickets           SupportTicket[]
 
   @@index([userId])
   @@map("orders")
@@ -317,6 +345,40 @@ model BotSession {
 
   @@index([expiresAt])
   @@map("bot_sessions")
+}
+
+model SupportTicket {
+  id             String              @id @default(cuid())
+  publicId       String              @unique @map("public_id") @db.VarChar(32)
+  userId         String              @map("user_id")
+  user           User                @relation("SupportTicketOwner", fields: [userId], references: [id], onDelete: Restrict)
+  orderId        String?             @map("order_id")
+  order          Order?              @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  status         SupportTicketStatus @default(OPEN)
+  sourceUpdateId BigInt              @unique @map("source_update_id")
+  createdAt      DateTime            @default(now()) @map("created_at")
+  updatedAt      DateTime            @updatedAt @map("updated_at")
+  closedAt       DateTime?           @map("closed_at")
+  messages       SupportMessage[]
+
+  @@index([userId, status, updatedAt])
+  @@index([status, updatedAt])
+  @@map("support_tickets")
+}
+
+model SupportMessage {
+  id             String            @id @default(cuid())
+  ticketId       String            @map("ticket_id")
+  ticket         SupportTicket     @relation(fields: [ticketId], references: [id], onDelete: Restrict)
+  authorKind     SupportAuthorKind @map("author_kind")
+  authorUserId   String?           @map("author_user_id")
+  authorUser     User?             @relation("SupportMessageAuthor", fields: [authorUserId], references: [id], onDelete: SetNull)
+  text           String            @db.VarChar(4000)
+  sourceUpdateId BigInt?           @unique @map("source_update_id")
+  createdAt      DateTime          @default(now()) @map("created_at")
+
+  @@index([ticketId, createdAt])
+  @@map("support_messages")
 }
 
 model ProcessedTelegramUpdate {
@@ -451,6 +513,8 @@ model HandwritingProfile {
 enum HandwritingPreparationStatus {
   AWAITING_UPLOAD
   AWAITING_CONFIRMATION
+  AWAITING_OPERATOR_TTF
+  AWAITING_OPERATOR_REVIEW
   PENDING
   PROCESSING
   NEEDS_SAMPLES
@@ -479,10 +543,40 @@ model HandwritingPreparation {
   completedAt      DateTime?                    @map("completed_at")
   createdAt        DateTime                     @default(now()) @map("created_at")
   updatedAt        DateTime                     @updatedAt @map("updated_at")
+  sourceFiles      HandwritingSourceFile[]
 
   @@index([status, availableAt])
   @@index([ownerId, status])
   @@map("handwriting_preparations")
+}
+
+enum HandwritingSourceKind {
+  CLIENT_PDF
+  OPERATOR_TTF
+}
+
+model HandwritingSourceFile {
+  id               String                 @id @default(cuid())
+  preparationId    String                 @map("preparation_id")
+  preparation      HandwritingPreparation @relation(fields: [preparationId], references: [id], onDelete: Restrict)
+  kind             HandwritingSourceKind
+  version          Int
+  storageKey       String                 @unique @map("storage_key") @db.VarChar(512)
+  sha256           String                 @db.Char(64)
+  sizeBytes        BigInt                 @map("size_bytes")
+  detectedMimeType String                 @map("detected_mime_type") @db.VarChar(127)
+  pageCount        Int?                   @map("page_count")
+  templateVersion  String?                @map("template_version") @db.VarChar(32)
+  uploadedByUserId String                 @map("uploaded_by_user_id")
+  uploadedBy       User                   @relation("HandwritingSourceUploader", fields: [uploadedByUserId], references: [id], onDelete: Restrict)
+  deleteAfter      DateTime?              @map("delete_after")
+  deletedAt        DateTime?              @map("deleted_at")
+  createdAt        DateTime               @default(now()) @map("created_at")
+
+  @@unique([preparationId, kind, version])
+  @@index([preparationId, kind, createdAt])
+  @@index([deleteAfter, deletedAt])
+  @@map("handwriting_source_files")
 }
 
 model BotNotification {

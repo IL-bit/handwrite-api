@@ -40,6 +40,12 @@ export class ProductionApplicationService {
             where: { id: orderId },
           });
           if (order === null) throw new NotFoundException('Order not found');
+          if (order.productionHoldReason === 'HANDWRITING_NOT_READY') {
+            throw new ConflictException({
+              code: 'HANDWRITING_NOT_READY',
+              message: 'Verified handwriting asset is required for production',
+            });
+          }
           if (order.status !== OrderStatus.PAID || order.paymentHold) {
             throw new ConflictException('Paid order without hold is required');
           }

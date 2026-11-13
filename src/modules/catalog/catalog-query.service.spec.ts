@@ -125,8 +125,21 @@ describe('CatalogQueryService', () => {
         where: expect.objectContaining({
           ownerId: 'user-id',
           type: 'CUSTOM',
-          assets: { some: { status: 'ACTIVE' } },
-          preparation: { is: { status: 'COMPLETED' } },
+          OR: expect.arrayContaining([
+            expect.objectContaining({
+              assets: { some: { status: 'ACTIVE' } },
+              preparation: { is: { status: 'COMPLETED' } },
+            }),
+            expect.objectContaining({
+              preparation: {
+                is: expect.objectContaining({
+                  sourceFiles: {
+                    some: { kind: 'CLIENT_PDF', deletedAt: null },
+                  },
+                }),
+              },
+            }),
+          ]),
         }),
       }),
     );

@@ -145,13 +145,19 @@ export class PaymentReviewService {
                 status: OrderStatus.AWAITING_PAYMENT,
               },
               data: {
-                status: OrderStatus.PAID,
+                status:
+                  attempt.invoice.order.productionHoldReason ===
+                  'HANDWRITING_NOT_READY'
+                    ? OrderStatus.WAITING_FOR_HANDWRITING
+                    : OrderStatus.PAID,
                 paymentHold: false,
                 version: { increment: 1 },
               },
             });
           } else if (
             attempt.invoice.order.status === OrderStatus.PAID ||
+            attempt.invoice.order.status ===
+              OrderStatus.WAITING_FOR_HANDWRITING ||
             attempt.invoice.order.status === OrderStatus.QUEUED ||
             attempt.invoice.order.status === OrderStatus.IN_PRODUCTION ||
             attempt.invoice.order.status === OrderStatus.READY

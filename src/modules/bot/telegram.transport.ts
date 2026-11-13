@@ -25,6 +25,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function handwritingProblemLabel(code: string): string {
+  const labels: Record<string, string> = {
+    EMPTY_CELL: 'ячейка пустая или штрих слишком светлый',
+    GLYPH_TOO_SMALL: 'символ написан слишком мелко',
+    GLYPH_TOUCHES_BORDER: 'символ касается границы ячейки',
+    VECTORIZATION_FAILED: 'не удалось выделить непрерывные штрихи',
+    MARKERS_NOT_FOUND: 'не видны четыре контрольные метки',
+    CELL_OUTSIDE_PAGE: 'страница обрезана или сильно искажена',
+  };
+  return labels[code] ?? 'символ не прошёл проверку качества';
+}
+
 function isMessageNotModified(error: unknown): boolean {
   if (!isRecord(error)) return false;
   const response = isRecord(error.response) ? error.response : null;
@@ -567,6 +579,167 @@ export class TelegramTransport
               ]),
           [{ text: '🏠 Главное меню', callback_data: 'event:home' }],
         ];
+      } else if (notification.type === 'HANDWRITING_PREVIEW_READY') {
+        const profileId =
+          typeof payload.profileId === 'string' ? payload.profileId : '';
+        const profileName =
+          typeof payload.profileName === 'string'
+            ? payload.profileName
+            : 'Мой почерк';
+        text = `<b>👀 Предварительный почерк готов</b>\n\n«${escapeHtml(profileName)}» прошёл автоматическую проверку. Открой результат, посмотри демонстрационный текст и подтверди или отправь образцы повторно.`;
+        inlineKeyboard =
+          profileId === ''
+            ? []
+            : [
+                [
+                  {
+                    text: '✍️ Посмотреть результат',
+                    callback_data: `handwriting:view:${profileId}`,
+                  },
+                ],
+              ];
+      } else if (notification.type === 'HANDWRITING_NEEDS_CORRECTION') {
+        const profileId =
+          typeof payload.profileId === 'string' ? payload.profileId : '';
+        const problems = Array.isArray(payload.problems)
+          ? payload.problems
+              .flatMap((problem) => (isRecord(problem) ? [problem] : []))
+              .slice(0, 12)
+          : [];
+        text = [
+          '<b>⚠️ Нужны исправленные образцы</b>',
+          '',
+          'Автоматическая проверка не смогла надёжно построить несколько символов:',
+          ...problems.map((problem) => {
+            const page = typeof problem.page === 'number' ? problem.page : '—';
+            const character =
+              typeof problem.character === 'string'
+                ? ` · «${escapeHtml(problem.character)}»`
+                : '';
+            const code =
+              typeof problem.code === 'string' ? problem.code : 'INVALID';
+            return `• Страница ${page}${character}: ${escapeHtml(handwritingProblemLabel(code))}`;
+          }),
+          '',
+          'Пересними указанные страницы при ровном освещении, не обрезая контрольные метки, и отправь один PDF повторно.',
+        ].join('\n');
+        inlineKeyboard =
+          profileId === ''
+            ? []
+            : [
+                [
+                  {
+                    text: '📎 Исправить образцы',
+                    callback_data: `handwriting:retry:${profileId}`,
+                  },
+                ],
+              ];
+      } else if (notification.type === 'HANDWRITING_PDF_RECEIVED') {
+        const profileId =
+          typeof payload.profileId === 'string' ? payload.profileId : '';
+        const profileName =
+          typeof payload.profileName === 'string'
+            ? payload.profileName
+            : 'Индивидуальный шрифт';
+        const clientReference =
+          typeof payload.clientReference === 'string'
+            ? payload.clientReference
+            : '—';
+        text = [
+          '<b>📄 Получен образец почерка</b>',
+          '',
+          `Шрифт: ${escapeHtml(profileName)}`,
+          `Клиент: <code>${escapeHtml(clientReference)}</code>`,
+          `Страниц: ${typeof payload.pageCount === 'number' ? payload.pageCount : '—'}`,
+          '',
+          'Подготовь TTF утверждённым локальным инструментом. Не передавай PDF неизвестным внешним сервисам.',
+        ].join('\n');
+        inlineKeyboard =
+          profileId === ''
+            ? []
+            : [
+                [
+                  {
+                    text: '📄 Скачать образец',
+                    callback_data: `admin:font:pdf:${profileId}`,
+                  },
+                ],
+                [
+                  {
+                    text: '🔤 Загрузить TTF',
+                    callback_data: `admin:font:ttf:${profileId}`,
+                  },
+                ],
+              ];
+      } else if (
+        notification.type === 'SUPPORT_TICKET_CREATED' ||
+        notification.type === 'SUPPORT_USER_REPLY'
+      ) {
+        const ticketId =
+          typeof payload.ticketId === 'string' ? payload.ticketId : '';
+        const publicId =
+          typeof payload.publicId === 'string' ? payload.publicId : 'HW-SUP';
+        const body = typeof payload.text === 'string' ? payload.text : '';
+        text = [
+          `<b>📩 ${notification.type === 'SUPPORT_TICKET_CREATED' ? 'Новое обращение' : 'Ответ клиента'} ${escapeHtml(publicId)}</b>`,
+          '',
+          ...(typeof payload.clientReference === 'string'
+            ? [`Клиент: <code>${escapeHtml(payload.clientReference)}</code>`]
+            : []),
+          ...(typeof payload.orderPublicId === 'string'
+            ? [`Заказ: <code>${escapeHtml(payload.orderPublicId)}</code>`]
+            : []),
+          '',
+          escapeHtml(body),
+        ].join('\n');
+        inlineKeyboard =
+          ticketId === ''
+            ? []
+            : [
+                [
+                  {
+                    text: '↩️ Ответить',
+                    callback_data: `admin:support:reply:${ticketId}`,
+                  },
+                ],
+                [
+                  {
+                    text: '✅ Закрыть обращение',
+                    callback_data: `admin:support:close:${ticketId}`,
+                  },
+                ],
+              ];
+      } else if (notification.type === 'SUPPORT_ADMIN_REPLY') {
+        const ticketId =
+          typeof payload.ticketId === 'string' ? payload.ticketId : '';
+        const publicId =
+          typeof payload.publicId === 'string' ? payload.publicId : 'HW-SUP';
+        const body = typeof payload.text === 'string' ? payload.text : '';
+        text = `<b>↩️ Ответ поддержки ${escapeHtml(publicId)}</b>\n\n${escapeHtml(body)}`;
+        inlineKeyboard =
+          ticketId === ''
+            ? []
+            : [
+                [
+                  {
+                    text: '↩️ Ответить',
+                    callback_data: `support:reply:${ticketId}`,
+                  },
+                ],
+                [
+                  {
+                    text: '📋 Открыть обращение',
+                    callback_data: `support:view:${ticketId}`,
+                  },
+                ],
+              ];
+      } else if (notification.type === 'SUPPORT_TICKET_CLOSED') {
+        const publicId =
+          typeof payload.publicId === 'string' ? payload.publicId : 'HW-SUP';
+        text = `<b>✅ Обращение ${escapeHtml(publicId)} закрыто</b>\n\nЕсли появится новый вопрос, создай новое обращение.`;
+        inlineKeyboard = [
+          [{ text: '📞 Новое обращение', callback_data: 'menu:support' }],
+        ];
       } else if (notification.type === 'CATALOG_READINESS_ALERT') {
         const issues: Record<string, unknown>[] = Array.isArray(payload.issues)
           ? payload.issues
@@ -753,7 +926,10 @@ export class TelegramTransport
         await this.bot.telegram.sendMessage(
           attempt.invoice.order.user.telegramId.toString(),
           confirmed
-            ? '✅ Оплата подтверждена. Заказ передан в подготовку производства.'
+            ? attempt.invoice.order.productionHoldReason ===
+              'HANDWRITING_NOT_READY'
+              ? '✅ Оплата подтверждена. Заказ сохранён и ожидает проверки вашего шрифта; производство пока не начнётся.'
+              : '✅ Оплата подтверждена. Заказ передан в подготовку производства.'
             : `❌ Оплата отклонена.${attempt.rejectionMessage === null ? '' : ` ${attempt.rejectionMessage}`}`,
           {
             reply_markup: {

@@ -3,6 +3,46 @@ import { UserRole } from '../../generated/prisma/enums.js';
 import { CompilationApplicationService } from './compilation-application.service.js';
 
 describe('CompilationApplicationService', () => {
+  it('rejects a production-held order before creating a compilation job', async () => {
+    const transaction = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'order-id' }]),
+      compilationJob: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn(),
+      },
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'order-id',
+          userId: 'client-id',
+          status: 'WAITING_FOR_HANDWRITING',
+          paymentHold: false,
+          productionHoldReason: 'HANDWRITING_NOT_READY',
+          handwritingProfileId: 'profile-id',
+        }),
+      },
+    };
+    const service = new CompilationApplicationService(
+      {
+        $transaction: jest.fn(
+          async (callback: (value: typeof transaction) => Promise<unknown>) =>
+            callback(transaction),
+        ),
+      } as never,
+      {} as never,
+    );
+
+    await expect(
+      service.startCompilation(
+        { id: 'admin-id', role: UserRole.ADMIN } as never,
+        'order-id',
+        'hold-test',
+      ),
+    ).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'HANDWRITING_NOT_READY' }),
+    });
+    expect(transaction.compilationJob.create).not.toHaveBeenCalled();
+  });
+
   it('rejects a custom font that is not owned by the order customer', async () => {
     const handwritingFindFirst = jest.fn().mockResolvedValue(null);
     const transaction = {

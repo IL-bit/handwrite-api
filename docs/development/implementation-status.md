@@ -1,6 +1,6 @@
 # Статус реализации
 
-Обновлено: 2026-11-11.
+Обновлено: 2026-11-13.
 
 ## Выполнено
 
@@ -49,6 +49,10 @@
 - `DeliveryModule`: versioned proposals/reminders/expiry, owner/admin authorization, `ADMIN_AND_CLIENT` completion, notebook intake/custody и explicit production media hold.
 - Миграция этапа 8 с Archive/Download/Job, Delivery/Proposal/Job и `OrderStatus.COMPLETED`.
 - Stage 9A `PlotterGatewayModule`: enrollment/rotation/revocation, heartbeat, preassigned claim, lease/fencing, dual start authorization, permanent execution lock, typed events, reconciliation и scoped artifacts.
+- Catalog readiness одновременно показывает published/draft, сохраняет явные нули, разделяет scope стандартных/рисуночных заказов и ведёт к отдельной публикации draft.
+- Встроенная поддержка: durable `SupportTicket`/`SupportMessage`, ownership, rate limits, идемпотентность Telegram update, ответ/закрытие администратора и доставка через `BotNotification`.
+- Custom font fulfillment: versioned PDF template, bounded private client PDF, operator TTF validation/versioning и закрытый reviewed stroke-asset import. TTF сам по себе не активирует профиль.
+- Pending custom profile доступен только владельцу для quote/payment; `HANDWRITING_NOT_READY` устойчиво блокирует compilation/production и снимается после активации asset без автоматического запуска плоттера.
 - Отдельный `apps/plotter-agent`: process lock, atomic journal, independent NC validator, send-response engine и deterministic simulator. Реальный transport не выбран.
 
 ## Проверено
@@ -60,7 +64,7 @@
 - Prisma schema generation.
 - Offline production dependency audit: `npm audit --omit=dev --offline` reports 0; online advisory refresh remains required.
 - Pricing table/invariant unit suite с тестовыми decimal rules.
-- Backend unit suite: 110 тестов этапов 1–10. Agent simulator/journal/security suite: 22 теста.
+- Backend unit suite: 162 теста в 45 suites. Agent simulator/journal/security suite проверяется отдельно.
 
 ## Ожидает внешней проверки
 
@@ -78,6 +82,7 @@
 - PostgreSQL production migration/concurrency/storage publication/e2e ожидают `TEST_DATABASE_URL`.
 - PostgreSQL archive/download retention и delivery proposal/completion concurrency/e2e ожидают `TEST_DATABASE_URL`; real S3 streaming/delete contract не проверен.
 - Hardware acceptance profile/NC на реальном плоттере не выполнена; безопасные feeds, Z positions, workspace и GRBL settings не подтверждены.
+- Telegram acceptance цепочек support/PDF/TTF/pending-order и clean PostgreSQL migration `20261113120000_support_font_fulfillment` ожидают `TEST_DATABASE_URL`, bot credentials и оператора.
 
 ## Заблокировано последующими решениями
 
@@ -88,6 +93,7 @@
 - Promo и urgency surcharge намеренно отсутствуют; express возвращает `UNAVAILABLE`/требует manual review.
 - Выбор S3-compatible provider, retention отменённых/заменённых файлов, renderer image и фиксированный набор шрифтов.
 - Payment card/wallet, exchange-rate provider/max age/rounding, TXID/evidence uniqueness, under/overpayment/refund, reissue и receipt/source retention.
+- Сроки удаления client handwriting PDF, operator TTF и support messages, а также approved local/external TTF converter и его privacy policy не утверждены. До решения автоматическое удаление и внешняя передача отключены.
 - Включение receipt в ZIP, долгосрочный retention исходных DOCX/NC/receipt, допустимые места/неявка и число уведомлений остаются решениями владельца. Текущий fail-closed состав ZIP receipt не содержит.
 
 Payment code работает fail-closed: bank receipt выключен без явного size/retention, USDT полностью выключен без approved policy/provider, source cleanup/refund не выполняются. Подтверждение полной оплаты создаёт только queue job и не запускает физический плоттер.

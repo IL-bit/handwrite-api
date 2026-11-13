@@ -239,12 +239,37 @@ export class CatalogQueryService {
         where: {
           type: HandwritingProfileType.CUSTOM,
           ownerId: user.id,
-          status: HandwritingProfileStatus.ACTIVE,
-          assets: { some: { status: HandwritingAssetStatus.ACTIVE } },
-          preparation: {
-            is: { status: HandwritingPreparationStatus.COMPLETED },
+          status: {
+            in: [
+              HandwritingProfileStatus.DRAFT,
+              HandwritingProfileStatus.ACTIVE,
+            ],
           },
+          OR: [
+            {
+              assets: { some: { status: HandwritingAssetStatus.ACTIVE } },
+              preparation: {
+                is: { status: HandwritingPreparationStatus.COMPLETED },
+              },
+            },
+            {
+              preparation: {
+                is: {
+                  status: {
+                    in: [
+                      HandwritingPreparationStatus.AWAITING_OPERATOR_TTF,
+                      HandwritingPreparationStatus.AWAITING_OPERATOR_REVIEW,
+                    ],
+                  },
+                  sourceFiles: {
+                    some: { kind: 'CLIENT_PDF', deletedAt: null },
+                  },
+                },
+              },
+            },
+          ],
         },
+        include: { preparation: { select: { status: true } } },
         orderBy: { name: 'asc' },
       }),
     ]);
@@ -276,7 +301,14 @@ export class CatalogQueryService {
   }
 
   getAdminHandwritingProfile(id: string) {
-    return this.prisma.handwritingProfile.findUnique({ where: { id } });
+    return this.prisma.handwritingProfile.findUnique({
+      where: { id },
+      include: {
+        preparation: {
+          include: { sourceFiles: { orderBy: { version: 'desc' } } },
+        },
+      },
+    });
   }
 
   async listPricedHandwritingProfiles(user: User) {

@@ -13,6 +13,7 @@ import {
   DocumentAnalysisStatus,
   OrderActorKind,
   OrderStatus,
+  ProductionHoldReason,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { SYSTEM_HANDWRITING_CODES } from '../catalog/system-handwriting.js';
@@ -283,23 +284,50 @@ export class OrdersService {
         transaction.handwritingProfile.findFirst({
           where: {
             id: input.handwritingProfileId,
-            status: HandwritingProfileStatus.ACTIVE,
-            assets: { some: { status: HandwritingAssetStatus.ACTIVE } },
             OR: [
               {
                 type: HandwritingProfileType.PRESET,
                 ownerId: null,
                 systemCode: { in: SYSTEM_HANDWRITING_CODES },
+                status: HandwritingProfileStatus.ACTIVE,
+                assets: { some: { status: HandwritingAssetStatus.ACTIVE } },
               },
               {
                 type: HandwritingProfileType.CUSTOM,
                 ownerId: user.id,
-                preparation: {
-                  is: { status: HandwritingPreparationStatus.COMPLETED },
+                status: {
+                  in: [
+                    HandwritingProfileStatus.DRAFT,
+                    HandwritingProfileStatus.ACTIVE,
+                  ],
                 },
+                OR: [
+                  {
+                    preparation: {
+                      is: { status: HandwritingPreparationStatus.COMPLETED },
+                    },
+                    assets: { some: { status: HandwritingAssetStatus.ACTIVE } },
+                  },
+                  {
+                    preparation: {
+                      is: {
+                        status: {
+                          in: [
+                            HandwritingPreparationStatus.AWAITING_OPERATOR_TTF,
+                            HandwritingPreparationStatus.AWAITING_OPERATOR_REVIEW,
+                          ],
+                        },
+                        sourceFiles: {
+                          some: { kind: 'CLIENT_PDF', deletedAt: null },
+                        },
+                      },
+                    },
+                  },
+                ],
               },
             ],
           },
+          include: { preparation: { select: { status: true } } },
         }),
         transaction.mediaType.findFirst({
           where: { id: input.mediaTypeId, isActive: true },
@@ -322,6 +350,18 @@ export class OrdersService {
           handwritingProfileId: handwriting.id,
           mediaTypeId: media.id,
           status: OrderStatus.CONFIGURING,
+          productionHoldReason:
+            handwriting.type === HandwritingProfileType.CUSTOM &&
+            handwriting.preparation?.status !==
+              HandwritingPreparationStatus.COMPLETED
+              ? ProductionHoldReason.HANDWRITING_NOT_READY
+              : null,
+          productionHoldAt:
+            handwriting.type === HandwritingProfileType.CUSTOM &&
+            handwriting.preparation?.status !==
+              HandwritingPreparationStatus.COMPLETED
+              ? new Date()
+              : null,
           version: { increment: 1 },
         },
       });

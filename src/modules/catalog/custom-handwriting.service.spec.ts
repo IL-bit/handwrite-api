@@ -1,7 +1,7 @@
 import { Readable } from 'node:stream';
 import { jest } from '@jest/globals';
+import { PDFDocument } from 'pdf-lib';
 import { HandwritingPreparationStatus } from '../../generated/prisma/enums.js';
-import { createPrototypeHandwritingAsset } from '../compiler/handwriting/prototype-handwriting.asset.js';
 import { CustomHandwritingService } from './custom-handwriting.service.js';
 
 const user = {
@@ -48,8 +48,7 @@ describe('CustomHandwritingService', () => {
     });
   });
 
-  it('does not store an incomplete sample and reports missing glyphs', async () => {
-    const update = jest.fn();
+  it('rejects a PDF with an invalid binary signature', async () => {
     const prisma = {
       handwritingProfile: {
         findFirst: jest.fn().mockResolvedValue({
@@ -64,43 +63,43 @@ describe('CustomHandwritingService', () => {
           assets: [],
         }),
       },
-      handwritingPreparation: { update },
     };
     const storage = { put: jest.fn() };
     const service = new CustomHandwritingService(
       prisma as never,
       storage as never,
     );
-    const incomplete = createPrototypeHandwritingAsset();
-    incomplete.glyphs = incomplete.glyphs.slice(0, 1);
-    const body = Buffer.from(JSON.stringify(incomplete));
+    const body = Buffer.from('not-a-pdf');
 
-    const result = await service.acceptSamples(user, 'profile-a', {
-      originalName: 'samples.json',
-      declaredMimeType: 'application/json',
-      declaredSize: body.length,
-      stream: Readable.from(body),
-    });
-
-    expect(result.missingGlyphs.length).toBeGreaterThan(0);
-    expect(storage.put).not.toHaveBeenCalled();
-    expect(update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          status: HandwritingPreparationStatus.NEEDS_SAMPLES,
-          errorCode: 'MISSING_REQUIRED_GLYPHS',
-        }),
+    await expect(
+      service.acceptSamples(user, 'profile-a', {
+        originalName: 'samples.pdf',
+        declaredMimeType: 'application/pdf',
+        declaredSize: body.length,
+        stream: Readable.from(body),
       }),
-    );
+    ).rejects.toThrow('Invalid PDF signature');
+
+    expect(storage.put).not.toHaveBeenCalled();
   });
 
-  it('stores a complete sample privately and waits for explicit confirmation', async () => {
-    const update = jest.fn();
+  it('stores a valid PDF privately and creates an operator handoff', async () => {
+    const preparationUpdate = jest.fn();
+    const sourceCreate = jest.fn().mockResolvedValue({ id: 'source-a' });
+    const transaction = {
+      handwritingSourceFile: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: sourceCreate,
+      },
+      handwritingPreparation: { update: preparationUpdate },
+      botNotification: { create: jest.fn() },
+    };
     const prisma = {
       handwritingProfile: {
         findFirst: jest.fn().mockResolvedValue({
           id: 'profile-a',
           ownerId: 'user-a',
+          name: 'Конспект',
           status: 'DRAFT',
           preparation: {
             id: 'preparation-a',
@@ -110,121 +109,81 @@ describe('CustomHandwritingService', () => {
           assets: [],
         }),
       },
-      handwritingPreparation: { update },
+      user: { findFirst: jest.fn().mockResolvedValue(null) },
+      $transaction: jest.fn(
+        async (callback: (value: typeof transaction) => Promise<unknown>) =>
+          callback(transaction),
+      ),
     };
     const storage = { put: jest.fn(), delete: jest.fn() };
     const service = new CustomHandwritingService(
       prisma as never,
       storage as never,
     );
-    const body = Buffer.from(JSON.stringify(createPrototypeHandwritingAsset()));
+    const pdf = await PDFDocument.create();
+    pdf.addPage();
+    const body = Buffer.from(await pdf.save({ useObjectStreams: false }));
 
     const result = await service.acceptSamples(user, 'profile-a', {
-      originalName: '../../unsafe.json',
-      declaredMimeType: 'application/octet-stream',
+      originalName: '../../unsafe.pdf',
+      declaredMimeType: 'application/pdf',
       declaredSize: body.length,
       stream: Readable.from(body),
     });
 
-    expect(result.missingGlyphs).toEqual([]);
+    expect(result).toEqual({ pageCount: 1, templateVersion: 'HW-FONT-2.0' });
     expect(storage.put).toHaveBeenCalledWith(
       expect.any(Readable),
-      expect.stringMatching(/^handwriting\/user-a\/profile-a\/samples\//u),
-      'application/json',
+      expect.stringMatching(/^handwriting\/user-a\/profile-a\/client-pdf\//u),
+      'application/pdf',
       body.length,
     );
-    expect(update).toHaveBeenCalledWith(
+    expect(sourceCreate).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
-          status: HandwritingPreparationStatus.AWAITING_CONFIRMATION,
-          detectedMimeType: 'application/json',
+          kind: 'CLIENT_PDF',
+          detectedMimeType: 'application/pdf',
+          uploadedByUserId: 'user-a',
+        }),
+      }),
+    );
+    expect(preparationUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: HandwritingPreparationStatus.AWAITING_OPERATOR_TTF,
         }),
       }),
     );
   });
 
-  it('activates the owned profile only in the transaction that creates its asset', async () => {
-    const body = Buffer.from(JSON.stringify(createPrototypeHandwritingAsset()));
-    const assetCreate = jest
-      .fn()
-      .mockResolvedValue({ id: 'asset-a', version: 1 });
-    const profileUpdate = jest.fn();
-    const preparationUpdate = jest.fn();
-    const notificationUpsert = jest.fn();
-    const transaction = {
-      handwritingProfile: {
-        findFirst: jest.fn().mockResolvedValue({
-          id: 'profile-a',
-          ownerId: 'user-a',
-          type: 'CUSTOM',
-          name: 'Конспект',
-        }),
-        update: profileUpdate,
-      },
-      handwritingAsset: {
-        findFirst: jest.fn().mockResolvedValue(null),
-        updateMany: jest.fn(),
-        create: assetCreate,
-      },
-      handwritingPreparation: { update: preparationUpdate },
-      botNotification: { upsert: notificationUpsert },
-    };
+  it('generates a versioned PDF template instead of a JSON asset', async () => {
+    const service = new CustomHandwritingService({} as never, {} as never);
+
+    const body = await service.template('profile-a');
+
+    expect(body.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+    const pdf = await PDFDocument.load(body);
+    expect(pdf.getPageCount()).toBeGreaterThan(1);
+    expect(pdf.getTitle()).toContain('HW-FONT-2.0');
+  });
+
+  it('never auto-activates a legacy JSON job without operator review', async () => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
     const prisma = {
-      handwritingPreparation: {
-        findFirst: jest.fn().mockResolvedValue({
-          id: 'preparation-a',
-          profileId: 'profile-a',
-          ownerId: 'user-a',
-          status: 'PENDING',
-          attempts: 0,
-          storageKey: 'private/sample.json',
-          createdAt: new Date(),
-        }),
-        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-        update: jest.fn(),
-      },
-      $transaction: jest.fn(
-        async (callback: (value: typeof transaction) => Promise<unknown>) =>
-          callback(transaction),
-      ),
+      handwritingPreparation: { updateMany },
     };
-    const storage = {
-      stat: jest.fn().mockResolvedValue({ size: body.length }),
-      openReadStream: jest.fn().mockResolvedValue(Readable.from(body)),
-      delete: jest.fn().mockResolvedValue(undefined),
-    };
-    const service = new CustomHandwritingService(
-      prisma as never,
-      storage as never,
-    );
+    const service = new CustomHandwritingService(prisma as never, {} as never);
 
     await service.processNext();
 
-    expect(assetCreate).toHaveBeenCalledWith({
+    expect(updateMany).toHaveBeenCalledWith({
+      where: {
+        status: { in: ['PENDING', 'PROCESSING'] },
+      },
       data: expect.objectContaining({
-        profileId: 'profile-a',
-        schemaVersion: 1,
-        status: 'ACTIVE',
+        status: 'AWAITING_OPERATOR_REVIEW',
+        errorCode: 'LEGACY_ASSET_REVIEW_REQUIRED',
       }),
     });
-    expect(profileUpdate).toHaveBeenCalledWith({
-      where: { id: 'profile-a' },
-      data: { status: 'ACTIVE', formatVersion: 1 },
-    });
-    expect(preparationUpdate).toHaveBeenCalledWith({
-      where: { id: 'preparation-a' },
-      data: expect.objectContaining({
-        status: 'COMPLETED',
-        storageKey: null,
-      }),
-    });
-    expect(notificationUpsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        create: expect.objectContaining({
-          userId: 'user-a',
-          type: 'HANDWRITING_READY',
-        }),
-      }),
-    );
   });
 });

@@ -35,6 +35,7 @@
 - [Доработка Telegram-бота: UI/UX, навигация и тарифы](development/bot-uiux-tariff-fix.md)
 - [Самостоятельные шрифты, UI и контроль каталога](development/bot-self-service-fonts-catalog-alerts.md)
 - [Ценообразование инструментов и дополнительных услуг](development/bot-tool-addon-pricing.md)
+- [Проверка каталога, поддержка и подготовка TTF](development/bot-readiness-support-font-fulfillment.md)
 - [Статус реализации](development/implementation-status.md)
 - [Окружение](development/environment.md)
 - [Стратегия тестирования](development/testing.md)

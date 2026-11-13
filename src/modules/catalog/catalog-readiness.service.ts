@@ -35,6 +35,19 @@ export interface CatalogReadinessIssue {
   entityId?: string;
   detectedAt: Date;
   fingerprint: string;
+  state?:
+    | 'MISSING'
+    | 'FIXED_IN_DRAFT'
+    | 'PUBLISHED_BUT_ITEM_INACTIVE'
+    | 'INVALID_VALUE'
+    | 'READY';
+  group?: 'FONTS' | 'MEDIA' | 'TOOLS' | 'DRAWINGS' | 'TARIFFS' | 'SYSTEM';
+  scope?:
+    | 'STANDARD_ORDER'
+    | 'NOTEBOOK_ORDER'
+    | 'DRAWING_ORDER'
+    | 'CUSTOM_HANDWRITING_ORDER';
+  draftValue?: string;
 }
 
 export interface CatalogReadinessReport {
@@ -117,6 +130,25 @@ export class CatalogReadinessService
     const issues: CatalogReadinessIssue[] = [];
     const add = (input: IssueInput) => issues.push(this.issue(input, at));
     let rules: PricingRules | null = null;
+    let draftRules: PricingRules | null = null;
+    if (draft !== null) {
+      try {
+        draftRules = validatePricingRules(draft.rules);
+      } catch {
+        add({
+          code: 'DRAFT_PRICING_INVALID',
+          severity: CatalogIssueSeverity.WARNING,
+          title: 'Черновик прайса заполнен некорректно',
+          explanation: 'Изменения нельзя опубликовать до исправления правил.',
+          affectedClientFlow: 'Публикация прайса',
+          repairAction: 'admin:pricing:draft',
+          repairLabel: '👁 Проверить изменения прайса',
+          entityId: draft.id,
+          state: 'INVALID_VALUE',
+          group: 'SYSTEM',
+        });
+      }
+    }
     if (published === null) {
       add({
         code: 'PUBLISHED_PRICING_MISSING',
@@ -190,16 +222,32 @@ export class CatalogReadinessService
         rules !== null &&
         rules.tariffPricesByVersion[current.id] === undefined
       ) {
+        const draftValue = draftRules?.tariffPricesByVersion[current.id];
         add({
           code: 'TARIFF_PRICING_RULE_MISSING',
           severity: CatalogIssueSeverity.BLOCKING,
-          title: `Тариф ${tariff.code} не добавлен в прайс`,
+          title:
+            draftValue === undefined
+              ? `Тариф ${tariff.code} не добавлен в прайс`
+              : `Цена тарифа ${tariff.code} сохранена, но ещё не опубликована`,
           explanation:
-            'Действующая редакция тарифа не участвует в опубликованном расчёте.',
+            draftValue === undefined
+              ? 'Действующая редакция тарифа не участвует в опубликованном расчёте.'
+              : `В изменениях: ${draftValue} KGS. Клиенты продолжат видеть старый прайс до публикации.`,
           affectedClientFlow: 'Выбор тарифа и расчёт',
-          repairAction: `admin:tariff:view:${tariff.id}`,
-          repairLabel: '➕ Добавить тариф в прайс',
+          repairAction:
+            draftValue === undefined
+              ? `admin:tariff:view:${tariff.id}`
+              : 'admin:pricing:draft',
+          repairLabel:
+            draftValue === undefined
+              ? `➕ ${tariff.code} · добавить цену`
+              : '👁 Проверить и опубликовать изменения',
           entityId: current.id,
+          state: draftValue === undefined ? 'MISSING' : 'FIXED_IN_DRAFT',
+          group: 'TARIFFS',
+          scope: 'STANDARD_ORDER',
+          ...(draftValue === undefined ? {} : { draftValue }),
         });
       }
     }
@@ -265,16 +313,32 @@ export class CatalogReadinessService
         rules !== null &&
         rules.handwritingCoefficients?.[profile.id] === undefined
       ) {
+        const draftValue = draftRules?.handwritingCoefficients?.[profile.id];
         add({
           code: 'SYSTEM_HANDWRITING_PRICING_MISSING',
           severity: CatalogIssueSeverity.BLOCKING,
-          title: `Для ${expected.name} не настроена цена`,
+          title:
+            draftValue === undefined
+              ? `Для ${expected.name} не настроена цена`
+              : `Коэффициент ${expected.name} сохранён, но ещё не опубликован`,
           explanation:
-            'Даже бесплатный вариант требует явного коэффициента в опубликованном прайсе.',
+            draftValue === undefined
+              ? 'Укажите коэффициент: 1,00 — без изменения цены; 1,10 — плюс 10%.'
+              : `В изменениях: ×${draftValue}. Клиенты продолжат видеть старый прайс до публикации.`,
           affectedClientFlow: 'Выбор шрифта и расчёт',
-          repairAction: 'admin:pricing:rules:handwriting',
-          repairLabel: '💰 Настроить коэффициент',
+          repairAction:
+            draftValue === undefined
+              ? 'admin:pricing:rules:handwriting'
+              : 'admin:pricing:draft',
+          repairLabel:
+            draftValue === undefined
+              ? `💰 ${expected.name} · установить коэффициент`
+              : '👁 Проверить и опубликовать изменения',
           entityId: profile.id,
+          state: draftValue === undefined ? 'MISSING' : 'FIXED_IN_DRAFT',
+          group: 'FONTS',
+          scope: 'STANDARD_ORDER',
+          ...(draftValue === undefined ? {} : { draftValue }),
         });
       }
     }
@@ -325,16 +389,35 @@ export class CatalogReadinessService
     }
     for (const item of activeMedia) {
       if (rules !== null && rules.mediaPrices?.[item.id] === undefined) {
+        const draftValue = draftRules?.mediaPrices?.[item.id];
         add({
           code: 'MEDIA_PRICING_RULE_MISSING',
           severity: CatalogIssueSeverity.BLOCKING,
-          title: `Для носителя «${item.displayName}» нет цены`,
+          title:
+            draftValue === undefined
+              ? `Для носителя «${item.displayName}» нет цены`
+              : `Цена для «${item.displayName}» сохранена, но ещё не опубликована`,
           explanation:
-            'Нужна явная цена или утверждённое значение без доплаты.',
+            draftValue === undefined
+              ? 'Нужна явная цена или утверждённое значение без доплаты.'
+              : `В изменениях: ${draftValue === '0' ? 'без доплаты' : `+${draftValue} KGS`}. Клиенты продолжат видеть старый прайс до публикации.`,
           affectedClientFlow: 'Выбор носителя и расчёт',
-          repairAction: 'admin:pricing:rules:media',
-          repairLabel: '💰 Настроить доплату',
+          repairAction:
+            draftValue === undefined
+              ? 'admin:pricing:rules:media'
+              : 'admin:pricing:draft',
+          repairLabel:
+            draftValue === undefined
+              ? `💰 ${item.displayName} · установить цену`
+              : '👁 Проверить и опубликовать изменения',
           entityId: item.id,
+          state: draftValue === undefined ? 'MISSING' : 'FIXED_IN_DRAFT',
+          group: 'MEDIA',
+          scope:
+            item.code === 'CLIENT_NOTEBOOK'
+              ? 'NOTEBOOK_ORDER'
+              : 'STANDARD_ORDER',
+          ...(draftValue === undefined ? {} : { draftValue }),
         });
       }
     }
@@ -368,23 +451,36 @@ export class CatalogReadinessService
         repairLabel: '🖊 Добавить ручку',
       });
     } else if (rules !== null) {
-      for (const category of SUPPORTED_TOOL_PRICING_CATEGORIES) {
-        const configured = activeTools.some(
-          (tool) =>
-            rules.toolChargesByToolAndCategory?.[`${tool.id}:${category}`] !==
-            undefined,
-        );
-        if (!configured) {
+      for (const tool of activeTools) {
+        for (const category of SUPPORTED_TOOL_PRICING_CATEGORIES) {
+          const key = `${tool.id}:${category}`;
+          if (rules.toolChargesByToolAndCategory?.[key] !== undefined) continue;
+          const draftValue = draftRules?.toolChargesByToolAndCategory?.[key];
           add({
             code: 'TOOL_CATEGORY_PRICING_MISSING',
             severity: CatalogIssueSeverity.BLOCKING,
-            title: `Не настроен инструмент для категории ${category}`,
+            title:
+              draftValue === undefined
+                ? `${tool.displayName} · ${category}: нет доплаты`
+                : `${tool.displayName} · ${category}: правило сохранено в draft`,
             explanation:
-              'Для категории содержимого нет активного инструмента с явным правилом цены.',
+              draftValue === undefined
+                ? 'Для поддерживаемой категории нужна явная доплата, включая нулевую.'
+                : `В изменениях: ${draftValue === '0' ? 'без доплаты' : `+${draftValue} KGS`}. Опубликуйте прайс, чтобы правило стало действовать.`,
             affectedClientFlow: 'Выбор инструментов и расчёт',
-            repairAction: 'admin:pricing:rules:tool',
-            repairLabel: '💰 Настроить ручки',
-            entityId: category,
+            repairAction:
+              draftValue === undefined
+                ? `admin:pricing:tool:${tool.id}`
+                : 'admin:pricing:draft',
+            repairLabel:
+              draftValue === undefined
+                ? `💰 ${tool.displayName} · ${category}`
+                : '👁 Проверить и опубликовать изменения',
+            entityId: key,
+            state: draftValue === undefined ? 'MISSING' : 'FIXED_IN_DRAFT',
+            group: 'TOOLS',
+            scope: 'STANDARD_ORDER',
+            ...(draftValue === undefined ? {} : { draftValue }),
           });
         }
       }
@@ -394,16 +490,33 @@ export class CatalogReadinessService
         for (const complexity of ['SIMPLE', 'MEDIUM', 'COMPLEX']) {
           const key = `${type}:${complexity}`;
           if (rules.drawingPricesByTypeAndComplexity?.[key] === undefined) {
+            const draftValue =
+              draftRules?.drawingPricesByTypeAndComplexity?.[key];
             add({
               code: 'DRAWING_PRICING_RULE_MISSING',
-              severity: CatalogIssueSeverity.BLOCKING,
-              title: `Нет правила для ${type} · ${complexity}`,
+              severity: CatalogIssueSeverity.WARNING,
+              title:
+                draftValue === undefined
+                  ? `Нет правила для ${type} · ${complexity}`
+                  : `${type} · ${complexity}: правило сохранено в draft`,
               explanation:
-                'Обязательная доплата за подтверждённый рисунок должна быть задана явно, включая нулевую.',
+                draftValue === undefined
+                  ? 'Заказы без рисунков доступны. Для подтверждённого рисунка расчёт останется закрытым до настройки.'
+                  : `В изменениях: ${draftValue === '0' ? 'без доплаты' : `+${draftValue} KGS`}. Заказы с рисунками ждут публикации.`,
               affectedClientFlow: 'Расчёт документа с рисунками',
-              repairAction: 'admin:pricing:rules:drawing',
-              repairLabel: '💰 Настроить чертежи',
+              repairAction:
+                draftValue === undefined
+                  ? 'admin:pricing:rules:drawing'
+                  : 'admin:pricing:draft',
+              repairLabel:
+                draftValue === undefined
+                  ? `💰 ${type} · ${complexity}`
+                  : '👁 Проверить и опубликовать изменения',
               entityId: key,
+              state: draftValue === undefined ? 'MISSING' : 'FIXED_IN_DRAFT',
+              group: 'DRAWINGS',
+              scope: 'DRAWING_ORDER',
+              ...(draftValue === undefined ? {} : { draftValue }),
             });
           }
         }
@@ -411,26 +524,8 @@ export class CatalogReadinessService
     }
     if (rules !== null)
       this.checkPricingReferences(rules, tariffs, tools, media, profiles, add);
-    if (draft !== null) {
-      try {
-        this.checkDraftPricingReferences(
-          validatePricingRules(draft.rules),
-          tools,
-          media,
-          add,
-        );
-      } catch {
-        add({
-          code: 'DRAFT_PRICING_INVALID',
-          severity: CatalogIssueSeverity.WARNING,
-          title: 'Черновик прайса заполнен некорректно',
-          explanation: 'Изменения нельзя опубликовать до исправления правил.',
-          affectedClientFlow: 'Публикация прайса',
-          repairAction: 'admin:pricing:draft',
-          repairLabel: '👁 Проверить изменения прайса',
-          entityId: draft.id,
-        });
-      }
+    if (draftRules !== null) {
+      this.checkDraftPricingReferences(draftRules, tools, media, add);
     }
     return {
       ready: !issues.some(
@@ -594,6 +689,9 @@ export class CatalogReadinessService
     const identity = `${input.code}:${input.entityId ?? '-'}`;
     return {
       ...input,
+      state: input.state ?? 'MISSING',
+      group: input.group ?? 'SYSTEM',
+      scope: input.scope ?? 'STANDARD_ORDER',
       detectedAt,
       fingerprint: createHash('sha256').update(identity).digest('hex'),
     };
@@ -611,6 +709,10 @@ export class CatalogReadinessService
       entityId: issue.entityId ?? null,
       detectedAt: issue.detectedAt.toISOString(),
       fingerprint: issue.fingerprint,
+      state: issue.state ?? 'MISSING',
+      group: issue.group ?? 'SYSTEM',
+      scope: issue.scope ?? 'STANDARD_ORDER',
+      draftValue: issue.draftValue ?? null,
     };
   }
 

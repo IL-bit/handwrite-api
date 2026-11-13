@@ -84,6 +84,7 @@ function fixture() {
   };
   return {
     published: { id: 'pricing', version: 1, rules },
+    draft: null,
     tariffs: [
       {
         id: 'tariff',
@@ -101,7 +102,9 @@ function fixture() {
 function service(data = fixture()) {
   const prisma = {
     pricingConfigurationVersion: {
-      findFirst: jest.fn().mockResolvedValue(data.published),
+      findFirst: jest.fn(({ where }: { where: { status: string } }) =>
+        where.status === 'PUBLISHED' ? data.published : data.draft,
+      ),
     },
     tariff: { findMany: jest.fn().mockResolvedValue(data.tariffs) },
     tool: { findMany: jest.fn().mockResolvedValue(data.tools) },
@@ -171,6 +174,51 @@ describe('CatalogReadinessService', () => {
       expect.objectContaining({
         code: 'OPTIONAL_NOTEBOOK_MISSING',
         severity: CatalogIssueSeverity.WARNING,
+      }),
+    ]);
+  });
+
+  it('reports an explicit zero saved in draft as waiting for publication', async () => {
+    const data = fixture();
+    delete data.published.rules.mediaPrices.notebook;
+    data.draft = {
+      id: 'draft',
+      version: 2,
+      rules: {
+        ...data.published.rules,
+        mediaPrices: { ...data.published.rules.mediaPrices, notebook: '0' },
+      },
+    } as never;
+
+    const report = await service(data).check(now);
+
+    expect(report.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'MEDIA_PRICING_RULE_MISSING',
+          entityId: 'notebook',
+          state: 'FIXED_IN_DRAFT',
+          draftValue: '0',
+          repairAction: 'admin:pricing:draft',
+        }),
+      ]),
+    );
+  });
+
+  it('does not block a standard order for a missing optional drawing rule', async () => {
+    const data = fixture();
+    delete data.published.rules.drawingPricesByTypeAndComplexity[
+      'DRAWING:COMPLEX'
+    ];
+
+    const report = await service(data).check(now);
+
+    expect(report.ready).toBe(true);
+    expect(report.issues).toEqual([
+      expect.objectContaining({
+        code: 'DRAWING_PRICING_RULE_MISSING',
+        severity: CatalogIssueSeverity.WARNING,
+        scope: 'DRAWING_ORDER',
       }),
     ]);
   });
