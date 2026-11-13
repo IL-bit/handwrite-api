@@ -11,6 +11,7 @@ import {
 } from './compiler-configuration.js';
 import { DocumentNormalizer } from './document/document-normalizer.js';
 import { createPrototypeHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
+import { loadSystemHandwritingAsset } from './handwriting/system-handwriting-assets.js';
 import {
   HandwritingEngine,
   parseHandwritingAsset,
@@ -19,6 +20,11 @@ import { PageLayoutEngine } from './layout/page-layout.engine.js';
 import { PathOptimizer, strokeLength } from './toolpath/path-optimizer.js';
 import { ToolpathGenerator } from './toolpath/toolpath-generator.js';
 import { SvgPreviewGenerator } from './preview/svg-preview.generator.js';
+import { createTestPlotterProfile } from '../../../test/fixtures/plotter-profile.js';
+import { GCodeGenerator } from '../production/gcode/gcode-generator.js';
+import { GCodeParser } from '../production/gcode/gcode-parser.js';
+import { GCodeValidator } from '../production/gcode/gcode-validator.js';
+import { WorkspaceValidator } from '../production/workspace-validator.js';
 
 function docx(documentXml: string): ValidatedDocx {
   return {
@@ -76,6 +82,92 @@ const SAMPLE_DOCX = `<?xml version="1.0" encoding="UTF-8"?>
 </w:document>`;
 
 describe('compiler prototype pipeline', () => {
+  it('compiles representative Inter and Montserrat text through validated NC', () => {
+    const representative =
+      'Аа Бб Ёё Ңң Өө Үү Inter Montserrat 0123456789.,!?+-=№';
+    const xml = SAMPLE_DOCX.replace('А Б', representative).replace(
+      '<w:p>\n      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>\n      <w:r><w:rPr><w:b/></w:rPr><w:t>Hello</w:t><w:br w:type="page"/><w:t>World</w:t></w:r>\n    </w:p>',
+      '',
+    );
+    const normalized = new DocumentNormalizer().normalize(
+      docx(xml),
+      'a'.repeat(64),
+    );
+    const previews: string[] = [];
+    for (const code of ['INTER', 'MONTSERRAT'] as const) {
+      const { asset } = loadSystemHandwritingAsset(code);
+      const layout = new PageLayoutEngine().layout(
+        normalized,
+        asset,
+        DEFAULT_COMPILER_CONFIGURATION,
+        input(),
+        false,
+      );
+      const groups = new HandwritingEngine().vectorize(
+        layout,
+        asset,
+        'system-font-golden',
+      );
+      expect(groups.flatMap(({ strokes }) => strokes).length).toBeGreaterThan(
+        0,
+      );
+      const optimized = new PathOptimizer().optimize(
+        groups,
+        DEFAULT_COMPILER_CONFIGURATION.optimizer.operationBudget,
+      );
+      const toolpath = new ToolpathGenerator().generate(
+        optimized.groups,
+        layout.pages.length,
+        optimized.idleBeforeMm,
+        optimized.operations,
+        DEFAULT_COMPILER_CONFIGURATION,
+      );
+      expect(
+        toolpath.commands.filter(({ kind }) => kind === 'PEN_UP').length,
+      ).toBe(
+        toolpath.commands.filter(({ kind }) => kind === 'PEN_DOWN').length,
+      );
+      const profile = createTestPlotterProfile();
+      const nc = new GCodeGenerator().generate(toolpath.commands, profile);
+      const expectedDrawPoints: Array<Array<{ xMm: number; yMm: number }>> = [];
+      let stroke: Array<{ xMm: number; yMm: number }> | null = null;
+      let current: { xMm: number; yMm: number } | null = null;
+      for (const command of toolpath.commands) {
+        if (command.kind === 'MOVE_RAPID') current = command.point;
+        else if (command.kind === 'PEN_DOWN' && current !== null)
+          stroke = [current];
+        else if (command.kind === 'MOVE_DRAW') {
+          stroke?.push(command.point);
+          current = command.point;
+        } else if (command.kind === 'PEN_UP' && stroke !== null) {
+          expectedDrawPoints.push(stroke);
+          stroke = null;
+        }
+      }
+      expect(() =>
+        new GCodeValidator(
+          new GCodeParser(),
+          new WorkspaceValidator(),
+        ).validate(
+          nc,
+          profile,
+          profile.supportedMediaPlacements[0]!,
+          expectedDrawPoints,
+          1_000_000,
+          50_000_000,
+        ),
+      ).not.toThrow();
+      previews.push(
+        new SvgPreviewGenerator().generate(
+          layout.pages[0]!,
+          optimized.groups,
+          DEFAULT_COMPILER_CONFIGURATION,
+        ),
+      );
+    }
+    expect(sha256(previews[0]!)).not.toBe(sha256(previews[1]!));
+  });
+
   it('normalizes, lays out, vectorizes and previews a supported DOCX deterministically', () => {
     const normalizer = new DocumentNormalizer();
     const normalized = normalizer.normalize(docx(SAMPLE_DOCX), 'a'.repeat(64));

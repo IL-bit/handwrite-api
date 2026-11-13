@@ -46,6 +46,7 @@ import {
   SUPPORTED_TOOL_PRICING_CATEGORIES,
 } from '../catalog/catalog-pricing-admin.service.js';
 import { CUSTOM_HANDWRITING_PRICING_KEY } from '../catalog/system-handwriting.js';
+import { CATALOG_BOOTSTRAP_MANIFEST } from '../catalog/catalog-bootstrap.manifest.js';
 import { CompilationApplicationService } from '../compiler/compilation-application.service.js';
 import { CompilerResourcesService } from '../compiler/compiler-resources.service.js';
 import { ProductionQueueService } from '../production/production-queue.service.js';
@@ -436,25 +437,41 @@ export class BotService {
     return session?.screenMessageId ?? null;
   }
 
-  async rememberScreen(telegramId: bigint, messageId: number): Promise<void> {
+  async reserveScreen(telegramId: bigint): Promise<number | null> {
     const user = await this.prisma.user.findUnique({
       where: { telegramId },
       select: { id: true },
     });
-    if (user === null) return;
-    await this.prisma.botSession.upsert({
+    if (user === null) return null;
+    const session = await this.prisma.botSession.upsert({
       where: { userId: user.id },
       create: {
         userId: user.id,
         state: BotSessionState.IDLE,
-        screenMessageId: messageId,
         expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
       },
       update: {
+        version: { increment: 1 },
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      },
+      select: { version: true },
+    });
+    return session.version;
+  }
+
+  async rememberReservedScreen(
+    telegramId: bigint,
+    messageId: number,
+    revision: number,
+  ): Promise<boolean> {
+    const updated = await this.prisma.botSession.updateMany({
+      where: { user: { telegramId }, version: revision },
+      data: {
         screenMessageId: messageId,
         expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
       },
     });
+    return updated.count === 1;
   }
 
   private async createResponse(
@@ -583,32 +600,58 @@ export class BotService {
   ): Promise<BotResponse> {
     const callback =
       update.action.kind === 'callback' ? update.action.data : '';
-
     const persistentEventCallback =
       callback.startsWith('delivery:') ||
       callback.startsWith('event:') ||
       callback.startsWith('admin:pay:');
+    let staleScreen = false;
     if (update.sourceMessageId !== undefined && !persistentEventCallback) {
       const session = await this.getSession(user.id);
-      if (
+      staleScreen =
         session?.screenMessageId !== null &&
         session?.screenMessageId !== undefined &&
-        session.screenMessageId !== update.sourceMessageId
-      ) {
-        if (
-          callback.startsWith('admin:pricing:') &&
-          (await this.isPricingAdmin(user))
-        ) {
-          const refreshed = await this.showPricingDraft(update, user);
-          return {
-            ...refreshed,
-            presentation: 'new-screen',
-            callbackAnswer: 'Экран обновлён',
-          };
-        }
-        return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+        session.screenMessageId !== update.sourceMessageId;
+      if (staleScreen && this.isMutationCallback(callback)) {
+        this.logger.info(
+          { errorCode: 'STALE_MUTATION_REJECTED' },
+          'Stale Telegram mutation rejected',
+        );
+        return {
+          ...this.screen(
+            update,
+            '<b>Данные обновлены</b>\n\nДействие со старого сообщения не выполнено. Открой актуальный раздел и подтверди его ещё раз.',
+            createMainMenu(user.role),
+          ),
+          presentation: 'new-screen',
+          callbackAnswer: 'Данные обновлены',
+          deactivateSource: true,
+        };
       }
     }
+
+    const response = await this.routeCallback(update, user);
+    if (staleScreen) {
+      this.logger.info(
+        { errorCode: 'STALE_SCREEN_RECOVERED' },
+        'Stale Telegram screen recovered',
+      );
+    }
+    return staleScreen
+      ? {
+          ...response,
+          presentation: 'new-screen',
+          callbackAnswer: 'Экран обновлён',
+          deactivateSource: true,
+        }
+      : response;
+  }
+
+  private async routeCallback(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const callback =
+      update.action.kind === 'callback' ? update.action.data : '';
 
     const ordersPage = /^orders:p:(\d{1,4})$/u.exec(callback);
     if (ordersPage !== null) {
@@ -1043,6 +1086,38 @@ export class BotService {
       default:
         return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
     }
+  }
+
+  private isMutationCallback(callback: string): boolean {
+    return (
+      callback.startsWith('order:t:') ||
+      callback.startsWith('order:h:') ||
+      callback.startsWith('order:tool:') ||
+      callback.startsWith('handwriting:confirm:') ||
+      callback.startsWith('handwriting:disable:confirm:') ||
+      callback.startsWith('admin:pay:confirm:') ||
+      callback.startsWith('admin:pay:reject:') ||
+      callback.startsWith('admin:support:close:') ||
+      /^admin:tariff:(?:on|off|keep|code|draw):/u.test(callback) ||
+      callback === 'admin:tariff:date:confirm' ||
+      /^admin:pricing:(?:add|remove-tariff|round):/u.test(callback) ||
+      callback === 'admin:pricing:rule:remove' ||
+      /^admin:catalog:create:confirm:/u.test(callback) ||
+      /^admin:catalog:(?:tool|media):(?:on|off|off-confirm):/u.test(callback) ||
+      callback.includes(':confirm') ||
+      callback.includes(':publish') ||
+      callback.includes(':activate') ||
+      callback.includes(':deactivate') ||
+      callback.includes(':repair-font:') ||
+      callback === BOT_CALLBACKS.ORDER_URGENCY_STANDARD ||
+      callback === BOT_CALLBACKS.ORDER_URGENCY_EXPRESS ||
+      callback === BOT_CALLBACKS.ORDER_MEDIA_SHEETS ||
+      callback === BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK ||
+      callback === BOT_CALLBACKS.ORDER_PAYMENT_BANK ||
+      callback === BOT_CALLBACKS.ORDER_PAYMENT_USDT ||
+      callback === BOT_CALLBACKS.ORDER_A3_ACCEPT ||
+      callback === BOT_CALLBACKS.ORDER_REPLACE_DOCUMENT
+    );
   }
 
   private showHelp(update: ParsedBotUpdate, user: User): BotResponse {
@@ -1780,10 +1855,12 @@ export class BotService {
         `<b>${escapeHtml(version.displayName)}</b> · ${formatKgs(version.pricePerPageKgs)}/страница`,
         escapeHtml(version.description),
         version.includedDrawingCount > 0
-          ? `Включено чертежей: ${version.includedDrawingCount}`
-          : 'Чертежи рассчитываются отдельно, если доступны в прайсе.',
+          ? `Включено: до ${version.includedDrawingCount} ${version.includedDrawingType === IncludedDrawingType.SKETCH ? 'эскизов' : 'чертежей'}.`
+          : 'Рисунки оплачиваются отдельно.',
         '',
       ]),
+      `Сверх включённого количества: простой +${CATALOG_BOOTSTRAP_MANIFEST.drawingPricesByTypeAndComplexity['SKETCH:SIMPLE']}, средний +${CATALOG_BOOTSTRAP_MANIFEST.drawingPricesByTypeAndComplexity['SKETCH:MEDIUM']}, сложный +${CATALOG_BOOTSTRAP_MANIFEST.drawingPricesByTypeAndComplexity['SKETCH:COMPLEX']} сом за объект.`,
+      '',
       'Итог зависит от анализа DOCX, носителя и выбранных параметров. Цена на экране не является финальным счётом.',
     ].join('\n');
     return this.screen(
@@ -3179,7 +3256,7 @@ export class BotService {
     );
     const defaultCustomRow = [
       {
-        text: `Все мои шрифты · ${this.ruleValue(values[CUSTOM_HANDWRITING_PRICING_KEY], kind === 'handwriting')}`,
+        text: `${kind === 'handwriting' ? 'Коэффициент своего почерка' : 'Подготовка своего почерка один раз'} · ${this.ruleValue(values[CUSTOM_HANDWRITING_PRICING_KEY], kind === 'handwriting')}`,
         callback_data: `admin:pricing:rule:${kind === 'handwriting' ? 'h' : 's'}:${CUSTOM_HANDWRITING_PRICING_KEY}`,
       },
     ];
@@ -3702,7 +3779,10 @@ export class BotService {
       ...(report.issues.length === 0
         ? [
             '',
-            'Все обязательные тарифы, шрифты, инструменты, носители и правила цены доступны.',
+            '✅ Тарифы: 3 из 3',
+            '✅ Доплаты за графику: 6 из 6',
+            '✅ Системные шрифты: Inter, Montserrat',
+            '✅ Коэффициенты: Inter ×1; Montserrat ×1; свой ×1,1',
           ]
         : []),
       ...(report.issues.length > pageSize
@@ -7981,6 +8061,7 @@ export class BotService {
   }
 
   private reply(update: ParsedBotUpdate, text: string): BotResponse {
+    if (text === BOT_MESSAGES.STALE_SCREEN) return this.staleFlowScreen(update);
     return {
       chatId: update.chatId,
       text,
@@ -8053,7 +8134,21 @@ export class BotService {
   }
 
   private acknowledge(update: ParsedBotUpdate, text: string): BotResponse {
+    if (text === BOT_MESSAGES.STALE_SCREEN) return this.staleFlowScreen(update);
     return { chatId: update.chatId, callbackAnswer: text };
+  }
+
+  private staleFlowScreen(update: ParsedBotUpdate): BotResponse {
+    return {
+      ...this.screen(
+        update,
+        '<b>Данные обновлены</b>\n\nПредыдущий шаг уже завершён. Продолжи с актуального экрана или вернись в главное меню.',
+        navigationKeyboard([], BOT_CALLBACKS.HOME),
+      ),
+      presentation: 'new-screen',
+      callbackAnswer: 'Данные обновлены',
+      deactivateSource: true,
+    };
   }
 
   private isRateLimited(telegramId: bigint): boolean {

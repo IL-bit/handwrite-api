@@ -19,10 +19,10 @@ import type { EnvironmentVariables } from '../../config/app.config.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { validatePricingRules } from '../pricing/pricing-rules.js';
 import type { PricingRules } from '../pricing/pricing.types.js';
-import { sha256, stableJson } from '../compiler/compiler-configuration.js';
-import { createSystemHandwritingAsset } from '../compiler/handwriting/prototype-handwriting.asset.js';
+import { loadSystemHandwritingAsset } from '../compiler/handwriting/system-handwriting-assets.js';
 import { SYSTEM_HANDWRITING_PROFILES } from './system-handwriting.js';
 import { SUPPORTED_TOOL_PRICING_CATEGORIES } from './catalog-pricing-admin.service.js';
+import { CATALOG_BOOTSTRAP_MANIFEST } from './catalog-bootstrap.manifest.js';
 
 export interface CatalogReadinessIssue {
   code: string;
@@ -200,6 +200,55 @@ export class CatalogReadinessService
         repairLabel: '✅ Активировать тариф',
       });
     }
+    for (const expected of CATALOG_BOOTSTRAP_MANIFEST.tariffs) {
+      const tariff = tariffs.find(({ code }) => code === expected.code);
+      const current = tariff?.versions.find(
+        (version) =>
+          version.validFrom <= at &&
+          (version.validTo === null || version.validTo > at),
+      );
+      if (tariff === undefined || !tariff.isActive || current === undefined) {
+        add({
+          code: 'CANONICAL_TARIFF_MISSING',
+          severity: CatalogIssueSeverity.BLOCKING,
+          title: `Тариф ${expected.code} не готов`,
+          explanation:
+            'Стартовый каталог должен содержать действующую утверждённую редакцию.',
+          affectedClientFlow: 'Выбор тарифа',
+          repairAction: 'admin:tariffs',
+          repairLabel: '📋 Проверить тарифы',
+          entityId: expected.code,
+          group: 'TARIFFS',
+        });
+        continue;
+      }
+      const matches =
+        current.displayName === expected.displayName &&
+        current.description === expected.description &&
+        current.pricePerPageKgs.equals(expected.pricePerPageKgs) &&
+        current.includedDrawingType === expected.includedDrawingType &&
+        current.includedDrawingCount === expected.includedDrawingCount;
+      const publishedPrice = rules?.tariffPricesByVersion[current.id];
+      if (
+        !matches ||
+        (publishedPrice !== undefined &&
+          publishedPrice !== expected.pricePerPageKgs)
+      ) {
+        add({
+          code: 'CANONICAL_TARIFF_INVALID',
+          severity: CatalogIssueSeverity.BLOCKING,
+          title: `Условия тарифа ${expected.code} не соответствуют утверждённым`,
+          explanation:
+            'Восстановите актуальную immutable-версию через bootstrap.',
+          affectedClientFlow: 'Выбор тарифа и расчёт',
+          repairAction: 'admin:catalog:readiness',
+          repairLabel: '🔄 Проверить снова',
+          entityId: current.id,
+          state: 'INVALID_VALUE',
+          group: 'TARIFFS',
+        });
+      }
+    }
     for (const tariff of activeTariffs) {
       const current = tariff.versions.find(
         (version) =>
@@ -292,9 +341,9 @@ export class CatalogReadinessService
         });
       } else {
         activeAssetChecksums.push(asset.sha256);
-        const expectedChecksum = sha256(
-          stableJson(createSystemHandwritingAsset(expected.code)),
-        );
+        const expectedChecksum = loadSystemHandwritingAsset(
+          expected.code,
+        ).checksum;
         if (asset.sha256 !== expectedChecksum) {
           add({
             code: 'SYSTEM_HANDWRITING_ASSET_UNVERIFIED',
@@ -340,6 +389,23 @@ export class CatalogReadinessService
           scope: 'STANDARD_ORDER',
           ...(draftValue === undefined ? {} : { draftValue }),
         });
+      } else if (
+        rules !== null &&
+        rules.handwritingCoefficients?.[profile.id] !==
+          CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.systemCoefficient
+      ) {
+        add({
+          code: 'SYSTEM_HANDWRITING_PRICING_INVALID',
+          severity: CatalogIssueSeverity.BLOCKING,
+          title: `Коэффициент ${expected.name} должен быть ×1`,
+          explanation: 'Системный шрифт не должен изменять стоимость заказа.',
+          affectedClientFlow: 'Выбор шрифта и расчёт',
+          repairAction: 'admin:pricing:rules:handwriting',
+          repairLabel: `💰 Исправить ${expected.name}`,
+          entityId: profile.id,
+          state: 'INVALID_VALUE',
+          group: 'FONTS',
+        });
       }
     }
     if (
@@ -371,6 +437,28 @@ export class CatalogReadinessService
         affectedClientFlow: 'Создание и выбор своего шрифта',
         repairAction: 'admin:pricing:rules:handwriting',
         repairLabel: '💰 Настроить свои шрифты',
+      });
+    } else if (
+      rules !== null &&
+      (rules.handwritingCoefficients?.CUSTOM_DEFAULT !==
+        CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing
+          .customDefaultCoefficient ||
+        rules.customHandwritingSetupPrices?.CUSTOM_DEFAULT !==
+          CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing
+            .customDefaultSetupPriceKgs)
+    ) {
+      add({
+        code: 'CUSTOM_HANDWRITING_PRICING_INVALID',
+        severity: CatalogIssueSeverity.WARNING,
+        title: 'Общие правила своего почерка отличаются от утверждённых',
+        explanation:
+          'Ожидаются коэффициент ×1,1 и бесплатная подготовка 0 сом.',
+        affectedClientFlow: 'Создание и выбор своего шрифта',
+        repairAction: 'admin:pricing:rules:handwriting',
+        repairLabel: '💰 Исправить свои шрифты',
+        state: 'INVALID_VALUE',
+        group: 'FONTS',
+        scope: 'CUSTOM_HANDWRITING_ORDER',
       });
     }
 
@@ -517,6 +605,26 @@ export class CatalogReadinessService
               group: 'DRAWINGS',
               scope: 'DRAWING_ORDER',
               ...(draftValue === undefined ? {} : { draftValue }),
+            });
+          } else if (
+            rules.drawingPricesByTypeAndComplexity[key] !==
+            CATALOG_BOOTSTRAP_MANIFEST.drawingPricesByTypeAndComplexity[
+              key as keyof typeof CATALOG_BOOTSTRAP_MANIFEST.drawingPricesByTypeAndComplexity
+            ]
+          ) {
+            add({
+              code: 'DRAWING_PRICING_RULE_INVALID',
+              severity: CatalogIssueSeverity.WARNING,
+              title: `Неверная доплата для ${type} · ${complexity}`,
+              explanation:
+                'Опубликованное значение отличается от утверждённой матрицы.',
+              affectedClientFlow: 'Расчёт документа с рисунками',
+              repairAction: 'admin:pricing:rules:drawing',
+              repairLabel: `💰 Исправить ${type} · ${complexity}`,
+              entityId: key,
+              state: 'INVALID_VALUE',
+              group: 'DRAWINGS',
+              scope: 'DRAWING_ORDER',
             });
           }
         }

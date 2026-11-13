@@ -9,6 +9,13 @@ import type {
   StrokeGroup,
 } from '../compilation.types.js';
 
+const MAX_ASSET_GLYPHS = 512;
+const MAX_VARIANTS_PER_GLYPH = 8;
+const MAX_STROKES_PER_GLYPH = 256;
+const MAX_POINTS_PER_STROKE = 10_000;
+const MAX_TOTAL_POINTS = 1_000_000;
+const MAX_ABSOLUTE_COORDINATE = 1_000_000;
+
 function finite(value: number): boolean {
   return Number.isFinite(value);
 }
@@ -40,11 +47,13 @@ export function parseHandwritingAsset(value: unknown): HandwritingAsset {
     !finite(asset.descent ?? Number.NaN) ||
     !finite(asset.defaultAdvance ?? Number.NaN) ||
     !Array.isArray(asset.glyphs) ||
-    asset.glyphs.length === 0
+    asset.glyphs.length === 0 ||
+    asset.glyphs.length > MAX_ASSET_GLYPHS
   ) {
     throw new CompilationError('INVALID_HANDWRITING_ASSET');
   }
   const sequences = new Set<string>();
+  let totalPoints = 0;
   for (const glyph of asset.glyphs) {
     if (
       !exactKeys(glyph, [
@@ -59,7 +68,8 @@ export function parseHandwritingAsset(value: unknown): HandwritingAsset {
       !finite(glyph.advanceWidth) ||
       glyph.advanceWidth <= 0 ||
       !Array.isArray(glyph.variants) ||
-      glyph.variants.length === 0
+      glyph.variants.length === 0 ||
+      glyph.variants.length > MAX_VARIANTS_PER_GLYPH
     ) {
       throw new CompilationError('INVALID_HANDWRITING_ASSET');
     }
@@ -70,7 +80,10 @@ export function parseHandwritingAsset(value: unknown): HandwritingAsset {
       !finite(glyph.boundingBox.maxX) ||
       !finite(glyph.boundingBox.maxY) ||
       glyph.boundingBox.minX > glyph.boundingBox.maxX ||
-      glyph.boundingBox.minY > glyph.boundingBox.maxY
+      glyph.boundingBox.minY > glyph.boundingBox.maxY ||
+      Object.values(glyph.boundingBox).some(
+        (coordinate) => Math.abs(coordinate) > MAX_ABSOLUTE_COORDINATE,
+      )
     ) {
       throw new CompilationError('INVALID_HANDWRITING_ASSET');
     }
@@ -80,7 +93,8 @@ export function parseHandwritingAsset(value: unknown): HandwritingAsset {
         !exactKeys(variant, ['id', 'strokes']) ||
         typeof variant.id !== 'string' ||
         variant.id.length === 0 ||
-        !Array.isArray(variant.strokes)
+        !Array.isArray(variant.strokes) ||
+        variant.strokes.length > MAX_STROKES_PER_GLYPH
       ) {
         throw new CompilationError('INVALID_HANDWRITING_ASSET');
       }
@@ -89,7 +103,8 @@ export function parseHandwritingAsset(value: unknown): HandwritingAsset {
           !exactKeys(stroke, ['points', 'closed']) ||
           typeof stroke.closed !== 'boolean' ||
           !Array.isArray(stroke.points) ||
-          stroke.points.length < 2
+          stroke.points.length < 2 ||
+          stroke.points.length > MAX_POINTS_PER_STROKE
         ) {
           throw new CompilationError('INVALID_HANDWRITING_GEOMETRY');
         }
@@ -98,11 +113,17 @@ export function parseHandwritingAsset(value: unknown): HandwritingAsset {
           if (
             !exactKeys(point, ['x', 'y']) ||
             !finite(point.x) ||
-            !finite(point.y)
+            !finite(point.y) ||
+            Math.abs(point.x) > MAX_ABSOLUTE_COORDINATE ||
+            Math.abs(point.y) > MAX_ABSOLUTE_COORDINATE
           ) {
             throw new CompilationError('INVALID_HANDWRITING_GEOMETRY');
           }
           distinct.add(`${point.x}:${point.y}`);
+          totalPoints += 1;
+          if (totalPoints > MAX_TOTAL_POINTS) {
+            throw new CompilationError('INVALID_HANDWRITING_GEOMETRY');
+          }
         }
         if (distinct.size < 2)
           throw new CompilationError('INVALID_HANDWRITING_GEOMETRY');

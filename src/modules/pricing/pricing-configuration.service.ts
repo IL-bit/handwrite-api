@@ -392,7 +392,7 @@ export class PricingConfigurationService {
         );
       }
     }
-    await this.assertCatalogReferences(rules);
+    await this.validateCatalogReferences(rules);
     return { rules, checksum: checksum(rules) };
   }
 
@@ -576,8 +576,9 @@ export class PricingConfigurationService {
       : {};
   }
 
-  private async assertCatalogReferences(
+  async validateCatalogReferences(
     rules: ReturnType<typeof validatePricingRules>,
+    database: Prisma.TransactionClient | PrismaService = this.prisma,
   ): Promise<void> {
     const drawingKeys = Object.keys(
       rules.drawingPricesByTypeAndComplexity ?? {},
@@ -618,7 +619,7 @@ export class PricingConfigurationService {
       toolIds.add(toolId);
     }
     if (
-      (await this.prisma.tool.count({
+      (await database.tool.count({
         where: { id: { in: [...toolIds] }, isActive: true },
       })) !== toolIds.size
     ) {
@@ -627,7 +628,7 @@ export class PricingConfigurationService {
 
     const mediaIds = Object.keys(rules.mediaPrices ?? {});
     if (
-      (await this.prisma.mediaType.count({
+      (await database.mediaType.count({
         where: { id: { in: mediaIds }, isActive: true },
       })) !== mediaIds.length
     ) {
@@ -640,7 +641,7 @@ export class PricingConfigurationService {
       ]),
     ].filter((id) => id !== CUSTOM_HANDWRITING_PRICING_KEY);
     if (
-      (await this.prisma.handwritingProfile.count({
+      (await database.handwritingProfile.count({
         where: {
           id: { in: handwritingIds },
           status: HandwritingProfileStatus.ACTIVE,
@@ -653,7 +654,7 @@ export class PricingConfigurationService {
       );
     }
 
-    const systemProfiles = await this.prisma.handwritingProfile.findMany({
+    const systemProfiles = await database.handwritingProfile.findMany({
       where: {
         type: HandwritingProfileType.PRESET,
         ownerId: null,

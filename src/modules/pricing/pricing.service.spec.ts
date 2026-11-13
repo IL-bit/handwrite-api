@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { PricingService } from './pricing.service.js';
 import type { PricingInput, PricingRules } from './pricing.types.js';
+import { CATALOG_BOOTSTRAP_MANIFEST } from '../catalog/catalog-bootstrap.manifest.js';
 
 const TEST_RULES: PricingRules = {
   schemaVersion: 1,
@@ -59,6 +60,99 @@ describe('PricingService', () => {
         TEST_RULES,
       ),
     ).toThrow(BadRequestException);
+  });
+
+  it('applies the approved tariff allowances and custom handwriting defaults', () => {
+    const rules: PricingRules = {
+      schemaVersion: 1,
+      quoteValidityMinutes: 60,
+      tariffPricesByVersion: {
+        basic: '15',
+        medical: '22',
+        drafting: '28',
+      },
+      drawingPricesByTypeAndComplexity:
+        CATALOG_BOOTSTRAP_MANIFEST.drawingPricesByTypeAndComplexity,
+      handwritingCoefficients: {
+        system: '1',
+        CUSTOM_DEFAULT: '1.1',
+        customOverride: '1.2',
+      },
+      customHandwritingSetupPrices: { CUSTOM_DEFAULT: '0' },
+      roundingPolicy: { mode: 'HALF_UP', scale: 2 },
+    };
+    const calculate = (overrides: Partial<PricingInput>) =>
+      service.calculate(
+        input({
+          pageCount: 10,
+          tariffVersionId: 'basic',
+          handwritingProfileId: 'system',
+          ...overrides,
+        }),
+        rules,
+      );
+
+    expect(calculate({}).totalKgs).toBe('150.00');
+    expect(
+      calculate({ drawings: [{ type: 'SKETCH', complexity: 'SIMPLE' }] })
+        .totalKgs,
+    ).toBe('160.00');
+    expect(
+      calculate({
+        tariffVersionId: 'medical',
+        includedDrawingType: 'SKETCH',
+        includedDrawingCount: 3,
+        drawings: [
+          { type: 'SKETCH', complexity: 'SIMPLE' },
+          { type: 'SKETCH', complexity: 'MEDIUM' },
+          { type: 'SKETCH', complexity: 'COMPLEX' },
+        ],
+      }).totalKgs,
+    ).toBe('220.00');
+    expect(
+      calculate({
+        tariffVersionId: 'medical',
+        includedDrawingType: 'SKETCH',
+        includedDrawingCount: 3,
+        drawings: [
+          { type: 'SKETCH', complexity: 'SIMPLE' },
+          { type: 'SKETCH', complexity: 'SIMPLE' },
+          { type: 'SKETCH', complexity: 'SIMPLE' },
+          { type: 'SKETCH', complexity: 'MEDIUM' },
+        ],
+      }).totalKgs,
+    ).toBe('235.00');
+    expect(
+      calculate({
+        tariffVersionId: 'medical',
+        includedDrawingType: 'SKETCH',
+        includedDrawingCount: 3,
+        drawings: [{ type: 'DRAWING', complexity: 'SIMPLE' }],
+      }).totalKgs,
+    ).toBe('230.00');
+    expect(
+      calculate({
+        tariffVersionId: 'drafting',
+        includedDrawingType: 'DRAWING',
+        includedDrawingCount: 5,
+        drawings: Array.from({ length: 6 }, (_, index) => ({
+          type: 'DRAWING' as const,
+          complexity: index === 5 ? ('COMPLEX' as const) : ('SIMPLE' as const),
+        })),
+      }).totalKgs,
+    ).toBe('302.00');
+    expect(
+      calculate({
+        handwritingProfileId: 'custom',
+        isCustomHandwriting: true,
+      }).totalKgs,
+    ).toBe('165.00');
+    expect(
+      calculate({
+        handwritingProfileId: 'customOverride',
+        isCustomHandwriting: true,
+      }).totalKgs,
+    ).toBe('180.00');
   });
 
   it('charges only detected tool categories', () => {

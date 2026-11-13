@@ -42,9 +42,9 @@
 23. Формат glyph-набора индивидуального почерка, обязательный алфавит/символы и допустимые варианты одного символа.
 24. Требования к точности preview и допустимая погрешность геометрии/масштаба.
 25. Нужен ли ручной preview approval перед каждым запуском плоттера (рекомендуется для первого этапа).
-26. Утвердить production handwriting asset вместо геометрического prototype и точный обязательный набор символов.
+26. Выполнить визуальную и аппаратную owner acceptance контурных SFF-assets Inter 4.1 и Montserrat 7.222; отдельный centerline-стиль остаётся продуктовым решением.
 27. Утвердить glyph height, letter/word/line/paragraph spacing и смысл требования «около 1 см или две клетки».
-28. Утвердить fallback policy для отсутствующего glyph; prototype намеренно возвращает `MISSING_GLYPH`.
+28. Fallback для отсутствующего glyph не используется: compiler fail-closed возвращает `MISSING_GLYPH`.
 29. Утвердить production limits pages/characters/strokes/points и допустимую numerical tolerance по результатам benchmark на реальных DOCX.
 
 ## Рекомендуемые решения по умолчанию

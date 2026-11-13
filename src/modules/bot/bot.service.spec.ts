@@ -41,6 +41,20 @@ function callbackUpdate(updateId: number, data: string) {
   };
 }
 
+function staleCallbackUpdate(updateId: number, data: string) {
+  const update = callbackUpdate(updateId, data);
+  return {
+    ...update,
+    callback_query: {
+      ...update.callback_query,
+      message: {
+        message_id: 10,
+        chat: { id: TELEGRAM_ID, type: 'private' },
+      },
+    },
+  };
+}
+
 function createService(role: UserRole, adminAllowed = false) {
   const processedTelegramUpdate = {
     create: jest.fn().mockResolvedValue({}),
@@ -95,6 +109,82 @@ describe('BotService', () => {
     expect(response?.text).toContain('Частые вопросы');
     expect(response?.text).toContain('DOCX');
     expect(JSON.stringify(response?.keyboard)).toContain(BOT_CALLBACKS.SUPPORT);
+  });
+
+  it('recovers stale navigation by opening a fresh requested screen', async () => {
+    const processedTelegramUpdate = {
+      create: jest.fn().mockResolvedValue({}),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    };
+    const service = new BotService(
+      {
+        processedTelegramUpdate,
+        botSession: {
+          findFirst: jest
+            .fn()
+            .mockResolvedValue({ screenMessageId: 99, state: 'IDLE' }),
+        },
+      } as never,
+      {
+        upsertTelegramUser: jest.fn().mockResolvedValue({
+          id: 'user-id',
+          telegramId: BigInt(TELEGRAM_ID),
+          role: UserRole.CLIENT,
+          isBlocked: false,
+        }),
+      } as never,
+      { canActivate: jest.fn().mockResolvedValue(false) } as never,
+      { warn: jest.fn(), info: jest.fn() } as never,
+    );
+
+    const response = await service.process(
+      staleCallbackUpdate(15, BOT_CALLBACKS.FAQ),
+    );
+
+    expect(response?.text).toContain('Частые вопросы');
+    expect(response?.text).not.toContain('Этот экран устарел');
+    expect(response).toMatchObject({
+      presentation: 'new-screen',
+      deactivateSource: true,
+    });
+  });
+
+  it('does not execute a mutation from a stale screen', async () => {
+    const orders = { configure: jest.fn() };
+    const service = new BotService(
+      {
+        processedTelegramUpdate: {
+          create: jest.fn().mockResolvedValue({}),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        botSession: {
+          findFirst: jest
+            .fn()
+            .mockResolvedValue({ screenMessageId: 99, state: 'IDLE' }),
+        },
+      } as never,
+      {
+        upsertTelegramUser: jest.fn().mockResolvedValue({
+          id: 'user-id',
+          telegramId: BigInt(TELEGRAM_ID),
+          role: UserRole.CLIENT,
+          isBlocked: false,
+        }),
+      } as never,
+      { canActivate: jest.fn().mockResolvedValue(false) } as never,
+      { warn: jest.fn(), info: jest.fn() } as never,
+      orders as never,
+    );
+
+    const response = await service.process(
+      staleCallbackUpdate(16, BOT_CALLBACKS.ORDER_QUOTE_CONFIRM),
+    );
+
+    expect(orders.configure).not.toHaveBeenCalled();
+    expect(response?.text).toContain(
+      'Действие со старого сообщения не выполнено',
+    );
+    expect(response?.text).not.toContain('Этот экран устарел');
   });
 
   it('does not start an order when no published tariff is available', async () => {

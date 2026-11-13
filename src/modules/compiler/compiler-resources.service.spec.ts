@@ -1,16 +1,25 @@
 import { jest } from '@jest/globals';
 import { CompilerResourcesService } from './compiler-resources.service.js';
-import { sha256, stableJson } from './compiler-configuration.js';
-import { createSystemHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
+import { loadSystemHandwritingAsset } from './handwriting/system-handwriting-assets.js';
 
 describe('CompilerResourcesService', () => {
   it('uses different release geometry for Inter and Montserrat', () => {
-    const inter = createSystemHandwritingAsset('INTER');
-    const montserrat = createSystemHandwritingAsset('MONTSERRAT');
+    const inter = loadSystemHandwritingAsset('INTER');
+    const montserrat = loadSystemHandwritingAsset('MONTSERRAT');
 
-    expect(sha256(stableJson(inter))).not.toBe(sha256(stableJson(montserrat)));
-    expect(inter.glyphs.map(({ unicodeSequence }) => unicodeSequence)).toEqual(
-      montserrat.glyphs.map(({ unicodeSequence }) => unicodeSequence),
+    expect(inter.checksum).not.toBe(montserrat.checksum);
+    expect(inter.checksum).toBe(
+      '61e97d6f98e4222c6b8d8e80b2b61892e96cccf52a9adf628be52d10ec1202cc',
+    );
+    expect(montserrat.checksum).toBe(
+      '1d46c16913436bb3f52a88d4eae0717eb325e83613c58981597324bad71ed8fc',
+    );
+    expect(inter.asset.glyphs).toHaveLength(169);
+    expect(montserrat.asset.glyphs).toHaveLength(169);
+    expect(
+      inter.asset.glyphs.map(({ unicodeSequence }) => unicodeSequence),
+    ).toEqual(
+      montserrat.asset.glyphs.map(({ unicodeSequence }) => unicodeSequence),
     );
   });
 
@@ -21,8 +30,14 @@ describe('CompilerResourcesService', () => {
       .mockResolvedValueOnce({ id: 'montserrat-id' });
     const findFirst = jest
       .fn()
-      .mockResolvedValueOnce({ id: 'inter-asset' })
-      .mockResolvedValueOnce({ id: 'montserrat-asset' });
+      .mockResolvedValueOnce({
+        id: 'inter-asset',
+        sha256: loadSystemHandwritingAsset('INTER').checksum,
+      })
+      .mockResolvedValueOnce({
+        id: 'montserrat-asset',
+        sha256: loadSystemHandwritingAsset('MONTSERRAT').checksum,
+      });
     const service = new CompilerResourcesService({
       handwritingProfile: { upsert },
       handwritingAsset: { findFirst },

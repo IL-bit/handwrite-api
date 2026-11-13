@@ -223,6 +223,10 @@ export class TelegramTransport
     }
 
     let response: BotResponse | null = null;
+    const callbackId = getCallbackId(update);
+    if (callbackId !== null) {
+      await this.bot.telegram.answerCbQuery(callbackId).catch(() => undefined);
+    }
     const telegramId = getActorTelegramId(update);
     const previousScreenMessageId =
       telegramId === null ||
@@ -238,23 +242,7 @@ export class TelegramTransport
     }
 
     try {
-      const callbackId = getCallbackId(update);
-
-      if (callbackId !== null) {
-        await this.bot.telegram.answerCbQuery(
-          callbackId,
-          response?.callbackAnswer || undefined,
-        );
-      }
-
       const responseSourceMessageId = getSourceMessageId(update);
-      if (
-        response?.deactivateSource === true &&
-        responseSourceMessageId !== null
-      ) {
-        await this.deactivateKeyboard(response.chatId, responseSourceMessageId);
-      }
-
       if (response?.text !== undefined) {
         const options = {
           ...(response.parseMode === undefined
@@ -268,6 +256,13 @@ export class TelegramTransport
               }),
         };
         let deliveredMessageId: number | null = null;
+        const screenRevision =
+          (response.presentation === 'screen' ||
+            response.presentation === 'new-screen') &&
+          telegramId !== null &&
+          typeof this.botService.reserveScreen === 'function'
+            ? await this.botService.reserveScreen(telegramId).catch(() => null)
+            : null;
         const sourceMessageId = responseSourceMessageId;
         if (
           response.presentation === 'screen' &&
@@ -290,16 +285,6 @@ export class TelegramTransport
               await this.deactivateKeyboard(response.chatId, sourceMessageId);
             }
           }
-        } else if (
-          (response.presentation === 'screen' ||
-            response.presentation === 'new-screen') &&
-          previousScreenMessageId !== null &&
-          previousScreenMessageId !== sourceMessageId
-        ) {
-          await this.removeReplaceableScreen(
-            response.chatId,
-            previousScreenMessageId,
-          );
         }
         if (deliveredMessageId === null) {
           const message = await this.bot.telegram.sendMessage(
@@ -314,11 +299,27 @@ export class TelegramTransport
             response.presentation === 'new-screen') &&
           telegramId !== null &&
           deliveredMessageId !== null &&
-          typeof this.botService.rememberScreen === 'function'
+          screenRevision !== null &&
+          typeof this.botService.rememberReservedScreen === 'function'
         ) {
-          await this.botService
-            .rememberScreen(telegramId, deliveredMessageId)
-            .catch(() => undefined);
+          const remembered = await this.botService
+            .rememberReservedScreen(
+              telegramId,
+              deliveredMessageId,
+              screenRevision,
+            )
+            .catch(() => false);
+          if (!remembered) {
+            await this.deactivateKeyboard(response.chatId, deliveredMessageId);
+          } else if (
+            previousScreenMessageId !== null &&
+            previousScreenMessageId !== deliveredMessageId
+          ) {
+            await this.removeReplaceableScreen(
+              response.chatId,
+              previousScreenMessageId,
+            );
+          }
         }
       }
       if (response?.document !== undefined) {
@@ -334,6 +335,12 @@ export class TelegramTransport
                 response.document.filename,
               ),
         );
+      }
+      if (
+        response?.deactivateSource === true &&
+        responseSourceMessageId !== null
+      ) {
+        await this.deactivateKeyboard(response.chatId, responseSourceMessageId);
       }
     } catch {
       this.logger.warn(

@@ -115,7 +115,7 @@ Bank payment остаётся выключенным без card number и recei
 
 ## Compiler configuration
 
-Env управляет только deployment limits и worker lifecycle. Layout rules, numeric precision, optimizer budget, supported paper sizes и simulation timings находятся в immutable `CompilerConfigurationVersion` и входят в checksum результата. Миграция этапа 6 создаёт configuration v1. Первый active preset handwriting profile получает prototype asset через явный admin service; production asset автоматически не подменяется.
+Env управляет только deployment limits и worker lifecycle. Layout rules, numeric precision, optimizer budget, supported paper sizes и simulation timings находятся в immutable `CompilerConfigurationVersion` и входят в checksum результата. Миграция этапа 6 создаёт configuration v1. Системные профили Inter/Montserrat автоматически получают проверенные versioned SFF JSON; runtime не скачивает и не генерирует шрифты.
 
 ## Production configuration
 

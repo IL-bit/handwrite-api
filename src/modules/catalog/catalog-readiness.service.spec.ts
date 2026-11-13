@@ -1,17 +1,28 @@
 import { CatalogIssueSeverity } from '../../generated/prisma/enums.js';
+import { Prisma } from '../../generated/prisma/client.js';
 import { jest } from '@jest/globals';
 import { CatalogReadinessService } from './catalog-readiness.service.js';
-import { sha256, stableJson } from '../compiler/compiler-configuration.js';
-import { createSystemHandwritingAsset } from '../compiler/handwriting/prototype-handwriting.asset.js';
+import { loadSystemHandwritingAsset } from '../compiler/handwriting/system-handwriting-assets.js';
+import { CATALOG_BOOTSTRAP_MANIFEST } from './catalog-bootstrap.manifest.js';
 
 const now = new Date('2026-11-12T12:00:00.000Z');
 
 function fixture() {
-  const tariffVersion = {
-    id: 'tariff-version',
-    validFrom: new Date('2026-01-01T00:00:00.000Z'),
-    validTo: null,
-  };
+  const tariffVersions = Object.fromEntries(
+    CATALOG_BOOTSTRAP_MANIFEST.tariffs.map((definition) => [
+      definition.code,
+      {
+        id: `tariff-${definition.code.toLowerCase()}-version`,
+        displayName: definition.displayName,
+        description: definition.description,
+        pricePerPageKgs: new Prisma.Decimal(definition.pricePerPageKgs),
+        includedDrawingType: definition.includedDrawingType,
+        includedDrawingCount: definition.includedDrawingCount,
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
+        validTo: null,
+      },
+    ]),
+  );
   const profiles = [
     {
       id: 'inter',
@@ -21,7 +32,7 @@ function fixture() {
       assets: [
         {
           schemaVersion: 1,
-          sha256: sha256(stableJson(createSystemHandwritingAsset('INTER'))),
+          sha256: loadSystemHandwritingAsset('INTER').checksum,
         },
       ],
     },
@@ -33,9 +44,7 @@ function fixture() {
       assets: [
         {
           schemaVersion: 1,
-          sha256: sha256(
-            stableJson(createSystemHandwritingAsset('MONTSERRAT')),
-          ),
+          sha256: loadSystemHandwritingAsset('MONTSERRAT').checksum,
         },
       ],
     },
@@ -63,21 +72,20 @@ function fixture() {
   const rules = {
     schemaVersion: 1,
     quoteValidityMinutes: 60,
-    tariffPricesByVersion: { 'tariff-version': '15' },
-    drawingPricesByTypeAndComplexity: Object.fromEntries(
-      ['SKETCH', 'DRAWING'].flatMap((type) =>
-        ['SIMPLE', 'MEDIUM', 'COMPLEX'].map((complexity) => [
-          `${type}:${complexity}`,
-          '0',
-        ]),
-      ),
+    tariffPricesByVersion: Object.fromEntries(
+      CATALOG_BOOTSTRAP_MANIFEST.tariffs.map((definition) => [
+        tariffVersions[definition.code]!.id,
+        definition.pricePerPageKgs,
+      ]),
     ),
+    drawingPricesByTypeAndComplexity:
+      CATALOG_BOOTSTRAP_MANIFEST.drawingPricesByTypeAndComplexity,
     toolChargesByToolAndCategory: toolRules,
     mediaPrices: { sheets: '0', notebook: '10' },
     handwritingCoefficients: {
       inter: '1',
       montserrat: '1',
-      CUSTOM_DEFAULT: '1',
+      CUSTOM_DEFAULT: '1.1',
     },
     customHandwritingSetupPrices: { CUSTOM_DEFAULT: '0' },
     roundingPolicy: { mode: 'HALF_UP', scale: 2 },
@@ -85,14 +93,12 @@ function fixture() {
   return {
     published: { id: 'pricing', version: 1, rules },
     draft: null,
-    tariffs: [
-      {
-        id: 'tariff',
-        code: 'BASIC',
-        isActive: true,
-        versions: [tariffVersion],
-      },
-    ],
+    tariffs: CATALOG_BOOTSTRAP_MANIFEST.tariffs.map((definition) => ({
+      id: `tariff-${definition.code.toLowerCase()}`,
+      code: definition.code,
+      isActive: true,
+      versions: [tariffVersions[definition.code]!],
+    })),
     tools: [tool],
     media,
     profiles,

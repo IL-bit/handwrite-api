@@ -1,35 +1,44 @@
 # Утверждённые pricing rules
 
-Дата фиксации: 2026-11-10.
+Дата решения владельца: 2026-11-13.
 
-## Подтверждено владельцем
+## Тарифы
 
-| Правило               | Значение                  | Статус                   |
-| --------------------- | ------------------------- | ------------------------ |
-| Базовый тариф `BASIC` | `10 KGS` за renderer page | подтверждено исходным ТЗ |
+| Код        | Название    | Цена за страницу | Включено                      |
+| ---------- | ----------- | ---------------: | ----------------------------- |
+| `BASIC`    | Базовый     |         `15 KGS` | `0` графических объектов      |
+| `MEDICAL`  | Медицинский |         `22 KGS` | первые `3` объекта `SKETCH`   |
+| `DRAFTING` | Чертёжный   |         `28 KGS` | первые `5` объектов `DRAWING` |
 
-Цена не зашита в сервис и не публикуется seed-ом. Администратор должен создать immutable `TariffVersion`, добавить её ID и decimal value в draft pricing configuration, настроить остальные обязательные технические правила, проверить checksum и отдельно опубликовать версию.
+Bootstrap публикует эти значения через immutable `TariffVersion` и
+`PricingConfigurationVersion`. Существующие версии и snapshots заказов не
+изменяются.
 
-## Не утверждено и выключено
+## Графика и почерк
 
-- `MEDICAL`, `DRAFTING`, allowances и drawing prices;
-- tool и media charges;
-- preset/custom handwriting coefficients и setup charge;
-- volume/first-order discounts, minimum order и stacking;
-- promo policy и limits;
-- KGS rounding policy;
-- quote validity period;
-- urgency surcharge и capacity approval process.
+- `SKETCH` и `DRAWING`: `SIMPLE = 10`, `MEDIUM = 15`, `COMPLEX = 22 KGS` за
+  billable-объект сверх allowance;
+- Inter и Montserrat: коэффициент `1` по реальному ID системного профиля;
+- новый custom-профиль без override: `handwritingCoefficients.CUSTOM_DEFAULT = 1.1`;
+- подготовка custom-профиля без override:
+  `customHandwritingSetupPrices.CUSTOM_DEFAULT = 0`;
+- индивидуальное правило custom-профиля имеет приоритет над `CUSTOM_DEFAULT`;
+- отсутствие правила не равно опубликованному нулю.
 
-## Зафиксированная семантика доплат
+На чистой базе `quoteValidityMinutes = 60`, а rounding policy —
+`HALF_UP`, scale `2`. При reconciliation действующий утверждённый срок quote,
+tool/media charges, discounts и minimum order сохраняются. Неутверждённые
+tool/media значения bootstrap не придумывает.
 
-Дата фиксации: 2026-11-13. Конкретные денежные значения по-прежнему задаёт владелец через draft и публикацию.
+## Семантика доплат
 
-- доплата инструмента в schema v1 начисляется за каждую подтверждённую категорию содержимого; вариант «один раз за заказ» для tools не имитируется;
-- мастер инструмента настраивает только категории, которые сейчас выдаёт analyzer: основной текст, заголовки и выделения;
+- доплата инструмента начисляется за каждую подтверждённую категорию содержимого;
 - доплата носителя начисляется один раз за заказ;
-- `0` означает опубликованное бесплатное правило, отсутствующий ключ означает ненастроенную и недоступную клиенту опцию;
-- custom handwriting setup начисляется один раз для конкретной пары user/profile и подтверждается оплаченным invoice snapshot;
-- коэффициент handwriting остаётся множителем и не отображается как приблизительная фиксированная сумма.
+- custom handwriting setup начисляется один раз для пары user/profile и
+  подтверждается оплаченным invoice snapshot;
+- handwriting coefficient является множителем subtotal, а не денежной доплатой;
+- Express остаётся закрыт до ручной проверки capacity.
 
-В production database версия прайса не создаётся и не публикуется автоматически. Отсутствующий компонент rules выключен; если включённый map не содержит выбранный catalog ID, расчёт завершается ошибкой, а не нулевой ценой.
+Production-safe bootstrap запускается при старте, использует
+`TELEGRAM_ADMIN_ID` как audit actor, PostgreSQL advisory lock и release marker
+`catalog-bootstrap` в `SystemMetadata`.

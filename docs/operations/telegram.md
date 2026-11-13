@@ -364,8 +364,8 @@ Remove-Variable secureToken, botToken, body
 ## Известные ограничения интерфейса
 
 - Списки тарифов, инструментов, носителей и профилей почерка показываются страницами по 8 сущностей.
-- `Inter` и `Montserrat` создаются migration/bootstrap и получают разные встроенные single-stroke assets с ожидаемыми checksum. Readiness блокирует общий prototype, одинаковые assets и несовпадение с release checksum. Эти project-authored assets всё ещё требуют визуальной и аппаратной owner acceptance; они не являются автоматически сконвертированными TTF/OTF outlines.
-- Автоматическая TTF/raster-to-single-stroke conversion не включена: обычные outline glyphs могут дать двойной контур. До owner acceptance оператор использует закрытый импорт проверенного stroke asset и аппаратный образец.
+- `Inter` 4.1 и `Montserrat` 7.222 создаются bootstrap и получают разные versioned SFF JSON, офлайн сконвертированные из официальных Regular TTF. Runtime проверяет schema, полный glyph set и canonical checksum; prototype fallback запрещён.
+- Системные assets ведут ручку по упрощённым контурам outline glyphs и поэтому могут давать двойной контур. Они не являются centerline-шрифтами; визуальная проверка preview и аппаратная owner acceptance остаются обязательными.
 - Разделы компиляции, производства, архивов и выдачи используют существующие списки и проверки доменных сервисов; safety-critical операции по-прежнему требуют отдельного подтверждения.
 - `copy_text` поддерживается Telegram Bot API, но отсутствует в типах `telegraf@4.16.3`; в проекте используется узкий локальный тип кнопки и единая проверенная точка сериализации в transport.
 - Ручная приёмка должна выполняться двумя пользователями и одним администратором на актуальных Telegram Desktop и мобильном клиенте после применения migrations `20261112180000_bot_checkout_flow`, `20261112210000_system_handwriting_profiles`, `20261112230000_custom_handwriting_and_catalog_readiness` и `20261113120000_support_font_fulfillment`.

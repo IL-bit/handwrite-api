@@ -34,7 +34,7 @@
 - Типизированные Telegram admin-команды управления каталогами и draft/edit/preview/validate/publish прайса с повторной admin-проверкой и явным checksum confirmation.
 - Инвалидация offered quote и отмена draft invoice при изменении заказа или замене DOCX.
 - `CompilerModule`: immutable compilation snapshot, PostgreSQL-backed job/lease, checksum validation и private artifact publication.
-- `NormalizedDocument v1`, millimeter PageLayout, prototype handwriting asset v1, vector layers, platform-neutral toolpath и deterministic nearest-neighbor optimizer.
+- `NormalizedDocument v1`, millimeter PageLayout, официальные contour-ассеты Inter/Montserrat, тестовый prototype asset, vector layers, platform-neutral toolpath и deterministic nearest-neighbor optimizer.
 - Safe per-page SVG preview, manifest/result/statistics, simulation estimate и owner/admin artifact checksum verification.
 - Миграция этапа 6 с versioned handwriting/config records, compilation/artifact/job tables, constraints, partial indexes и immutable snapshot triggers.
 - Документированный compiler supported subset; base `CompilationArtifact` по-прежнему не содержит NC, production artifacts отделены.
@@ -89,7 +89,7 @@
 - Production readiness NC: software generator реализован fail-closed, но ни один hardware profile не подтверждён реальными GRBL/workspace/Z/feed измерениями.
 - Production PlotterGateway transport: protocol/simulator 9A реализован, но Serial/TCP, firmware handshake и stages 9B–9E заблокированы hardware spike/acceptance.
 - Production quote: analyzer сохраняет поддержанные `MAIN_TEXT`, `HEADINGS` и `EMPHASIS`; правила автоматического определения `LABELS` и `DRAWINGS` остаются неутверждёнными.
-- Production pricing publish: кроме `BASIC = 10 KGS/page`, не утверждены округление, срок quote, цены/коэффициенты/скидки/minimum и рисунки. Ни одна версия автоматически не опубликована.
+- Production bootstrap автоматически согласует утверждённые тарифы `15/22/28 KGS`, allowances `0/3/5`, drawing matrix `10/15/22`, коэффициенты Inter/Montserrat `1`, custom default `1.1` и setup `0`. Исторические immutable snapshots сохраняются; неутверждённые tool/media/discount/minimum rules не придумываются.
 - Promo и urgency surcharge намеренно отсутствуют; express возвращает `UNAVAILABLE`/требует manual review.
 - Выбор S3-compatible provider, retention отменённых/заменённых файлов, renderer image и фиксированный набор шрифтов.
 - Payment card/wallet, exchange-rate provider/max age/rounding, TXID/evidence uniqueness, under/overpayment/refund, reissue и receipt/source retention.

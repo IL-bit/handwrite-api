@@ -45,29 +45,6 @@ function glyphFor(character: string, styleOffset = 0): HandwritingGlyph {
   };
 }
 
-export function createSystemHandwritingAsset(
-  code: 'INTER' | 'MONTSERRAT',
-): HandwritingAsset {
-  const styleOffset = code === 'INTER' ? -24 : 36;
-  const defaultAdvance = code === 'INTER' ? 700 : 760;
-  return {
-    schemaVersion: 1,
-    unitsPerEm: 1000,
-    ascent: 900,
-    descent: 100,
-    defaultAdvance,
-    glyphs: [...SUPPORTED_HANDWRITING_CHARACTERS].map((character) => ({
-      ...glyphFor(character, styleOffset),
-      advanceWidth:
-        character === '.' || character === ','
-          ? code === 'INTER'
-            ? 400
-            : 440
-          : defaultAdvance,
-    })),
-  };
-}
-
 export function createPrototypeHandwritingAsset(): HandwritingAsset {
   return {
     schemaVersion: 1,

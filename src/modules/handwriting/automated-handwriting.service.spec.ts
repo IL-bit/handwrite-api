@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 import { jest } from '@jest/globals';
 import { PDFDocument } from 'pdf-lib';
 import { HandwritingPreparationStatus } from '../../generated/prisma/enums.js';
-import { createSystemHandwritingAsset } from '../compiler/handwriting/prototype-handwriting.asset.js';
+import { loadSystemHandwritingAsset } from '../compiler/handwriting/system-handwriting-assets.js';
 import { AutomatedHandwritingService } from './automated-handwriting.service.js';
 
 const user = {
@@ -166,7 +166,7 @@ describe('AutomatedHandwritingService', () => {
   });
 
   it('activates a complete approved SFF and completes preparation', async () => {
-    const generatedAsset = createSystemHandwritingAsset('INTER');
+    const generatedAsset = loadSystemHandwritingAsset('INTER').asset;
     const candidate = Buffer.from(JSON.stringify(generatedAsset), 'utf8');
     const preparationUpdate = jest.fn().mockResolvedValue(undefined);
     const assetCreate = jest.fn().mockResolvedValue({

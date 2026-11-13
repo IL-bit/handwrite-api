@@ -62,7 +62,8 @@ describe('TelegramTransport', () => {
     const config = { get: jest.fn((key: keyof typeof values) => values[key]) };
     const botService = {
       getActiveScreen: jest.fn().mockResolvedValue(77),
-      rememberScreen: jest.fn().mockResolvedValue(undefined),
+      reserveScreen: jest.fn().mockResolvedValue(4),
+      rememberReservedScreen: jest.fn().mockResolvedValue(true),
       process: jest.fn().mockResolvedValue({
         chatId: '42',
         text: '<b>Новый экран</b>',
@@ -98,10 +99,7 @@ describe('TelegramTransport', () => {
       },
     });
 
-    expect(telegram.answerCbQuery).toHaveBeenCalledWith(
-      'callback-11',
-      undefined,
-    );
+    expect(telegram.answerCbQuery).toHaveBeenCalledWith('callback-11');
     expect(telegram.editMessageText).toHaveBeenCalledWith(
       '42',
       77,
@@ -117,6 +115,10 @@ describe('TelegramTransport', () => {
       }),
     );
     expect(telegram.sendMessage).not.toHaveBeenCalled();
-    expect(botService.rememberScreen).toHaveBeenCalledWith(BigInt(42), 77);
+    expect(botService.rememberReservedScreen).toHaveBeenCalledWith(
+      BigInt(42),
+      77,
+      4,
+    );
   });
 });
