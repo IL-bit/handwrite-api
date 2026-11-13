@@ -1,0 +1,517 @@
+"""CLI worker for deterministic handwriting template processing.
+
+Commands emit one JSON object to stdout. Diagnostic output goes to stderr so
+the NestJS adapter can parse results without guessing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Iterable
+
+from template_spec import (
+    CONTROL_SENTENCES,
+    MARKER_MARGIN_MM,
+    MARKER_SIZE_MM,
+    PAGE_HEIGHT_MM,
+    PAGE_WIDTH_MM,
+    TEMPLATE_VERSION,
+    all_characters,
+    pages,
+)
+
+UNITS_PER_EM = 1000
+RENDER_DPI = 300
+MAX_INPUT_BYTES = 20_000_000
+MAX_PAGES = 20
+
+
+class ProcessingError(Exception):
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.code = code
+        self.details = details or {}
+
+
+def _dependencies() -> tuple[Any, Any, Any, Any, Any, Any]:
+    try:
+        import cv2
+        import numpy as np
+        import pypdfium2 as pdfium
+        from PIL import Image, ImageDraw
+        from reportlab.lib.colors import Color, black
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+        from reportlab.pdfgen import canvas
+        from skimage.morphology import skeletonize
+    except ImportError as error:
+        raise ProcessingError("DEPENDENCY_MISSING", str(error)) from error
+    return cv2, pdfium, np, (Image, ImageDraw), (Color, black, pdfmetrics, TTFont, canvas), skeletonize
+
+
+def _font_path() -> Path:
+    configured = os.getenv("HANDWRITING_TEMPLATE_FONT_PATH")
+    candidates = [
+        Path(configured) if configured else None,
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("C:/Windows/Fonts/arial.ttf"),
+    ]
+    for candidate in candidates:
+        if candidate is not None and candidate.is_file():
+            return candidate
+    raise ProcessingError(
+        "TEMPLATE_FONT_MISSING",
+        "A Cyrillic font is required. Configure HANDWRITING_TEMPLATE_FONT_PATH.",
+    )
+
+
+def generate_template(reference: str, output: Path) -> dict[str, Any]:
+    _, _, _, _, reportlab, _ = _dependencies()
+    Color, black, pdfmetrics, TTFont, canvas = reportlab
+    from reportlab.graphics import renderPDF
+    from reportlab.graphics.barcode.qr import QrCodeWidget
+    from reportlab.graphics.shapes import Drawing
+    font_path = _font_path()
+    font_name = "HandWriteTemplateFont"
+    pdfmetrics.registerFont(TTFont(font_name, str(font_path)))
+    mm = 72.0 / 25.4
+    output.parent.mkdir(parents=True, exist_ok=True)
+    document = canvas.Canvas(str(output), pagesize=(PAGE_WIDTH_MM * mm, PAGE_HEIGHT_MM * mm), pageCompression=1)
+    document.setTitle(f"HandWrite {TEMPLATE_VERSION} {reference}")
+    document.setAuthor("HANDWRITE_KGZ")
+    template_pages = pages()
+    total_pages = len(template_pages) + 2
+
+    def marker(x_mm: float, y_mm: float) -> None:
+        document.setFillColor(black)
+        document.rect(x_mm * mm, (PAGE_HEIGHT_MM - y_mm - MARKER_SIZE_MM) * mm, MARKER_SIZE_MM * mm, MARKER_SIZE_MM * mm, fill=1, stroke=0)
+
+    def header(page_number: int, title: str) -> None:
+        document.setFillColor(black)
+        document.setFont(font_name, 12)
+        document.drawString(18 * mm, (PAGE_HEIGHT_MM - 15) * mm, title)
+        document.setFont(font_name, 7)
+        document.drawString(18 * mm, (PAGE_HEIGHT_MM - 21) * mm, f"{TEMPLATE_VERSION} · {reference} · страница {page_number}/{total_pages}")
+        for x, y in (
+            (MARKER_MARGIN_MM, MARKER_MARGIN_MM),
+            (PAGE_WIDTH_MM - MARKER_MARGIN_MM - MARKER_SIZE_MM, MARKER_MARGIN_MM),
+            (MARKER_MARGIN_MM, PAGE_HEIGHT_MM - MARKER_MARGIN_MM - MARKER_SIZE_MM),
+            (PAGE_WIDTH_MM - MARKER_MARGIN_MM - MARKER_SIZE_MM, PAGE_HEIGHT_MM - MARKER_MARGIN_MM - MARKER_SIZE_MM),
+        ):
+            marker(x, y)
+        payload = f"HWSFF|{TEMPLATE_VERSION}|{reference}|{page_number}|{total_pages}"
+        qr = QrCodeWidget(payload)
+        x1, y1, x2, y2 = qr.getBounds()
+        size = 16 * mm
+        drawing = Drawing(size, size, transform=[size / (x2 - x1), 0, 0, size / (y2 - y1), 0, 0])
+        drawing.add(qr)
+        renderPDF.draw(drawing, document, (PAGE_WIDTH_MM - 34) * mm, (PAGE_HEIGHT_MM - 35) * mm)
+
+    header(1, "Шаблон индивидуального почерка")
+    document.setFont(font_name, 10)
+    instructions = (
+        "1. Печатайте в масштабе 100%, без подгонки страницы.",
+        "2. Пишите по одному указанному символу внутри каждой ячейки.",
+        "3. Используйте обычную синюю или чёрную ручку, не карандаш.",
+        "4. Не выходите за рамки и не закрашивайте ячейки.",
+        "5. Сканируйте или фотографируйте при ровном освещении.",
+        "6. Не обрезайте края и четыре чёрных контрольных маркера.",
+        "7. Соберите все страницы по порядку в один PDF.",
+    )
+    y = PAGE_HEIGHT_MM - 45
+    for line in instructions:
+        document.drawString(18 * mm, y * mm, line)
+        y -= 10
+    document.showPage()
+
+    light = Color(0.72, 0.72, 0.72)
+    for page_index, specification in enumerate(template_pages, start=2):
+        header(page_index, specification.title)
+        document.setFont(font_name, 7)
+        document.drawString(14 * mm, (PAGE_HEIGHT_MM - 28) * mm, "Напишите указанный символ один раз. Светлые линии и подпись не обводите.")
+        for cell in specification.cells:
+            x = cell.x_mm * mm
+            bottom = (PAGE_HEIGHT_MM - cell.y_mm - cell.height_mm) * mm
+            width = cell.width_mm * mm
+            height = cell.height_mm * mm
+            document.setStrokeColor(light)
+            document.setLineWidth(0.35)
+            document.rect(x, bottom, width, height, fill=0, stroke=1)
+            baseline = (PAGE_HEIGHT_MM - cell.y_mm - cell.baseline_mm) * mm
+            document.line(x + 2 * mm, baseline, x + width - 2 * mm, baseline)
+            document.setFillColor(light)
+            document.setFont(font_name, 8)
+            label = f"{cell.character} · U+{ord(cell.character):04X}"
+            document.drawString(x + 2 * mm, bottom + height - 5 * mm, label)
+        document.showPage()
+
+    header(total_pages, "Контрольные предложения")
+    document.setFont(font_name, 8)
+    document.drawString(14 * mm, (PAGE_HEIGHT_MM - 28) * mm, "Перепишите каждое предложение своей обычной ручкой в поле под образцом.")
+    light = Color(0.72, 0.72, 0.72)
+    for index, sentence in enumerate(CONTROL_SENTENCES):
+        top = 48 + index * 88
+        document.setFillColor(black)
+        document.setFont(font_name, 10)
+        document.drawString(18 * mm, (PAGE_HEIGHT_MM - top) * mm, sentence)
+        document.setStrokeColor(light)
+        document.rect(18 * mm, (PAGE_HEIGHT_MM - top - 62) * mm, 174 * mm, 48 * mm, fill=0, stroke=1)
+        for offset in (30, 42):
+            document.line(22 * mm, (PAGE_HEIGHT_MM - top - offset) * mm, 188 * mm, (PAGE_HEIGHT_MM - top - offset) * mm)
+    document.showPage()
+    document.save()
+    return {"status": "OK", "templateVersion": TEMPLATE_VERSION, "reference": reference, "pageCount": total_pages}
+
+
+def _order_points(points: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if len(points) < 3:
+        return points
+    ordered = [points.pop(0)]
+    while points:
+        x, y = ordered[-1]
+        index = min(range(len(points)), key=lambda i: (points[i][0] - x) ** 2 + (points[i][1] - y) ** 2)
+        ordered.append(points.pop(index))
+    return ordered
+
+
+def _trace_skeleton(mask: Any, cv2: Any, np: Any, skeletonize: Any) -> list[dict[str, Any]]:
+    skeleton = skeletonize(mask > 0)
+    coordinates = [tuple(map(int, point)) for point in np.argwhere(skeleton)]
+    if len(coordinates) < 8:
+        return []
+    pixel_set = set(coordinates)
+
+    def neighbours(point: tuple[int, int]) -> list[tuple[int, int]]:
+        y, x = point
+        return [
+            (y + dy, x + dx)
+            for dy in (-1, 0, 1)
+            for dx in (-1, 0, 1)
+            if (dy or dx) and (y + dy, x + dx) in pixel_set
+        ]
+
+    nodes = {point for point in pixel_set if len(neighbours(point)) != 2}
+    if not nodes:
+        nodes.add(min(pixel_set))
+    visited: set[frozenset[tuple[int, int]]] = set()
+    paths: list[list[tuple[int, int]]] = []
+
+    def walk(start: tuple[int, int], following: tuple[int, int]) -> list[tuple[int, int]]:
+        path = [start, following]
+        previous, current = start, following
+        visited.add(frozenset((previous, current)))
+        while current not in nodes or current == start:
+            available = [candidate for candidate in neighbours(current) if candidate != previous and frozenset((current, candidate)) not in visited]
+            if not available:
+                break
+            next_point = available[0]
+            path.append(next_point)
+            visited.add(frozenset((current, next_point)))
+            previous, current = current, next_point
+            if current == start:
+                break
+        return path
+
+    for node in sorted(nodes):
+        for neighbour in neighbours(node):
+            edge = frozenset((node, neighbour))
+            if edge not in visited:
+                path = walk(node, neighbour)
+                if len(path) >= 4:
+                    paths.append(path)
+    for point in sorted(pixel_set):
+        for neighbour in neighbours(point):
+            edge = frozenset((point, neighbour))
+            if edge not in visited:
+                path = walk(point, neighbour)
+                if len(path) >= 4:
+                    paths.append(path)
+
+    strokes: list[dict[str, Any]] = []
+    height, width = mask.shape
+    for path in paths:
+        contour = np.array([[[x, y]] for y, x in path], dtype=np.int32)
+        simplified = cv2.approxPolyDP(contour, 1.2, False).reshape(-1, 2)
+        if len(simplified) < 2:
+            continue
+        points = [
+            {"x": round(float(x) / max(width - 1, 1) * UNITS_PER_EM, 3), "y": round(float(y) / max(height - 1, 1) * UNITS_PER_EM, 3)}
+            for x, y in simplified
+        ]
+        strokes.append({"points": points, "closed": path[0] == path[-1]})
+    return strokes
+
+
+def _find_markers(gray: Any, cv2: Any, np: Any) -> list[tuple[float, float]]:
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    _, binary = cv2.threshold(blurred, 70, 255, cv2.THRESH_BINARY_INV)
+    contours, _ = cv2.findContours(binary, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    height, width = gray.shape
+    candidates: list[tuple[float, float, float]] = []
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        x, y, w, h = cv2.boundingRect(contour)
+        if area < width * height * 0.00015 or area > width * height * 0.004:
+            continue
+        if min(w, h) <= 0 or max(w, h) / min(w, h) > 1.35:
+            continue
+        fill = area / (w * h)
+        if fill < 0.65:
+            continue
+        candidates.append((x + w / 2, y + h / 2, area))
+    corners = ((0.0, 0.0), (float(width), 0.0), (0.0, float(height)), (float(width), float(height)))
+    selected: list[tuple[float, float]] = []
+    for corner_x, corner_y in corners:
+        nearby = [candidate for candidate in candidates if abs(candidate[0] - corner_x) < width * 0.25 and abs(candidate[1] - corner_y) < height * 0.25]
+        if not nearby:
+            raise ProcessingError("MARKERS_NOT_FOUND", "Four page markers are required")
+        best = min(nearby, key=lambda item: (item[0] - corner_x) ** 2 + (item[1] - corner_y) ** 2)
+        selected.append((best[0], best[1]))
+    return selected
+
+
+def _align_page(gray: Any, cv2: Any, np: Any) -> Any:
+    markers = _find_markers(gray, cv2, np)
+    target_width = int(PAGE_WIDTH_MM / 25.4 * RENDER_DPI)
+    target_height = int(PAGE_HEIGHT_MM / 25.4 * RENDER_DPI)
+    margin_x = int((MARKER_MARGIN_MM + MARKER_SIZE_MM / 2) / PAGE_WIDTH_MM * target_width)
+    margin_y = int((MARKER_MARGIN_MM + MARKER_SIZE_MM / 2) / PAGE_HEIGHT_MM * target_height)
+    source = np.float32(markers)
+    target = np.float32(((margin_x, margin_y), (target_width - margin_x, margin_y), (margin_x, target_height - margin_y), (target_width - margin_x, target_height - margin_y)))
+    transform = cv2.getPerspectiveTransform(source, target)
+    return cv2.warpPerspective(gray, transform, (target_width, target_height), borderValue=255)
+
+
+def _decode_template_qr(gray: Any, detector: Any, cv2: Any) -> str:
+    height, width = gray.shape
+    top_right = gray[: int(height * 0.28), int(width * 0.68) :]
+    candidates = (gray, top_right)
+    for candidate in candidates:
+        decoded, _, _ = detector.detectAndDecode(candidate)
+        if decoded:
+            return decoded
+        normalized = cv2.normalize(candidate, None, 0, 255, cv2.NORM_MINMAX)
+        _, binary = cv2.threshold(
+            normalized, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU
+        )
+        decoded, _, _ = detector.detectAndDecode(binary)
+        if decoded:
+            return decoded
+    return ""
+
+
+def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any) -> tuple[dict[str, Any] | None, str | None]:
+    pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
+    pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
+    inset_x = 2.2
+    top_inset = 7.0
+    bottom_inset = 2.2
+    x1 = int((cell.x_mm + inset_x) * pixels_per_mm_x)
+    x2 = int((cell.x_mm + cell.width_mm - inset_x) * pixels_per_mm_x)
+    y1 = int((cell.y_mm + top_inset) * pixels_per_mm_y)
+    y2 = int((cell.y_mm + cell.height_mm - bottom_inset) * pixels_per_mm_y)
+    crop = aligned[y1:y2, x1:x2]
+    if crop.size == 0:
+        return None, "CELL_OUTSIDE_PAGE"
+    normalized = cv2.divide(crop, cv2.GaussianBlur(crop, (0, 0), 21), scale=255)
+    _, ink = cv2.threshold(normalized, 105, 255, cv2.THRESH_BINARY_INV)
+    ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(ink, 8)
+    minimum_area = max(12, int(crop.size * 0.00035))
+    clean = np.zeros_like(ink)
+    kept_components = 0
+    for label in range(1, count):
+        if stats[label, cv2.CC_STAT_AREA] >= minimum_area:
+            clean[labels == label] = 255
+            kept_components += 1
+    if kept_components > 8:
+        return None, "TOO_MANY_OBJECTS"
+    ink_pixels = int(np.count_nonzero(clean))
+    if ink_pixels < crop.size * 0.003:
+        return None, "EMPTY_CELL"
+    ys, xs = np.nonzero(clean)
+    if xs.size == 0:
+        return None, "EMPTY_CELL"
+    width_ratio = (xs.max() - xs.min() + 1) / crop.shape[1]
+    height_ratio = (ys.max() - ys.min() + 1) / crop.shape[0]
+    if width_ratio < 0.06 or height_ratio < 0.08:
+        return None, "GLYPH_TOO_SMALL"
+    if width_ratio > 0.98 or height_ratio > 0.98 or xs.min() == 0 or ys.min() == 0:
+        return None, "GLYPH_TOUCHES_BORDER"
+    strokes = _trace_skeleton(clean, cv2, np, skeletonize)
+    if not strokes:
+        return None, "VECTORIZATION_FAILED"
+    min_x = min(point["x"] for stroke in strokes for point in stroke["points"])
+    max_x = max(point["x"] for stroke in strokes for point in stroke["points"])
+    min_y = min(point["y"] for stroke in strokes for point in stroke["points"])
+    max_y = max(point["y"] for stroke in strokes for point in stroke["points"])
+    advance = min(1200.0, max(260.0, max_x - min_x + 120.0))
+    return {
+        "unicodeSequence": cell.character,
+        "advanceWidth": round(advance, 3),
+        "boundingBox": {"minX": round(min_x, 3), "minY": round(min_y, 3), "maxX": round(max_x, 3), "maxY": round(max_y, 3)},
+        "variants": [{"id": "default", "strokes": strokes}],
+    }, None
+
+
+def _preview(asset: dict[str, Any], output: Path, pil: Any) -> None:
+    Image, ImageDraw = pil
+    width, height = 1800, 1000
+    image = Image.new("RGB", (width, height), "white")
+    draw = ImageDraw.Draw(image)
+    glyphs = {glyph["unicodeSequence"]: glyph for glyph in asset["glyphs"]}
+    lines = CONTROL_SENTENCES + ("АБВГДЕЁ абвгдеёж Ңң Өө Үү 0123456789", ". , ! ? : ; — № + − = × ÷ % √ ≤ ≥ @ # & / \\ * _",)
+    cursor_y = 70
+    scale = 0.12
+    for line in lines:
+        cursor_x = 55.0
+        for character in line:
+            if character.isspace():
+                cursor_x += 55
+                continue
+            glyph = glyphs.get(character)
+            if glyph is None:
+                continue
+            for stroke in glyph["variants"][0]["strokes"]:
+                points = [(cursor_x + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
+                if len(points) >= 2:
+                    draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
+            cursor_x += glyph["advanceWidth"] * scale
+            if cursor_x > width - 140:
+                cursor_x = 55
+                cursor_y += 140
+        cursor_y += 155
+    output.parent.mkdir(parents=True, exist_ok=True)
+    image.save(output, "PNG", optimize=True)
+
+
+def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_preview: Path, output_report: Path) -> dict[str, Any]:
+    cv2, pdfium, np, pil, _, skeletonize = _dependencies()
+    if not input_pdf.is_file() or input_pdf.stat().st_size <= 0 or input_pdf.stat().st_size > MAX_INPUT_BYTES:
+        raise ProcessingError("INVALID_PDF_SIZE", "PDF size is outside the allowed range")
+    try:
+        document = pdfium.PdfDocument(str(input_pdf))
+    except Exception as error:
+        raise ProcessingError("INVALID_PDF", "PDF cannot be opened") from error
+    specifications = pages()
+    expected_pages = len(specifications) + 2
+    page_count = len(document)
+    if page_count != expected_pages or page_count > MAX_PAGES:
+        raise ProcessingError("PAGE_COUNT_MISMATCH", f"Expected {expected_pages} pages", {"expected": expected_pages, "actual": page_count})
+    glyphs: list[dict[str, Any]] = []
+    problems: list[dict[str, Any]] = []
+    qr_detector = cv2.QRCodeDetector()
+
+    def aligned_page(page_number: int) -> Any | None:
+        page = document[page_number - 1]
+        bitmap = page.render(scale=RENDER_DPI / 72.0, grayscale=True)
+        gray = np.asarray(bitmap.to_numpy())
+        if gray.ndim == 3:
+            gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+        expected_qr = f"HWSFF|{TEMPLATE_VERSION}|{reference}|{page_number}|{expected_pages}"
+        decoded = _decode_template_qr(gray, qr_detector, cv2)
+        if decoded != expected_qr:
+            problems.append({"page": page_number, "character": None, "code": "TEMPLATE_REFERENCE_MISMATCH"})
+            return None
+        try:
+            return _align_page(gray, cv2, np)
+        except ProcessingError as error:
+            problems.append({"page": page_number, "character": None, "code": error.code})
+            return None
+
+    aligned_page(1)
+    for page_index, specification in enumerate(specifications, start=1):
+        aligned = aligned_page(page_index + 1)
+        if aligned is None:
+            continue
+        for cell in specification.cells:
+            glyph, problem = _extract_glyph(aligned, cell, cv2, np, skeletonize)
+            if glyph is None:
+                problems.append({"page": page_index + 1, "character": cell.character, "code": problem})
+            else:
+                glyphs.append(glyph)
+    control_page = aligned_page(expected_pages)
+    if control_page is not None:
+        pixels_per_mm_x = control_page.shape[1] / PAGE_WIDTH_MM
+        pixels_per_mm_y = control_page.shape[0] / PAGE_HEIGHT_MM
+        for index in range(len(CONTROL_SENTENCES)):
+            top = 48 + index * 88
+            crop = control_page[
+                int((top + 15) * pixels_per_mm_y) : int((top + 60) * pixels_per_mm_y),
+                int(20 * pixels_per_mm_x) : int(190 * pixels_per_mm_x),
+            ]
+            normalized = cv2.divide(crop, cv2.GaussianBlur(crop, (0, 0), 21), scale=255)
+            _, ink = cv2.threshold(normalized, 105, 255, cv2.THRESH_BINARY_INV)
+            if int(np.count_nonzero(ink)) < crop.size * 0.002:
+                problems.append({"page": expected_pages, "character": None, "code": "CONTROL_TEXT_EMPTY"})
+    present = {glyph["unicodeSequence"] for glyph in glyphs}
+    missing = [character for character in all_characters() if character not in present]
+    report = {
+        "schemaVersion": 1,
+        "templateVersion": TEMPLATE_VERSION,
+        "reference": reference,
+        "pageCount": page_count,
+        "glyphCount": len(glyphs),
+        "requiredGlyphCount": len(all_characters()),
+        "missingGlyphs": missing,
+        "problems": problems,
+    }
+    output_report.parent.mkdir(parents=True, exist_ok=True)
+    output_report.write_text(json.dumps(report, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    if problems or missing:
+        return {"status": "NEEDS_CORRECTION", **report}
+    asset = {
+        "schemaVersion": 1,
+        "unitsPerEm": UNITS_PER_EM,
+        "ascent": 850,
+        "descent": 150,
+        "defaultAdvance": 650,
+        "glyphs": glyphs,
+    }
+    output_sff.parent.mkdir(parents=True, exist_ok=True)
+    output_sff.write_text(json.dumps(asset, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    _preview(asset, output_preview, pil)
+    return {"status": "WAITING_FOR_USER_APPROVAL", **report, "sffPath": str(output_sff), "previewPath": str(output_preview)}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("health")
+    template = subparsers.add_parser("generate-template")
+    template.add_argument("--reference", required=True)
+    template.add_argument("--output", type=Path, required=True)
+    process = subparsers.add_parser("process")
+    process.add_argument("--input", type=Path, required=True)
+    process.add_argument("--reference", required=True)
+    process.add_argument("--output-sff", type=Path, required=True)
+    process.add_argument("--output-preview", type=Path, required=True)
+    process.add_argument("--output-report", type=Path, required=True)
+    arguments = parser.parse_args()
+    try:
+        if arguments.command == "health":
+            _dependencies()
+            result = {"status": "OK", "templateVersion": TEMPLATE_VERSION, "characterCount": len(all_characters())}
+        elif arguments.command == "generate-template":
+            result = generate_template(arguments.reference, arguments.output)
+        else:
+            result = process_pdf(arguments.input, arguments.reference, arguments.output_sff, arguments.output_preview, arguments.output_report)
+        print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
+        return 0
+    except ProcessingError as error:
+        print(json.dumps({"status": "FAILED", "errorCode": error.code, "message": str(error), "details": error.details}, ensure_ascii=True, separators=(",", ":")))
+        return 2
+    except Exception as error:
+        print(json.dumps({"status": "FAILED", "errorCode": "UNEXPECTED_PROCESSING_ERROR", "message": type(error).__name__}, separators=(",", ":")))
+        return 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

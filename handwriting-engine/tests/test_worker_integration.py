@@ -1,0 +1,158 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+try:
+    import pypdfium2 as pdfium
+    from PIL import Image, ImageDraw
+
+    from template_spec import PAGE_HEIGHT_MM, PAGE_WIDTH_MM, pages
+    from worker import ProcessingError, generate_template, process_pdf
+
+    DEPENDENCIES_AVAILABLE = True
+except ImportError:
+    DEPENDENCIES_AVAILABLE = False
+
+
+@unittest.skipUnless(DEPENDENCIES_AVAILABLE, "handwriting engine dependencies are not installed")
+class WorkerIntegrationTest(unittest.TestCase):
+    def test_missing_pages_are_rejected_before_processing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template.pdf"
+            incomplete = root / "incomplete.pdf"
+            generate_template("TESTREFERENCE", template)
+            document = pdfium.PdfDocument(str(template))
+            first_page = document[0].render(scale=150 / 72).to_pil().convert("RGB")
+            first_page.save(incomplete, "PDF", resolution=150)
+            document.close()
+
+            with self.assertRaises(ProcessingError) as raised:
+                process_pdf(
+                    incomplete,
+                    "TESTREFERENCE",
+                    root / "font.sff.json",
+                    root / "preview.png",
+                    root / "report.json",
+                )
+
+            self.assertEqual("PAGE_COUNT_MISMATCH", raised.exception.code)
+
+    def test_foreign_template_reference_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template.pdf"
+            generate_template("FIRSTREFERENCE", template)
+
+            result = process_pdf(
+                template,
+                "OTHERREFERENCE",
+                root / "font.sff.json",
+                root / "preview.png",
+                root / "report.json",
+            )
+
+            self.assertEqual("NEEDS_CORRECTION", result["status"])
+            self.assertTrue(
+                any(
+                    problem["code"] == "TEMPLATE_REFERENCE_MISMATCH"
+                    for problem in result["problems"]
+                )
+            )
+
+    def test_blank_template_reports_real_empty_cells(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template.pdf"
+            generate_template("TESTREFERENCE", template)
+
+            result = process_pdf(
+                template,
+                "TESTREFERENCE",
+                root / "font.sff.json",
+                root / "preview.png",
+                root / "report.json",
+            )
+
+            self.assertEqual("NEEDS_CORRECTION", result["status"])
+            self.assertEqual(0, result["glyphCount"])
+            self.assertTrue(
+                any(problem["code"] == "EMPTY_CELL" for problem in result["problems"])
+            )
+
+    def test_synthetic_pen_strokes_produce_valid_sff_and_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template.pdf"
+            submission = root / "submission.pdf"
+            generate_template("TESTREFERENCE", template)
+            document = pdfium.PdfDocument(str(template))
+            rendered: list[Image.Image] = []
+            for page_index in range(len(document)):
+                bitmap = document[page_index].render(scale=300 / 72)
+                image = bitmap.to_pil().convert("RGB")
+                if page_index > 0:
+                    draw = ImageDraw.Draw(image)
+                    scale_x = image.width / PAGE_WIDTH_MM
+                    scale_y = image.height / PAGE_HEIGHT_MM
+                    page_specifications = pages()
+                    if page_index <= len(page_specifications):
+                        page_cells = page_specifications[page_index - 1].cells
+                    else:
+                        page_cells = ()
+                    for cell in page_cells:
+                        points = (
+                            ((cell.x_mm + 7) * scale_x, (cell.y_mm + 12) * scale_y),
+                            ((cell.x_mm + 16) * scale_x, (cell.y_mm + 27) * scale_y),
+                            ((cell.x_mm + 27) * scale_x, (cell.y_mm + 12) * scale_y),
+                        )
+                        draw.line(points, fill="black", width=5, joint="curve")
+                    if page_index == len(page_specifications) + 1:
+                        for index in range(2):
+                            top = 48 + index * 88
+                            draw.line(
+                                (
+                                    (24 * scale_x, (top + 28) * scale_y),
+                                    (180 * scale_x, (top + 42) * scale_y),
+                                ),
+                                fill="black",
+                                width=5,
+                            )
+                rendered.append(
+                    image.rotate(
+                        0.8,
+                        resample=Image.Resampling.BICUBIC,
+                        fillcolor="white",
+                    )
+                )
+            document.close()
+            rendered[0].save(
+                submission,
+                "PDF",
+                save_all=True,
+                append_images=rendered[1:],
+                resolution=300,
+            )
+
+            result = process_pdf(
+                submission,
+                "TESTREFERENCE",
+                root / "font.sff.json",
+                root / "preview.png",
+                root / "report.json",
+            )
+
+            self.assertEqual(
+                "WAITING_FOR_USER_APPROVAL",
+                result["status"],
+                result.get("problems", [])[:10],
+            )
+            self.assertTrue((root / "font.sff.json").is_file())
+            self.assertTrue((root / "preview.png").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

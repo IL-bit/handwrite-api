@@ -21,6 +21,7 @@ import { ProductionModule } from './modules/production/production.module.js';
 import { ArchiveModule } from './modules/archive/archive.module.js';
 import { DeliveryModule } from './modules/delivery/delivery.module.js';
 import { PlotterGatewayModule } from './modules/plotter-gateway/plotter-gateway.module.js';
+import { HandwritingModule } from './modules/handwriting/handwriting.module.js';
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -71,6 +72,7 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
     ArchiveModule,
     DeliveryModule,
     PlotterGatewayModule,
+    HandwritingModule,
   ],
   providers: [
     {

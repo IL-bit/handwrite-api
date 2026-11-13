@@ -4,6 +4,12 @@
 
 ## Навигация
 
+- [Handwriting Engine: архитектура](handwriting/ARCHITECTURE.md)
+- [Handwriting Engine: PDF-шаблон](handwriting/TEMPLATE_SPECIFICATION.md)
+- [Handwriting Engine: обработка изображений](handwriting/IMAGE_PROCESSING.md)
+- [Handwriting Engine: Stroke Font Format](handwriting/STROKE_FONT_FORMAT.md)
+- [Handwriting Engine: контракты](handwriting/API_CONTRACTS.md)
+- [Handwriting Engine: Railway](handwriting/DEPLOYMENT.md)
 - [Обзор архитектуры](architecture/overview.md)
 - [Границы модулей](architecture/modules.md)
 - [Предварительная модель данных](architecture/database.md)

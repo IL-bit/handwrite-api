@@ -4,10 +4,14 @@ import type {
 } from '../compilation.types.js';
 
 export const SUPPORTED_HANDWRITING_CHARACTERS =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' +
   'АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ' +
   'абвгдеёжзийклмнопрстуфхцчшщъыьэюя' +
-  '0123456789.,:;!?-()[]«»"\'/%+=';
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' +
+  'ҢңӨөҮү' +
+  '0123456789' +
+  '.,!?:;-—()[]«»"\'№' +
+  '+−=×÷%√<>≤≥' +
+  '@#&/\\*_';
 
 function glyphFor(character: string, styleOffset = 0): HandwritingGlyph {
   const code = character.codePointAt(0) ?? 0;

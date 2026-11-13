@@ -39,7 +39,7 @@ import { DocumentProcessingService } from '../document-processing/document-proce
 import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
 import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
 import { CatalogQueryService } from '../catalog/catalog-query.service.js';
-import { CustomHandwritingService } from '../catalog/custom-handwriting.service.js';
+import { AutomatedHandwritingService } from '../handwriting/automated-handwriting.service.js';
 import { CatalogReadinessService } from '../catalog/catalog-readiness.service.js';
 import {
   CatalogPricingAdminService,
@@ -377,7 +377,7 @@ export class BotService {
     @Optional() private readonly payments?: PaymentsService,
     @Optional() private readonly paymentReview?: PaymentReviewService,
     @Optional()
-    private readonly customHandwriting?: CustomHandwritingService,
+    private readonly customHandwriting?: AutomatedHandwritingService,
     @Optional() private readonly catalogReadiness?: CatalogReadinessService,
     @Optional()
     private readonly catalogPricingAdmin?: CatalogPricingAdminService,
@@ -1107,7 +1107,7 @@ export class BotService {
             )
             .join('\n'),
       '',
-      '<i>Свой шрифт можно выбрать после отправки PDF. Производство подождёт его ручной подготовки и проверки.</i>',
+      '<i>После загрузки PDF бот автоматически проверит образцы, построит траектории и покажет результат перед активацией.</i>',
     ];
     return this.screen(
       update,
@@ -1172,12 +1172,12 @@ export class BotService {
     return {
       ...this.screen(
         update,
-        `<b>📄 PDF-шаблон ${escapeHtml(template.version)}</b>\n\nРаспечатай его без масштабирования, заполни все клетки одной тёмной ручкой и отсканируй страницы целиком. Затем отправь один читаемый PDF.\n\nКонтрольная сумма: <code>${template.checksum.slice(0, 16)}</code>…\n\n<i>После загрузки оператор подготовит и проверит шрифт. До завершения проверки производство будет приостановлено.</i>`,
+        `<b>📄 PDF-шаблон ${escapeHtml(template.version)}</b>\n\nРаспечатай его без масштабирования, заполни все клетки одной тёмной ручкой и отсканируй страницы целиком. Затем отправь один читаемый PDF.\n\nКонтрольная сумма: <code>${template.checksum.slice(0, 16)}</code>…\n\n<i>После загрузки бот автоматически проверит страницы и построит stroke-font. До твоего подтверждения производство будет приостановлено.</i>`,
         navigationKeyboard([], BOT_CALLBACKS.MY_HANDWRITINGS),
       ),
       document: {
         body: template.body,
-        filename: 'handwriting-template-hw-font-v2.pdf',
+        filename: 'handwriting-template-sff-v3-1.pdf',
       },
     };
   }
@@ -1199,66 +1199,101 @@ export class BotService {
     const explanation =
       preparationStatus === HandwritingPreparationStatus.NEEDS_SAMPLES
         ? 'Нужен новый читаемый PDF. Открой шаблон, исправь указанные элементы и отправь его повторно.'
-        : preparationStatus ===
-            HandwritingPreparationStatus.AWAITING_OPERATOR_TTF
-          ? 'PDF принят. Оператор готовит TTF в утверждённом инструменте.'
+        : preparationStatus === HandwritingPreparationStatus.PENDING ||
+            preparationStatus === HandwritingPreparationStatus.PROCESSING
+          ? 'PDF обрабатывается: бот проверяет страницы, выделяет штрихи и строит траектории.'
           : preparationStatus ===
-              HandwritingPreparationStatus.AWAITING_OPERATOR_REVIEW
-            ? 'TTF загружен. Оператор проверяет траектории и тестовый образец.'
-            : preparationStatus === HandwritingPreparationStatus.FAILED
-              ? 'Подготовка не завершилась. Можно безопасно отправить образцы повторно.'
-              : profile.status === HandwritingProfileStatus.ACTIVE
-                ? 'Шрифт готов. Он появится в заказе, когда для custom-шрифтов опубликована цена.'
-                : '<i>Заказ можно оформить после отправки PDF, но производство начнётся только после проверки шрифта.</i>';
+              HandwritingPreparationStatus.AWAITING_CONFIRMATION
+            ? 'Предварительный результат готов. Посмотри изображение и подтверди его либо отправь образцы повторно.'
+            : preparationStatus ===
+                HandwritingPreparationStatus.AWAITING_OPERATOR_TTF
+              ? 'PDF принят. Оператор готовит TTF в утверждённом инструменте.'
+              : preparationStatus ===
+                  HandwritingPreparationStatus.AWAITING_OPERATOR_REVIEW
+                ? 'TTF загружен. Оператор проверяет траектории и тестовый образец.'
+                : preparationStatus === HandwritingPreparationStatus.FAILED
+                  ? 'Подготовка не завершилась. Можно безопасно отправить образцы повторно.'
+                  : profile.status === HandwritingProfileStatus.ACTIVE
+                    ? 'Шрифт готов. Он появится в заказе, когда для custom-шрифтов опубликована цена.'
+                    : '<i>Заказ можно оформить после отправки PDF, но производство начнётся только после подтверждения шрифта.</i>';
 
-    return this.screen(
-      update,
-      [
-        `<b>✍️ ${escapeHtml(profile.name)}</b>`,
-        '',
-        `Статус: ${status}`,
-        explanation,
-      ].join('\n'),
-      navigationKeyboard(
+    const preview =
+      preparationStatus === HandwritingPreparationStatus.AWAITING_CONFIRMATION
+        ? await this.customHandwriting.previewForUser(user, profileId)
+        : null;
+
+    return {
+      ...this.screen(
+        update,
         [
-          ...((
-            [
-              HandwritingPreparationStatus.AWAITING_UPLOAD,
-              HandwritingPreparationStatus.NEEDS_SAMPLES,
-              HandwritingPreparationStatus.FAILED,
-            ] as HandwritingPreparationStatus[]
-          ).includes(
-            preparationStatus ?? HandwritingPreparationStatus.AWAITING_UPLOAD,
-          )
-            ? [
-                [
-                  {
-                    text: '📎 Загрузить образцы',
-                    callback_data: `handwriting:retry:${profile.id}`,
-                  },
-                ],
-              ]
-            : []),
+          `<b>✍️ ${escapeHtml(profile.name)}</b>`,
+          '',
+          `Статус: ${status}`,
+          explanation,
+        ].join('\n'),
+        navigationKeyboard(
           [
-            {
-              text: '✏️ Переименовать',
-              callback_data: `handwriting:rename:${profile.id}`,
-            },
+            ...(preparationStatus ===
+            HandwritingPreparationStatus.AWAITING_CONFIRMATION
+              ? [
+                  [
+                    {
+                      text: '✅ Подтвердить шрифт',
+                      callback_data: `handwriting:confirm:${profile.id}`,
+                    },
+                  ],
+                  [
+                    {
+                      text: '🔄 Пересоздать',
+                      callback_data: `handwriting:retry:${profile.id}`,
+                    },
+                    {
+                      text: '👨‍💻 Отправить на проверку',
+                      callback_data: BOT_CALLBACKS.SUPPORT,
+                    },
+                  ],
+                ]
+              : []),
+            ...((
+              [
+                HandwritingPreparationStatus.AWAITING_UPLOAD,
+                HandwritingPreparationStatus.NEEDS_SAMPLES,
+                HandwritingPreparationStatus.FAILED,
+              ] as HandwritingPreparationStatus[]
+            ).includes(
+              preparationStatus ?? HandwritingPreparationStatus.AWAITING_UPLOAD,
+            )
+              ? [
+                  [
+                    {
+                      text: '📎 Загрузить образцы',
+                      callback_data: `handwriting:retry:${profile.id}`,
+                    },
+                  ],
+                ]
+              : []),
+            [
+              {
+                text: '✏️ Переименовать',
+                callback_data: `handwriting:rename:${profile.id}`,
+              },
+            ],
+            ...(profile.status === HandwritingProfileStatus.ACTIVE
+              ? [
+                  [
+                    {
+                      text: '⏸ Отключить',
+                      callback_data: `handwriting:disable:${profile.id}`,
+                    },
+                  ],
+                ]
+              : []),
           ],
-          ...(profile.status === HandwritingProfileStatus.ACTIVE
-            ? [
-                [
-                  {
-                    text: '⏸ Отключить',
-                    callback_data: `handwriting:disable:${profile.id}`,
-                  },
-                ],
-              ]
-            : []),
-        ],
-        BOT_CALLBACKS.MY_HANDWRITINGS,
+          BOT_CALLBACKS.MY_HANDWRITINGS,
+        ),
       ),
-    );
+      ...(preview === null ? {} : { document: preview }),
+    };
   }
 
   private async confirmCustomHandwriting(
@@ -1269,10 +1304,11 @@ export class BotService {
     if (this.customHandwriting === undefined) {
       return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
     }
-    await this.customHandwriting.getOwn(user, profileId);
-    return this.acknowledge(
+    await this.customHandwriting.confirm(user, profileId);
+    return this.screen(
       update,
-      'Шрифт активирует оператор после технической проверки.',
+      '<b>✅ Шрифт подтверждён</b>\n\nОн активирован и доступен только тебе. Ожидавшие его заказы разблокированы, но производство не запускается автоматически.',
+      navigationKeyboard([], BOT_CALLBACKS.MY_HANDWRITINGS),
     );
   }
 

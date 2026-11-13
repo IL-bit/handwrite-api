@@ -17,6 +17,7 @@ import { DeliveryModule } from '../delivery/delivery.module.js';
 import { InvoicesModule } from '../invoices/invoices.module.js';
 import { PaymentsModule } from '../payments/payments.module.js';
 import { SupportService } from './support.service.js';
+import { HandwritingModule } from '../handwriting/handwriting.module.js';
 
 @Module({
   imports: [
@@ -32,6 +33,7 @@ import { SupportService } from './support.service.js';
     DeliveryModule,
     InvoicesModule,
     PaymentsModule,
+    HandwritingModule,
   ],
   controllers: [BotController],
   providers: [

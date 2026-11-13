@@ -33,6 +33,10 @@ function handwritingProblemLabel(code: string): string {
     VECTORIZATION_FAILED: 'не удалось выделить непрерывные штрихи',
     MARKERS_NOT_FOUND: 'не видны четыре контрольные метки',
     CELL_OUTSIDE_PAGE: 'страница обрезана или сильно искажена',
+    TEMPLATE_REFERENCE_MISMATCH:
+      'страница относится к другому шаблону или стоит не на своём месте',
+    CONTROL_TEXT_EMPTY: 'не заполнено контрольное предложение',
+    TOO_MANY_OBJECTS: 'в ячейке слишком много посторонних штрихов',
   };
   return labels[code] ?? 'символ не прошёл проверку качества';
 }

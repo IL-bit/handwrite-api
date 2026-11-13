@@ -29,6 +29,7 @@ describe('CompilationApplicationService', () => {
         ),
       } as never,
       {} as never,
+      {} as never,
     );
 
     await expect(
@@ -83,6 +84,15 @@ describe('CompilationApplicationService', () => {
         ),
       } as never,
       {} as never,
+      {
+        getActive: jest.fn().mockResolvedValue({
+          id: 'asset-id',
+          profileId: 'foreign-custom-id',
+          version: 1,
+          checksum: 'checksum',
+          asset: {},
+        }),
+      } as never,
     );
     const admin = {
       id: 'admin-id',

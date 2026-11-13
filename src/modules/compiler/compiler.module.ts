@@ -11,9 +11,15 @@ import { SvgPreviewGenerator } from './preview/svg-preview.generator.js';
 import { PathOptimizer } from './toolpath/path-optimizer.js';
 import { ToolpathGenerator } from './toolpath/toolpath-generator.js';
 import { CompilerResourcesService } from './compiler-resources.service.js';
+import { HandwritingModule } from '../handwriting/handwriting.module.js';
 
 @Module({
-  imports: [DatabaseModule, StorageModule, DocumentProcessingModule],
+  imports: [
+    DatabaseModule,
+    StorageModule,
+    DocumentProcessingModule,
+    HandwritingModule,
+  ],
   providers: [
     CompilationApplicationService,
     CompilationWorkerService,

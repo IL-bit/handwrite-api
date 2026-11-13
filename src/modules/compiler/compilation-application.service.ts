@@ -10,7 +10,6 @@ import {
   CompilationStatus,
   CompilerConfigurationStatus,
   DocumentAnalysisStatus,
-  HandwritingAssetStatus,
   HandwritingPreparationStatus,
   HandwritingProfileStatus,
   HandwritingProfileType,
@@ -30,8 +29,8 @@ import {
   sha256,
   stableJson,
 } from './compiler-configuration.js';
-import { parseHandwritingAsset } from './handwriting/handwriting-engine.js';
 import type { CompilationInput, ContentCategory } from './compilation.types.js';
+import { HandwritingFontProvider } from '../handwriting/handwriting-font.provider.js';
 
 function isUniqueConstraintError(error: unknown): boolean {
   return (
@@ -66,6 +65,7 @@ export class CompilationApplicationService {
   constructor(
     private readonly prisma: PrismaService,
     @Inject(STORAGE_PORT) private readonly storage: StoragePort,
+    private readonly handwritingFonts: HandwritingFontProvider,
   ) {}
 
   async startCompilation(admin: User, orderId: string, idempotencyKey: string) {
@@ -143,7 +143,7 @@ export class CompilationApplicationService {
             'Completed document analysis is required',
           );
         }
-        const [profile, assetRecord, configurationRecord, selections] =
+        const [profile, handwritingFont, configurationRecord, selections] =
           await Promise.all([
             transaction.handwritingProfile.findFirst({
               where: {
@@ -164,13 +164,10 @@ export class CompilationApplicationService {
                 ],
               },
             }),
-            transaction.handwritingAsset.findFirst({
-              where: {
-                profileId: order.handwritingProfileId,
-                status: HandwritingAssetStatus.ACTIVE,
-              },
-              orderBy: { version: 'desc' },
-            }),
+            this.handwritingFonts.getActive(
+              order.handwritingProfileId,
+              transaction,
+            ),
             transaction.compilerConfigurationVersion.findFirst({
               where: { status: CompilerConfigurationStatus.ACTIVE },
               orderBy: { version: 'desc' },
@@ -182,16 +179,10 @@ export class CompilationApplicationService {
         if (profile === null) {
           throw new ConflictException('Handwriting profile is unavailable');
         }
-        if (assetRecord === null)
-          throw new ConflictException('Active handwriting asset is required');
         if (configurationRecord === null) {
           throw new ConflictException(
             'Active compiler configuration is required',
           );
-        }
-        const asset = parseHandwritingAsset(assetRecord.data);
-        if (sha256(stableJson(asset)) !== assetRecord.sha256) {
-          throw new ConflictException('Handwriting asset checksum mismatch');
         }
         const configuration = parseCompilerConfiguration(
           configurationRecord.configuration,
@@ -246,9 +237,9 @@ export class CompilationApplicationService {
           contentCategories,
           handwritingProfileId: order.handwritingProfileId,
           handwritingAsset: {
-            id: assetRecord.id,
-            version: assetRecord.version,
-            sha256: assetRecord.sha256,
+            id: handwritingFont.id,
+            version: handwritingFont.version,
+            sha256: handwritingFont.checksum,
           },
           toolsByCategory,
           density: { glyphHeightMm: 5, letterSpacingMm: 0.6 },
@@ -266,7 +257,7 @@ export class CompilationApplicationService {
             sourceFileId: source.id,
             documentAnalysisId: analysis.id,
             handwritingProfileId: order.handwritingProfileId,
-            handwritingAssetId: assetRecord.id,
+            handwritingAssetId: handwritingFont.id,
             compilerConfigurationId: configurationRecord.id,
             requestedByUserId: admin.id,
             inputSnapshot: input as unknown as Prisma.InputJsonValue,
