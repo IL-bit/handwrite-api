@@ -1,6 +1,5 @@
 import { randomInt, randomUUID } from 'node:crypto';
-import type { INestApplication } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { Test, type TestingModule } from '@nestjs/testing';
 import { AppModule } from '../src/app.module.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import {
@@ -17,7 +16,7 @@ import {
 import { PaymentReviewService } from '../src/modules/payments/payment-review.service.js';
 
 describe('payments (integration)', () => {
-  let application: INestApplication;
+  let module: TestingModule;
   let prisma: PrismaService;
   let review: PaymentReviewService;
   const telegramBase = BigInt(2_000_000_000 + randomInt(1, 10_000_000));
@@ -26,13 +25,11 @@ describe('payments (integration)', () => {
   const createdAttemptIds: string[] = [];
 
   beforeAll(async () => {
-    const module = await Test.createTestingModule({
+    module = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
-    application = module.createNestApplication();
-    await application.init();
-    prisma = application.get(PrismaService);
-    review = application.get(PaymentReviewService);
+    prisma = module.get(PrismaService);
+    review = module.get(PaymentReviewService);
   });
 
   afterAll(async () => {
@@ -72,7 +69,7 @@ describe('payments (integration)', () => {
       where: { id: { in: createdOrderIds } },
     });
     await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
-    await application.close();
+    await module.close();
   });
 
   it('confirms one attempt exactly once under concurrent review', async () => {

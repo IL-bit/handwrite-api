@@ -8,7 +8,7 @@
 
 ## События
 
-Имена отражают уже произошедший факт: `order.created.v1`, `document.analysis-completed.v1`, `invoice.issued.v1`, `payment.confirmed.v1`, `compilation.completed.v1`, `production.completed.v1`, `delivery.confirmed.v1`, `archive.downloaded.v1`.
+Имена отражают уже произошедший факт. В текущем runtime durable outbox используется только там, где есть конкретный consumer: `payment.confirmed.v1`, `order.production-hold-released.v1`, `delivery.notebook-intake-required.v1`, `delivery.ready.v1`, `delivery.notification-requested.v1`, `invoice.expired.v1` и `delivery.confirmed.v1`.
 
 Контракт содержит `eventId`, `type`, `version`, `occurredAt`, `aggregateId`, `correlationId`, `causationId` и минимальный payload. Персональные данные, содержимое документов и секреты в payload не помещаются.
 
@@ -35,19 +35,19 @@ Worker выбирает задания через PostgreSQL locking (`FOR UPDAT
 
 ## Платежи этапа 5
 
-Выпуск создаёт `EXPIRE_INVOICE`, `SEND_INVOICE_MESSAGE` и `invoice.issued.v1`. Submission создаёт notification job и `payment.submitted.v1`; review создаёт result notification и `payment.confirmed.v1` либо `payment.rejected.v1`. Payload содержит только внутренние ID, method/status и timestamps — без реквизитов, TXID и receipt content. Реализованный worker забирает только expiry jobs с lease/retry; Telegram dispatcher остаётся следующим transport integration step.
+Выпуск создаёт `EXPIRE_INVOICE`; реквизиты показываются клиенту синхронно в защищённом checkout flow. Submission создаёт `SEND_PAYMENT_REVIEW_NOTIFICATION`; review создаёт result notification и только при подтверждении — `payment.confirmed.v1` для production consumer. Отклонение не создаёт outbox без consumer. Payload не содержит реквизитов, TXID и receipt content.
 
 ## Компиляция этапа 6
 
-`CompilationJob` создаётся в одной транзакции с `Compilation(QUEUED)` и audit event. Worker использует lease, attempts и heartbeat; late completion проверяет `RUNNING` status перед публикацией. После commit результата создаётся `compilation.completed.v1` с внутренними compilation/order IDs и временем. Текст документа, geometry, storage keys и signed URL в outbox отсутствуют.
+`CompilationJob` создаётся в одной транзакции с `Compilation(QUEUED)` и audit event. Worker использует lease, attempts и heartbeat; late completion проверяет `RUNNING` status перед публикацией. Результат остаётся в агрегате и job; отдельный outbox без consumer не создаётся.
 
 ## Производство этапа 7
 
-Production worker обрабатывает только `payment.confirmed.v1`. Если заказ уже полностью `PAID` и hold снят, создаётся ровно один job с key `initial:{orderId}` и заказ переходит в `QUEUED`; событие частичной оплаты помечается обработанным без запуска производства. `PRODUCTION_NC_READY` фиксирует profile/manifest checksums. Завершение всех ручных операций атомарно создаёт `production.completed.v1` и переводит агрегат в `READY` только при отсутствии других mandatory jobs.
+Production worker обрабатывает `payment.confirmed.v1` и `order.production-hold-released.v1`. Если заказ уже полностью `PAID` и hold снят, создаётся ровно один job с key `initial:{orderId}` и заказ переходит в `QUEUED`; событие частичной оплаты помечается обработанным без запуска производства. `PRODUCTION_NC_READY` фиксирует profile/manifest checksums. Завершение всех обязательных операций переводит агрегат в `READY` и создаёт `delivery.ready.v1`; отдельное production-событие без consumer не создаётся.
 
 ## Архив и выдача этапа 8
 
-`production.completed.v1` идемпотентно создаёт final archive/version и generation job по snapshot. Первое явное подтверждение полностью переданного admin stream создаёт delete job на фиксированные 48 часов; повторные confirmations не сдвигают срок. Generation/delete jobs используют условные состояния, version lock, attempts/backoff и точный object key.
+`delivery.confirmed.v1` после перехода заказа в `COMPLETED` идемпотентно создаёт final archive/version и generation job по snapshot. Snapshot явно содержит `orderStatus=COMPLETED` и финальную `orderVersion`. Первое явное подтверждение полностью переданного admin stream создаёт delete job на фиксированные 48 часов; повторные confirmations не сдвигают срок. Generation/delete jobs используют условные состояния, version lock, attempts/backoff и точный object key.
 
 `delivery.ready.v1` создаётся только при переходе всего заказа в `READY`; consumer создаёт `FINAL_DELIVERY`. Для `CLIENT_NOTEBOOK` отдельное `delivery.notebook-intake-required.v1` создаётся вместе с initial production job. Proposal send/expiry/reminder/confirmation-request представлены versioned durable jobs; notification failure не меняет бизнес-состояние. Завершение создаёт один `delivery.confirmed.v1` и `ORDER_COMPLETED`.
 

@@ -66,7 +66,7 @@ export class ArchiveApplicationService {
       take: 50,
       select: {
         id: true,
-        order: { select: { publicId: true } },
+        order: { select: { id: true, publicId: true } },
         version: true,
         status: true,
         sha256: true,
@@ -405,7 +405,7 @@ export class ArchiveApplicationService {
     const compilation = order?.compilations[0];
     if (
       order === null ||
-      order.status !== OrderStatus.READY ||
+      order.status !== OrderStatus.COMPLETED ||
       source === undefined ||
       compilation === undefined ||
       compilation.sourceFileId !== source.id ||
@@ -417,7 +417,7 @@ export class ArchiveApplicationService {
       !order.invoices.some((invoice) => invoice.status === 'PAID')
     ) {
       throw new ConflictException(
-        'Ready and fully paid production is required',
+        'Completed and fully paid production is required',
       );
     }
     const root = `ORDER-${order.publicId}`;
@@ -490,6 +490,7 @@ export class ArchiveApplicationService {
       orderId: order.id,
       orderPublicId: order.publicId,
       orderVersion: order.version,
+      orderStatus: 'COMPLETED',
       compilationId: compilation.id,
       compilerVersion: compilation.compilerVersion,
       productionJobIds: order.productionJobs.map((job) => job.id),

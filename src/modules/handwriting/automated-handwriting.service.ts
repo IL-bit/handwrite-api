@@ -330,6 +330,18 @@ export class AutomatedHandwritingService
 
   async processNext(): Promise<void> {
     const staleBefore = new Date(Date.now() - 15 * 60 * 1_000);
+    await this.prisma.handwritingPreparation.updateMany({
+      where: {
+        status: HandwritingPreparationStatus.PROCESSING,
+        attempts: { gte: 5 },
+        lockedAt: { lt: staleBefore },
+      },
+      data: {
+        status: HandwritingPreparationStatus.FAILED,
+        lockedAt: null,
+        errorCode: 'HANDWRITING_JOB_LEASE_EXHAUSTED',
+      },
+    });
     const job = await this.prisma.handwritingPreparation.findFirst({
       where: {
         attempts: { lt: 5 },

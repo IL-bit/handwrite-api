@@ -34,6 +34,19 @@ describe('validateEnvironment', () => {
       PAYMENT_CARD_NUMBER: undefined,
       PAYMENT_CARD_RECIPIENT: undefined,
       USDT_TRC20_WALLET: undefined,
+      CATALOG_INITIAL_TOOL_CODE: undefined,
+      CATALOG_INITIAL_TOOL_DISPLAY_NAME: undefined,
+      CATALOG_INITIAL_TOOL_TYPE: undefined,
+      CATALOG_INITIAL_TOOL_COLOR: undefined,
+      CATALOG_INITIAL_TOOL_VARIANT: undefined,
+      CATALOG_INITIAL_TOOL_MAIN_TEXT_PRICE_KGS: undefined,
+      CATALOG_INITIAL_TOOL_HEADINGS_PRICE_KGS: undefined,
+      CATALOG_INITIAL_TOOL_LABELS_PRICE_KGS: undefined,
+      CATALOG_INITIAL_TOOL_EMPHASIS_PRICE_KGS: undefined,
+      CATALOG_INITIAL_TOOL_DRAWINGS_PRICE_KGS: undefined,
+      CATALOG_INITIAL_MEDIA_CODE: undefined,
+      CATALOG_INITIAL_MEDIA_DISPLAY_NAME: undefined,
+      CATALOG_INITIAL_MEDIA_PRICE_KGS: undefined,
       INVOICE_PAYMENT_WINDOW_SECONDS: 600,
       PAYMENT_RECEIPT_MAX_SIZE_BYTES: 0,
       PAYMENT_RECEIPT_RETENTION_DAYS: undefined,
@@ -218,6 +231,15 @@ describe('validateEnvironment', () => {
         USDT_TRC20_WALLET: 'invalid',
       }),
     ).toThrow('USDT_TRC20_WALLET has an invalid format');
+  });
+
+  it('rejects an unsupported initial catalog tool type', () => {
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        CATALOG_INITIAL_TOOL_TYPE: 'BRUSH',
+      }),
+    ).toThrow('CATALOG_INITIAL_TOOL_TYPE must be PEN or PENCIL');
   });
 
   it('keeps archive confirmation and 48-hour retention fail-closed', () => {

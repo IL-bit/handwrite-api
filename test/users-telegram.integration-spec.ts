@@ -1,7 +1,7 @@
 import { randomInt } from 'node:crypto';
-import type { INestApplication } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { Test, type TestingModule } from '@nestjs/testing';
 import { ConfigModule } from '@nestjs/config';
+import { LoggerModule } from 'nestjs-pino';
 import { UserRole } from '../src/generated/prisma/enums.js';
 import { BotModule } from '../src/modules/bot/bot.module.js';
 import { BotService } from '../src/modules/bot/bot.service.js';
@@ -11,7 +11,7 @@ import { validateEnvironment } from '../src/config/env.validation.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 
 describe('Users and Telegram integration', () => {
-  let application: INestApplication;
+  let module: TestingModule;
   let prisma: PrismaService;
   let users: UsersService;
   let bot: BotService;
@@ -20,22 +20,21 @@ describe('Users and Telegram integration', () => {
   const updateId = 1_000_000_000 + randomInt(1, 100_000_000);
 
   beforeAll(async () => {
-    const module = await Test.createTestingModule({
+    module = await Test.createTestingModule({
       imports: [
         ConfigModule.forRoot({
           isGlobal: true,
           validate: validateEnvironment,
         }),
+        LoggerModule.forRoot({ pinoHttp: { level: 'silent' } }),
         UsersModule,
         BotModule,
       ],
     }).compile();
 
-    application = module.createNestApplication();
-    await application.init();
-    prisma = application.get(PrismaService);
-    users = application.get(UsersService);
-    bot = application.get(BotService);
+    prisma = module.get(PrismaService);
+    users = module.get(UsersService);
+    bot = module.get(BotService);
   });
 
   afterAll(async () => {
@@ -45,7 +44,7 @@ describe('Users and Telegram integration', () => {
     await prisma.user.deleteMany({
       where: { telegramId: { in: [clientTelegramId, adminTelegramId] } },
     });
-    await application.close();
+    await module.close();
   });
 
   it('upserts one user and updates mutable profile fields', async () => {

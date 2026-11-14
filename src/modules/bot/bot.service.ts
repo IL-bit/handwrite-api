@@ -386,8 +386,9 @@ export class BotService {
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
     this.bankPaymentConfigured =
       config?.get('PAYMENT_CARD_NUMBER', { infer: true }) !== undefined;
-    this.usdtPaymentConfigured =
-      config?.get('USDT_TRC20_WALLET', { infer: true }) !== undefined;
+    // Wallet presence alone is not a settlement capability. The registered
+    // rate and evidence policies are intentionally disabled until approved.
+    this.usdtPaymentConfigured = false;
   }
 
   private readonly documentMaxSize: number;
@@ -605,6 +606,9 @@ export class BotService {
       update.action.kind === 'callback' ? update.action.data : '';
     const persistentEventCallback =
       callback.startsWith('delivery:') ||
+      callback.startsWith('d:') ||
+      callback.startsWith('a:') ||
+      callback.startsWith('r:') ||
       callback.startsWith('event:') ||
       callback.startsWith('admin:pay:');
     let staleScreen = false;
@@ -740,6 +744,59 @@ export class BotService {
         ...this.screen(update, BOT_MESSAGES.START, createMainMenu(user.role)),
         presentation: 'new-screen',
       };
+    }
+    const adminDeliveryAction =
+      /^d:(p|i|ic|h|hc):([a-z0-9-]{1,40})(?::(\d{1,10}))?$/u.exec(callback);
+    if (adminDeliveryAction !== null) {
+      if (!(await this.adminGuard.canActivate(user.telegramId))) {
+        return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+      }
+      return this.handleAdminDeliveryAction(
+        update,
+        user,
+        (
+          {
+            p: 'proposal',
+            i: 'intake',
+            ic: 'intake-confirm',
+            h: 'handover',
+            hc: 'handover-confirm',
+          } as const
+        )[adminDeliveryAction[1] as 'p' | 'i' | 'ic' | 'h' | 'hc'],
+        adminDeliveryAction[2] ?? '',
+        adminDeliveryAction[3] === undefined
+          ? undefined
+          : Number(adminDeliveryAction[3]),
+      );
+    }
+    const archiveAction = /^a:(d|c|r|rc):([a-z0-9-]{1,40})$/u.exec(callback);
+    if (archiveAction !== null) {
+      if (!(await this.adminGuard.canActivate(user.telegramId))) {
+        return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+      }
+      return this.handleArchiveAction(
+        update,
+        user,
+        archiveAction[1] as 'd' | 'c' | 'r' | 'rc',
+        archiveAction[2] ?? '',
+      );
+    }
+    const retryAction =
+      /^r:(i|c):(doc|pay|cmp|arc|del|hw|tg|out):([a-z0-9-]{1,40})$/u.exec(
+        callback,
+      );
+    if (retryAction !== null) {
+      if (!(await this.adminGuard.canActivate(user.telegramId))) {
+        return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+      }
+      return this.handleOperationalRetry(
+        update,
+        user,
+        retryAction[1] as 'i' | 'c',
+        retryAction[2] as
+          'doc' | 'pay' | 'cmp' | 'arc' | 'del' | 'hw' | 'tg' | 'out',
+        retryAction[3] ?? '',
+      );
     }
     const deliveryResponse =
       /^delivery:(accept|decline):([a-z0-9-]{1,40}):(\d{1,10})$/u.exec(
@@ -1230,6 +1287,11 @@ export class BotService {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
         return this.showDeliveries(update, user);
+      case BOT_CALLBACKS.ADMIN_SUPPORT:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.showAdminSupport(update, user);
       case BOT_CALLBACKS.ADMIN_SYSTEM:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
@@ -1939,6 +2001,41 @@ export class BotService {
               ]),
           [copyButton('📋 Скопировать номер', ticket.publicId)],
         ],
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
+    );
+  }
+
+  private async showAdminSupport(
+    update: ParsedBotUpdate,
+    admin: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(admin.telegramId)) ||
+      this.support === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const tickets = await this.support.listForAdmin(admin);
+    return this.screen(
+      update,
+      tickets.length === 0
+        ? '<b>💬 Поддержка</b>\n\nОткрытых обращений нет.'
+        : [
+            '<b>💬 Поддержка</b>',
+            '',
+            ...tickets.map(
+              (ticket) =>
+                `${escapeHtml(ticket.publicId)} · ${this.supportStatus(ticket.status)}${ticket.order?.publicId === undefined ? '' : ` · заказ ${escapeHtml(ticket.order.publicId)}`}`,
+            ),
+          ].join('\n'),
+      navigationKeyboard(
+        tickets.map((ticket) => [
+          {
+            text: `${ticket.publicId} · ${this.supportStatus(ticket.status)}`,
+            callback_data: `admin:support:view:${ticket.id}`,
+          },
+        ]),
         BOT_CALLBACKS.ADMIN_OPEN,
       ),
     );
@@ -4003,16 +4100,195 @@ export class BotService {
   private async showSystemStatus(
     update: ParsedBotUpdate,
   ): Promise<BotResponse> {
-    const [pendingDocuments, failedNotifications, draftPricing] =
-      await Promise.all([
-        this.prisma.documentJob.count({ where: { status: 'PENDING' } }),
-        this.prisma.telegramNotification.count({ where: { status: 'FAILED' } }),
-        this.prisma.pricingConfigurationVersion.findFirst({
-          where: { status: 'DRAFT' },
-          orderBy: { version: 'desc' },
-          select: { version: true },
-        }),
-      ]);
+    const [
+      pendingDocuments,
+      failedNotifications,
+      draftPricing,
+      failedDocuments,
+      failedPayments,
+      failedCompilations,
+      failedArchives,
+      failedDeliveries,
+      failedHandwritings,
+      exhaustedOutbox,
+      oldestFailure,
+      documentFailure,
+      paymentFailure,
+      compilationFailure,
+      archiveFailure,
+      deliveryFailure,
+      handwritingFailure,
+      notificationFailure,
+    ] = await Promise.all([
+      this.prisma.documentJob.count({ where: { status: 'PENDING' } }),
+      this.prisma.telegramNotification.count({ where: { status: 'FAILED' } }),
+      this.prisma.pricingConfigurationVersion.findFirst({
+        where: { status: 'DRAFT' },
+        orderBy: { version: 'desc' },
+        select: { version: true },
+      }),
+      this.prisma.documentJob.count({ where: { status: 'FAILED' } }),
+      this.prisma.paymentJob.count({ where: { status: 'FAILED' } }),
+      this.prisma.compilationJob.count({ where: { status: 'FAILED' } }),
+      this.prisma.archiveJob.count({ where: { status: 'FAILED' } }),
+      this.prisma.deliveryJob.count({ where: { status: 'FAILED' } }),
+      this.prisma.handwritingPreparation.count({ where: { status: 'FAILED' } }),
+      this.prisma.outboxMessage.count({
+        where: { processedAt: null, attempts: { gte: 10 } },
+      }),
+      this.prisma.outboxMessage.findFirst({
+        where: { processedAt: null, attempts: { gte: 10 } },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          eventType: true,
+          lastErrorCode: true,
+          createdAt: true,
+        },
+      }),
+      this.prisma.documentJob.findFirst({
+        where: { status: 'FAILED' },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          lastErrorCode: true,
+          createdAt: true,
+          analysis: { select: { order: { select: { publicId: true } } } },
+        },
+      }),
+      this.prisma.paymentJob.findFirst({
+        where: {
+          status: 'FAILED',
+          type: {
+            in: [
+              'EXPIRE_INVOICE',
+              'SEND_PAYMENT_REVIEW_NOTIFICATION',
+              'SEND_PAYMENT_RESULT_NOTIFICATION',
+            ],
+          },
+        },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          lastErrorCode: true,
+          createdAt: true,
+          invoice: { select: { order: { select: { publicId: true } } } },
+        },
+      }),
+      this.prisma.compilationJob.findFirst({
+        where: { status: 'FAILED' },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          lastErrorCode: true,
+          createdAt: true,
+          compilation: { select: { order: { select: { publicId: true } } } },
+        },
+      }),
+      this.prisma.archiveJob.findFirst({
+        where: { status: 'FAILED' },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          lastErrorCode: true,
+          createdAt: true,
+          archive: { select: { order: { select: { publicId: true } } } },
+        },
+      }),
+      this.prisma.deliveryJob.findFirst({
+        where: { status: 'FAILED' },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          lastErrorCode: true,
+          createdAt: true,
+          delivery: { select: { order: { select: { publicId: true } } } },
+        },
+      }),
+      this.prisma.handwritingPreparation.findFirst({
+        where: { status: 'FAILED' },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          errorCode: true,
+          createdAt: true,
+          profile: { select: { name: true } },
+        },
+      }),
+      this.prisma.telegramNotification.findFirst({
+        where: { status: 'FAILED' },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          lastErrorCode: true,
+          createdAt: true,
+          documentAnalysis: {
+            select: { order: { select: { publicId: true } } },
+          },
+        },
+      }),
+    ]);
+    const retryRows = [
+      documentFailure === null
+        ? null
+        : {
+            kind: 'doc',
+            id: documentFailure.id,
+            label: `DOCX ${documentFailure.analysis.order.publicId}`,
+          },
+      paymentFailure === null
+        ? null
+        : {
+            kind: 'pay',
+            id: paymentFailure.id,
+            label: `Оплата ${paymentFailure.invoice?.order.publicId ?? 'без заказа'}`,
+          },
+      compilationFailure === null
+        ? null
+        : {
+            kind: 'cmp',
+            id: compilationFailure.id,
+            label: `Компиляция ${compilationFailure.compilation.order.publicId}`,
+          },
+      archiveFailure === null
+        ? null
+        : {
+            kind: 'arc',
+            id: archiveFailure.id,
+            label: `Архив ${archiveFailure.archive.order.publicId}`,
+          },
+      deliveryFailure === null
+        ? null
+        : {
+            kind: 'del',
+            id: deliveryFailure.id,
+            label: `Выдача ${deliveryFailure.delivery.order.publicId}`,
+          },
+      handwritingFailure === null
+        ? null
+        : {
+            kind: 'hw',
+            id: handwritingFailure.id,
+            label: `Почерк ${handwritingFailure.profile.name}`,
+          },
+      notificationFailure === null
+        ? null
+        : {
+            kind: 'tg',
+            id: notificationFailure.id,
+            label: `Уведомление ${notificationFailure.documentAnalysis.order.publicId}`,
+          },
+      oldestFailure === null
+        ? null
+        : {
+            kind: 'out',
+            id: oldestFailure.id,
+            label: `Outbox ${oldestFailure.eventType}`,
+          },
+    ].filter(
+      (item): item is { kind: string; id: string; label: string } =>
+        item !== null,
+    );
     return this.screen(
       update,
       [
@@ -4020,10 +4296,280 @@ export class BotService {
         '',
         `DOCX ожидают обработки: ${pendingDocuments}`,
         `Ошибок Telegram-уведомлений: ${failedNotifications}`,
+        '',
+        '<b>Требуют вмешательства</b>',
+        `DOCX jobs: ${failedDocuments}`,
+        `Payment jobs: ${failedPayments}`,
+        `Compilation jobs: ${failedCompilations}`,
+        `Archive jobs: ${failedArchives}`,
+        `Delivery jobs: ${failedDeliveries}`,
+        `Handwriting jobs: ${failedHandwritings}`,
+        `Outbox после лимита попыток: ${exhaustedOutbox}`,
+        ...(oldestFailure === null
+          ? []
+          : [
+              `Старейший outbox: ${escapeHtml(oldestFailure.eventType)} · ${formatBishkekDate(oldestFailure.createdAt)} · ${escapeHtml(oldestFailure.lastErrorCode ?? 'без кода')}`,
+            ]),
         `Черновик прайса: ${draftPricing === null ? 'нет' : `v${draftPricing.version}`}`,
       ].join('\n'),
-      navigationKeyboard([], BOT_CALLBACKS.ADMIN_OPEN),
+      navigationKeyboard(
+        [
+          ...retryRows.map((item) => [
+            {
+              text: `🔁 ${item.label}`,
+              callback_data: `r:i:${item.kind}:${item.id}`,
+            },
+          ]),
+          [
+            {
+              text: '🔄 Обновить',
+              callback_data: BOT_CALLBACKS.ADMIN_SYSTEM,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
     );
+  }
+
+  private async handleOperationalRetry(
+    update: ParsedBotUpdate,
+    admin: User,
+    action: 'i' | 'c',
+    kind: 'doc' | 'pay' | 'cmp' | 'arc' | 'del' | 'hw' | 'tg' | 'out',
+    id: string,
+  ): Promise<BotResponse> {
+    if (action === 'i') {
+      return this.screen(
+        update,
+        '<b>Повторить обработку?</b>\n\nСервер повторно проверит текущее бизнес-состояние. Счётчик и lease будут сброшены только для поддерживаемой идемпотентной задачи.',
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '✅ Повторить безопасно',
+                callback_data: `r:c:${kind}:${id}`,
+              },
+            ],
+          ],
+          BOT_CALLBACKS.ADMIN_SYSTEM,
+        ),
+      );
+    }
+    const retried = await this.retryOperationalItem(admin, kind, id);
+    if (!retried) {
+      return {
+        ...(await this.showSystemStatus(update)),
+        callbackAnswer: 'Задача уже изменилась или повтор для неё небезопасен',
+      };
+    }
+    return {
+      ...(await this.showSystemStatus(update)),
+      callbackAnswer: 'Задача возвращена в очередь',
+    };
+  }
+
+  private async retryOperationalItem(
+    admin: User,
+    kind: 'doc' | 'pay' | 'cmp' | 'arc' | 'del' | 'hw' | 'tg' | 'out',
+    id: string,
+  ): Promise<boolean> {
+    return this.prisma.$transaction(async (transaction) => {
+      let updated = 0;
+      if (kind === 'doc') {
+        const job = await transaction.documentJob.findFirst({
+          where: { id, status: 'FAILED' },
+          select: { analysisId: true, lastErrorCode: true },
+        });
+        const retryableCodes = new Set([
+          'DOCUMENT_ANALYSIS_TEMPORARY_ERROR',
+          'RENDERER_UNAVAILABLE',
+          'RENDERER_TIMEOUT',
+          'RENDERER_FAILED',
+          'RENDERER_NO_OUTPUT',
+          'DOCUMENT_JOB_LEASE_EXHAUSTED',
+        ]);
+        if (job !== null && retryableCodes.has(job.lastErrorCode ?? '')) {
+          const result = await transaction.documentJob.updateMany({
+            where: { id, status: 'FAILED' },
+            data: {
+              status: 'PENDING',
+              attempts: 0,
+              availableAt: new Date(),
+              lockedAt: null,
+              lastErrorCode: null,
+            },
+          });
+          if (result.count === 1) {
+            await transaction.documentAnalysis.update({
+              where: { id: job.analysisId },
+              data: {
+                status: 'PENDING',
+                failureCode: null,
+                completedAt: null,
+              },
+            });
+          }
+          updated = result.count;
+        }
+      } else if (kind === 'cmp') {
+        const job = await transaction.compilationJob.findFirst({
+          where: { id, status: 'FAILED' },
+          select: { compilationId: true },
+        });
+        if (job !== null) {
+          const result = await transaction.compilationJob.updateMany({
+            where: { id, status: 'FAILED' },
+            data: {
+              status: 'PENDING',
+              attempts: 0,
+              availableAt: new Date(),
+              lockedAt: null,
+              heartbeatAt: null,
+              lastErrorCode: null,
+            },
+          });
+          if (result.count === 1) {
+            await transaction.compilation.updateMany({
+              where: {
+                id: job.compilationId,
+                status: { in: ['FAILED', 'RUNNING'] },
+              },
+              data: {
+                status: 'QUEUED',
+                failureCode: null,
+                failureDetails: Prisma.JsonNull,
+                completedAt: null,
+              },
+            });
+          }
+          updated = result.count;
+        }
+      } else if (kind === 'pay') {
+        const result = await transaction.paymentJob.updateMany({
+          where: {
+            id,
+            status: 'FAILED',
+            type: {
+              in: [
+                'EXPIRE_INVOICE',
+                'SEND_PAYMENT_REVIEW_NOTIFICATION',
+                'SEND_PAYMENT_RESULT_NOTIFICATION',
+              ],
+            },
+          },
+          data: {
+            status: 'PENDING',
+            attempts: 0,
+            availableAt: new Date(),
+            lockedAt: null,
+            lastErrorCode: null,
+          },
+        });
+        updated = result.count;
+      } else if (kind === 'arc') {
+        const job = await transaction.archiveJob.findFirst({
+          where: { id, status: 'FAILED' },
+          select: { archiveId: true, type: true },
+        });
+        const result = await transaction.archiveJob.updateMany({
+          where: { id, status: 'FAILED' },
+          data: {
+            status: 'PENDING',
+            attempts: 0,
+            availableAt: new Date(),
+            lockedAt: null,
+            lastErrorCode: null,
+          },
+        });
+        if (result.count === 1 && job !== null) {
+          await transaction.archive.updateMany({
+            where: {
+              id: job.archiveId,
+              status: job.type === 'GENERATE' ? 'GENERATING' : 'DELETING',
+            },
+            data: {
+              status: job.type === 'GENERATE' ? 'FAILED' : 'DELETE_FAILED',
+              failureCode: 'OPERATOR_RETRY',
+              versionLock: { increment: 1 },
+            },
+          });
+        }
+        updated = result.count;
+      } else if (kind === 'del') {
+        const result = await transaction.deliveryJob.updateMany({
+          where: { id, status: 'FAILED' },
+          data: {
+            status: 'PENDING',
+            attempts: 0,
+            availableAt: new Date(),
+            lockedAt: null,
+            lastErrorCode: null,
+          },
+        });
+        updated = result.count;
+      } else if (kind === 'hw') {
+        const result = await transaction.handwritingPreparation.updateMany({
+          where: { id, status: 'FAILED', storageKey: { not: null } },
+          data: {
+            status: 'PENDING',
+            attempts: 0,
+            availableAt: new Date(),
+            lockedAt: null,
+            errorCode: null,
+          },
+        });
+        updated = result.count;
+      } else if (kind === 'tg') {
+        const result = await transaction.telegramNotification.updateMany({
+          where: { id, status: 'FAILED' },
+          data: {
+            status: 'PENDING',
+            attempts: 0,
+            availableAt: new Date(),
+            lockedAt: null,
+            lastErrorCode: null,
+          },
+        });
+        updated = result.count;
+      } else {
+        const result = await transaction.outboxMessage.updateMany({
+          where: {
+            id,
+            processedAt: null,
+            attempts: { gte: 10 },
+            eventType: {
+              in: [
+                'payment.confirmed.v1',
+                'order.production-hold-released.v1',
+                'delivery.ready.v1',
+                'delivery.notebook-intake-required.v1',
+                'delivery.notification-requested.v1',
+                'invoice.expired.v1',
+                'delivery.confirmed.v1',
+              ],
+            },
+          },
+          data: {
+            attempts: 0,
+            availableAt: new Date(),
+            lastErrorCode: null,
+          },
+        });
+        updated = result.count;
+      }
+      if (updated !== 1) return false;
+      await transaction.adminAuditEvent.create({
+        data: {
+          actorUserId: admin.id,
+          action: 'OPERATIONAL_JOB_RETRIED',
+          entityType: kind === 'out' ? 'OutboxMessage' : 'BackgroundJob',
+          entityId: id,
+          metadata: { kind },
+        },
+      });
+      return true;
+    });
   }
 
   private async showCatalogReadiness(
@@ -5847,16 +6393,117 @@ export class BotService {
       return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
     }
     const archives = await this.archives.list(user);
-    if (archives.length === 0) return this.reply(update, 'Архивов нет.');
-    return this.reply(
+    if (archives.length === 0) {
+      return this.screen(
+        update,
+        '<b>🗄 Архивы</b>\n\nГотовых архивов нет.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_OPEN),
+      );
+    }
+    return this.screen(
       update,
-      archives
-        .map(
+      [
+        '<b>🗄 Финальные архивы</b>',
+        '',
+        ...archives.map(
           (archive) =>
-            `${archive.id} | order ${archive.order.publicId} | v${archive.version} | ${archive.status} | ${archive.sizeBytes?.toString() ?? '-'} bytes | delete ${archive.deleteAfter?.toISOString() ?? '-'}`,
-        )
-        .join('\n'),
+            `<b>${escapeHtml(archive.order.publicId)}</b> · версия ${archive.version} · ${this.archiveStatusLabel(archive.status)}${archive.sizeBytes === null ? '' : ` · ${archive.sizeBytes.toString()} байт`}`,
+        ),
+      ].join('\n'),
+      navigationKeyboard(
+        archives.flatMap((archive) => [
+          [
+            {
+              text: `⬇️ ${archive.order.publicId} · скачать`,
+              callback_data: `a:d:${archive.id}`,
+            },
+          ],
+          [
+            {
+              text: `🔄 ${archive.order.publicId} · пересобрать`,
+              callback_data: `a:r:${archive.order.id}`,
+            },
+          ],
+        ]),
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
     );
+  }
+
+  private archiveStatusLabel(status: string): string {
+    return (
+      {
+        READY: 'готов',
+        DOWNLOADED: 'скачан',
+        DELETE_SCHEDULED: 'удаление запланировано',
+        DELETE_FAILED: 'ошибка удаления',
+      }[status] ?? status
+    );
+  }
+
+  private async handleArchiveAction(
+    update: ParsedBotUpdate,
+    admin: User,
+    action: 'd' | 'c' | 'r' | 'rc',
+    entityId: string,
+  ): Promise<BotResponse> {
+    if (this.archives === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    if (action === 'd') {
+      const result = await this.archives.startDownload(
+        admin,
+        entityId,
+        `tg:${update.updateId.toString()}:archive-download`,
+      );
+      return {
+        chatId: update.chatId,
+        text: `Архив передан. Размер: ${result.sizeBytes} байт. После проверки файла подтвердите получение.`,
+        document: { body: result.stream, filename: result.fileName },
+        keyboard: navigationKeyboard(
+          [
+            [
+              {
+                text: '✅ Файл получен и проверен',
+                callback_data: `a:c:${result.download.id}`,
+              },
+            ],
+          ],
+          BOT_CALLBACKS.ADMIN_ARCHIVE,
+        ),
+        parseMode: 'HTML',
+        presentation: 'event',
+        deactivateSource: true,
+      };
+    }
+    if (action === 'c') {
+      await this.archives.confirmDownload(admin, entityId);
+      return this.showArchives(update, admin);
+    }
+    if (action === 'r') {
+      await this.setAdminFlow(admin.id, BotSessionState.ADMIN_PRICING_INPUT, {
+        step: 'archiveRegenerateReason',
+        orderId: entityId,
+      });
+      return this.screen(
+        update,
+        '<b>Причина пересборки</b>\n\nОтправьте короткую причину (до 500 символов). Она попадёт в журнал аудита.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_ARCHIVE),
+      );
+    }
+    const session = await this.getSession(admin.id);
+    const flow = this.record(session?.flowData);
+    if (
+      session?.state !== BotSessionState.ADMIN_PRICING_INPUT ||
+      flow?.step !== 'archiveRegenerateConfirm' ||
+      flow.orderId !== entityId ||
+      typeof flow.reason !== 'string'
+    ) {
+      return this.showArchives(update, admin);
+    }
+    await this.archives.regenerate(admin, entityId, flow.reason);
+    await this.clearFlow(admin.id);
+    return this.showArchives(update, admin);
   }
 
   private async downloadArchive(
@@ -5958,15 +6605,87 @@ export class BotService {
       return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
     }
     const deliveries = await this.deliveries.listForAdmin(user);
-    if (deliveries.length === 0) return this.reply(update, 'Выдач нет.');
-    return this.reply(
+    if (deliveries.length === 0) {
+      return this.screen(
+        update,
+        '<b>🤝 Выдача</b>\n\nАктивных встреч и передач нет.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_OPEN),
+      );
+    }
+    const rows = deliveries.flatMap((delivery) => {
+      const actions: Array<Array<{ text: string; callback_data: string }>> = [];
+      if (delivery.status === 'SCHEDULING' || delivery.status === 'SCHEDULED') {
+        actions.push([
+          {
+            text: `🗓 ${delivery.order.publicId} · предложить время`,
+            callback_data: `d:p:${delivery.id}`,
+          },
+        ]);
+      }
+      if (
+        delivery.type === 'CLIENT_NOTEBOOK_INTAKE' &&
+        delivery.status === 'SCHEDULED'
+      ) {
+        actions.push([
+          {
+            text: `📓 ${delivery.order.publicId} · принять тетрадь`,
+            callback_data: `d:i:${delivery.id}:${delivery.version}`,
+          },
+        ]);
+      }
+      if (
+        delivery.type === 'FINAL_DELIVERY' &&
+        delivery.status === 'SCHEDULED'
+      ) {
+        actions.push([
+          {
+            text: `✅ ${delivery.order.publicId} · подтвердить передачу`,
+            callback_data: `d:h:${delivery.id}:${delivery.version}`,
+          },
+        ]);
+      }
+      return actions;
+    });
+    return this.screen(
       update,
-      deliveries
-        .map(
+      [
+        '<b>🤝 Выдача и приём носителей</b>',
+        '',
+        ...deliveries.map(
           (delivery) =>
-            `${delivery.id} | order ${delivery.order.publicId} | ${delivery.type} | ${delivery.status} | v${delivery.version} | ${delivery.completionPolicy}`,
-        )
-        .join('\n'),
+            `<b>${escapeHtml(delivery.order.publicId)}</b> · ${this.deliveryTypeLabel(delivery.type)} · ${this.deliveryStatusLabel(delivery.status)}`,
+        ),
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          ...rows,
+          [
+            {
+              text: '🔄 Обновить',
+              callback_data: BOT_CALLBACKS.ADMIN_DELIVERY,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
+    );
+  }
+
+  private deliveryTypeLabel(type: string): string {
+    return type === 'CLIENT_NOTEBOOK_INTAKE'
+      ? 'приём тетради'
+      : 'финальная выдача';
+  }
+
+  private deliveryStatusLabel(status: string): string {
+    return (
+      {
+        SCHEDULING: 'нужно согласовать время',
+        SCHEDULED: 'встреча согласована',
+        HANDED_OVER: 'ожидается подтверждение клиента',
+        CONFIRMED: 'завершено',
+        CANCELLED: 'отменено',
+      }[status] ?? status
     );
   }
 
@@ -6021,6 +6740,100 @@ export class BotService {
         `Отклоняет: /delivery_decline ${proposal.id} ${proposal.version} <message>`,
       ].join('\n'),
     );
+  }
+
+  private async handleAdminDeliveryAction(
+    update: ParsedBotUpdate,
+    admin: User,
+    action:
+      | 'proposal'
+      | 'intake'
+      | 'intake-confirm'
+      | 'handover'
+      | 'handover-confirm',
+    deliveryId: string,
+    expectedVersion?: number,
+  ): Promise<BotResponse> {
+    if (this.deliveries === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const delivery = await this.deliveries.getForAdmin(admin, deliveryId);
+    if (delivery === null) return this.showDeliveries(update, admin);
+
+    if (action === 'proposal') {
+      await this.setAdminFlow(admin.id, BotSessionState.ADMIN_PRICING_INPUT, {
+        step: 'deliveryLocation',
+        deliveryId,
+        expectedVersion: delivery.version,
+      });
+      return this.screen(
+        update,
+        `<b>🗓 ${escapeHtml(delivery.order.publicId)} · место встречи</b>\n\nОтправьте адрес или понятное описание места (до 300 символов).`,
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_DELIVERY),
+      );
+    }
+
+    if (!Number.isSafeInteger(expectedVersion)) {
+      return this.showDeliveries(update, admin);
+    }
+    if (action === 'intake') {
+      if (delivery.version !== expectedVersion) {
+        return this.showDeliveries(update, admin);
+      }
+      await this.setAdminFlow(admin.id, BotSessionState.ADMIN_PRICING_INPUT, {
+        step: 'deliveryIntakeDescription',
+        deliveryId,
+        expectedVersion,
+      });
+      return this.screen(
+        update,
+        `<b>📓 ${escapeHtml(delivery.order.publicId)} · приём тетради</b>\n\nОпишите тетрадь без персональных данных: формат, цвет обложки и отличительные признаки (до 200 символов).`,
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_DELIVERY),
+      );
+    }
+    if (action === 'intake-confirm') {
+      const session = await this.getSession(admin.id);
+      const flow = this.record(session?.flowData);
+      if (
+        session?.state !== BotSessionState.ADMIN_PRICING_INPUT ||
+        flow?.step !== 'deliveryIntakeConfirm' ||
+        flow.deliveryId !== deliveryId ||
+        flow.expectedVersion !== expectedVersion ||
+        typeof flow.description !== 'string'
+      ) {
+        return this.showDeliveries(update, admin);
+      }
+      await this.deliveries.confirmNotebookIntake(
+        admin,
+        deliveryId,
+        expectedVersion!,
+        flow.description,
+      );
+      await this.clearFlow(admin.id);
+      return this.showDeliveries(update, admin);
+    }
+    if (action === 'handover') {
+      if (delivery.version !== expectedVersion) {
+        return this.showDeliveries(update, admin);
+      }
+      return this.screen(
+        update,
+        `<b>Подтвердить передачу заказа ${escapeHtml(delivery.order.publicId)}?</b>\n\nДействие зафиксирует физическую передачу и может завершить заказ согласно действующей политике.`,
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '✅ Да, заказ передан',
+                callback_data: `d:hc:${deliveryId}:${expectedVersion}`,
+              },
+            ],
+          ],
+          BOT_CALLBACKS.ADMIN_DELIVERY,
+        ),
+      );
+    }
+    await this.deliveries.handOver(admin, deliveryId, expectedVersion!);
+    return this.showDeliveries(update, admin);
   }
 
   private async respondToDelivery(
@@ -7091,6 +7904,135 @@ export class BotService {
     const text = update.action.text.trim();
     if (session.state === BotSessionState.ADMIN_PRICING_INPUT) {
       const flow = this.record(session.flowData);
+      if (
+        flow?.step === 'archiveRegenerateReason' &&
+        typeof flow.orderId === 'string'
+      ) {
+        if (text.length === 0 || [...text].length > 500) {
+          return this.reply(
+            update,
+            'Причина должна содержать от 1 до 500 символов.',
+          );
+        }
+        await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+          step: 'archiveRegenerateConfirm',
+          orderId: flow.orderId,
+          reason: text,
+        });
+        return this.screen(
+          update,
+          `<b>Подтвердить пересборку архива?</b>\n\nПричина: ${escapeHtml(text)}`,
+          navigationKeyboard(
+            [
+              [
+                {
+                  text: '✅ Пересобрать',
+                  callback_data: `a:rc:${flow.orderId}`,
+                },
+              ],
+            ],
+            BOT_CALLBACKS.ADMIN_ARCHIVE,
+          ),
+        );
+      }
+      if (
+        flow?.step === 'deliveryLocation' &&
+        typeof flow.deliveryId === 'string' &&
+        typeof flow.expectedVersion === 'number'
+      ) {
+        if (text.length === 0 || [...text].length > 300) {
+          return this.reply(
+            update,
+            'Укажите место длиной от 1 до 300 символов.',
+          );
+        }
+        await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+          ...flow,
+          step: 'deliveryStartsAt',
+          location: text,
+        });
+        return this.screen(
+          update,
+          '<b>Начало встречи</b>\n\nВведите будущие дату и время в формате ДД.ММ.ГГГГ ЧЧ:ММ (Бишкек).',
+          navigationKeyboard([], BOT_CALLBACKS.ADMIN_DELIVERY),
+        );
+      }
+      if (flow?.step === 'deliveryStartsAt') {
+        const startsAt = this.parseBishkekDeadline(text);
+        if (startsAt === null) {
+          return this.reply(
+            update,
+            'Введите будущую дату в формате ДД.ММ.ГГГГ ЧЧ:ММ (Бишкек).',
+          );
+        }
+        await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+          ...flow,
+          step: 'deliveryEndsAt',
+          startsAt: startsAt.toISOString(),
+        });
+        return this.screen(
+          update,
+          '<b>Окончание встречи</b>\n\nВведите дату и время окончания в формате ДД.ММ.ГГГГ ЧЧ:ММ (Бишкек).',
+          navigationKeyboard([], BOT_CALLBACKS.ADMIN_DELIVERY),
+        );
+      }
+      if (
+        flow?.step === 'deliveryEndsAt' &&
+        typeof flow.deliveryId === 'string' &&
+        typeof flow.expectedVersion === 'number' &&
+        typeof flow.location === 'string' &&
+        typeof flow.startsAt === 'string' &&
+        this.deliveries !== undefined
+      ) {
+        const startsAt = new Date(flow.startsAt);
+        const endsAt = this.parseBishkekDeadline(text);
+        if (endsAt === null || endsAt <= startsAt) {
+          return this.reply(
+            update,
+            'Окончание должно быть позже начала встречи.',
+          );
+        }
+        await this.deliveries.createProposal(user, flow.deliveryId, {
+          location: flow.location,
+          startsAt,
+          endsAt,
+          expectedVersion: flow.expectedVersion,
+        });
+        await this.clearFlow(user.id);
+        return this.showDeliveries(update, user);
+      }
+      if (
+        flow?.step === 'deliveryIntakeDescription' &&
+        typeof flow.deliveryId === 'string' &&
+        typeof flow.expectedVersion === 'number'
+      ) {
+        if (text.length === 0 || [...text].length > 200) {
+          return this.reply(
+            update,
+            'Описание должно содержать от 1 до 200 символов.',
+          );
+        }
+        await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+          ...flow,
+          step: 'deliveryIntakeConfirm',
+          description: text,
+        });
+        return this.screen(
+          update,
+          `<b>Подтвердить приём тетради?</b>\n\n${escapeHtml(text)}`,
+          navigationKeyboard(
+            [
+              [
+                {
+                  text: '✅ Подтвердить приём',
+                  callback_data: `d:ic:${flow.deliveryId}:${flow.expectedVersion}`,
+                },
+              ],
+            ],
+            BOT_CALLBACKS.ADMIN_DELIVERY,
+          ),
+        );
+      }
       if (flow !== null && String(flow.step).startsWith('catalog')) {
         const response = await this.handleCatalogCreateText(
           update,
@@ -7852,6 +8794,15 @@ export class BotService {
     user: User,
     method: PaymentMethod,
   ): Promise<BotResponse> {
+    if (
+      (method === PaymentMethod.BANK_CARD && !this.bankPaymentConfigured) ||
+      (method === PaymentMethod.USDT_TRC20 && !this.usdtPaymentConfigured)
+    ) {
+      return this.acknowledge(
+        update,
+        'Этот способ оплаты сейчас недоступен. Выберите доступный метод.',
+      );
+    }
     const session = await this.getSession(user.id);
     if (
       session?.state !== BotSessionState.AWAITING_PAYMENT_METHOD ||

@@ -333,24 +333,13 @@ export class PaymentsService {
     attemptId: string,
     invoiceId: string,
   ): Promise<void> {
-    await Promise.all([
-      transaction.paymentJob.create({
-        data: {
-          type: PaymentJobType.SEND_PAYMENT_REVIEW_NOTIFICATION,
-          invoiceId,
-          paymentAttemptId: attemptId,
-          idempotencyKey: `send-payment-review:${attemptId}`,
-        },
-      }),
-      transaction.outboxMessage.create({
-        data: {
-          eventType: 'payment.submitted.v1',
-          aggregateType: 'PaymentAttempt',
-          aggregateId: attemptId,
-          idempotencyKey: `payment.submitted:${attemptId}`,
-          payload: { attemptId, invoiceId },
-        },
-      }),
-    ]);
+    await transaction.paymentJob.create({
+      data: {
+        type: PaymentJobType.SEND_PAYMENT_REVIEW_NOTIFICATION,
+        invoiceId,
+        paymentAttemptId: attemptId,
+        idempotencyKey: `send-payment-review:${attemptId}`,
+      },
+    });
   }
 }

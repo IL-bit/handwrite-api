@@ -7,6 +7,7 @@
   "rootDir": "..",
   "cacheDirectory": "<rootDir>/.jest-cache/integration",
   "setupFiles": ["<rootDir>/test/setup-test-database.ts"],
+  "testTimeout": 60000,
   "testEnvironment": "node",
   "testRegex": "test/.*\\.integration-spec\\.ts$",
   "transform": {

@@ -207,6 +207,19 @@ export class CompilationWorkerService
 
   private async processOne(): Promise<void> {
     const staleBefore = new Date(Date.now() - JOB_LEASE_MS);
+    await this.prisma.compilationJob.updateMany({
+      where: {
+        status: CompilationJobStatus.PROCESSING,
+        attempts: { gte: MAX_JOB_ATTEMPTS },
+        lockedAt: { lt: staleBefore },
+      },
+      data: {
+        status: CompilationJobStatus.FAILED,
+        lockedAt: null,
+        heartbeatAt: null,
+        lastErrorCode: 'COMPILATION_JOB_LEASE_EXHAUSTED',
+      },
+    });
     const candidate = await this.prisma.compilationJob.findFirst({
       where: {
         attempts: { lt: MAX_JOB_ATTEMPTS },
@@ -595,19 +608,6 @@ export class CompilationWorkerService
             actorKind: 'SYSTEM',
             idempotencyKey: `compilation:${compilation.id}:completed`,
             metadata: { compilationId: compilation.id, manifestChecksum },
-          },
-        });
-        await transaction.outboxMessage.create({
-          data: {
-            eventType: 'compilation.completed.v1',
-            aggregateType: 'Compilation',
-            aggregateId: compilation.id,
-            idempotencyKey: `outbox:compilation:${compilation.id}:completed`,
-            payload: {
-              compilationId: compilation.id,
-              orderId: compilation.orderId,
-              completedAt: completedAt.toISOString(),
-            },
           },
         });
       });

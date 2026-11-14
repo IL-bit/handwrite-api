@@ -412,19 +412,6 @@ export class ProductionRunService {
           metadata: { productionJobId: run.productionJobId, runId: run.id },
         },
       });
-      await transaction.outboxMessage.create({
-        data: {
-          eventType: 'production.completed.v1',
-          aggregateType: 'ProductionJob',
-          aggregateId: run.productionJobId,
-          idempotencyKey: `outbox:production:${run.productionJobId}:completed`,
-          payload: {
-            productionJobId: run.productionJobId,
-            orderId: run.productionJob.orderId,
-            completedAt: completedAt.toISOString(),
-          },
-        },
-      });
       return transaction.productionRun.findUniqueOrThrow({
         where: { id: run.id },
         include: { operations: { orderBy: { sequenceNumber: 'asc' } } },

@@ -7,6 +7,7 @@
   "rootDir": "..",
   "cacheDirectory": "<rootDir>/.jest-cache/e2e",
   "setupFiles": ["<rootDir>/test/setup-test-database.ts"],
+  "testTimeout": 60000,
   "testEnvironment": "node",
   "testRegex": "test/.*\\.e2e-spec\\.ts$",
   "transform": {

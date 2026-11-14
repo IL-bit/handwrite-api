@@ -137,6 +137,27 @@ describe('CatalogReadinessService', () => {
     );
   });
 
+  it('accepts administrator-owned tariff and drawing values that differ from bootstrap defaults', async () => {
+    const data = fixture();
+    data.tariffs[0]!.versions[0]!.displayName = 'Стандарт владельца';
+    data.tariffs[0]!.versions[0]!.pricePerPageKgs = new Prisma.Decimal('19');
+    data.published.rules.tariffPricesByVersion[
+      data.tariffs[0]!.versions[0]!.id
+    ] = '19';
+    data.published.rules.drawingPricesByTypeAndComplexity['SKETCH:SIMPLE'] =
+      '12';
+
+    const report = await service(data).check(now);
+
+    expect(report.ready).toBe(true);
+    expect(report.issues).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'CANONICAL_TARIFF_INVALID' }),
+        expect.objectContaining({ code: 'DRAWING_PRICING_RULE_INVALID' }),
+      ]),
+    );
+  });
+
   it('blocks orders when published pricing is missing', async () => {
     const data = fixture();
     data.published = null as never;

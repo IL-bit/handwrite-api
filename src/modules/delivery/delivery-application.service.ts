@@ -53,6 +53,22 @@ export class DeliveryApplicationService {
     });
   }
 
+  getForAdmin(admin: User, deliveryId: string) {
+    this.assertAdmin(admin);
+    return this.prisma.delivery.findUnique({
+      where: { id: deliveryId },
+      select: {
+        id: true,
+        order: { select: { publicId: true } },
+        type: true,
+        status: true,
+        version: true,
+        acceptedProposalId: true,
+        completionPolicy: true,
+      },
+    });
+  }
+
   async ensureFinalDelivery(orderId: string) {
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },

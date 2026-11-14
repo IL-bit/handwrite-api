@@ -8,5 +8,6 @@ import { PricingModule } from '../pricing/pricing.module.js';
 @Module({
   imports: [DatabaseModule, CatalogModule, CompilerModule, PricingModule],
   providers: [CatalogBootstrapService],
+  exports: [CatalogBootstrapService],
 })
 export class CatalogBootstrapModule {}

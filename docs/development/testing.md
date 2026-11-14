@@ -21,7 +21,7 @@ Jest запускается через Node.js VM modules, потому что N
 
 ## PostgreSQL tests
 
-Integration и e2e требуют `TEST_DATABASE_URL`, указывающий только на локальную выделенную PostgreSQL database `handwrite_test`. Test setup fail-closed проверяет PostgreSQL protocol, host allowlist (`127.0.0.1`, `localhost`, `::1`) и точное имя database, затем переносит URL в `DATABASE_URL` и выполняет `prisma migrate deploy` перед suite. Команды не очищают database автоматически.
+Integration и e2e требуют `TEST_DATABASE_URL`, указывающий на отдельную disposable PostgreSQL database. По умолчанию test setup fail-closed принимает только локальную database `handwrite_test` на `127.0.0.1`, `localhost` или `::1`, затем переносит URL в `DATABASE_URL` и выполняет `prisma migrate deploy` перед suite. Команды не очищают database целиком, но создают и удаляют тестовые записи.
 
 PowerShell:
 
@@ -30,6 +30,19 @@ $env:TEST_DATABASE_URL='postgresql://USER:PASSWORD@127.0.0.1:5432/handwrite_test
 npm run test:integration
 npm run test:e2e
 ```
+
+Удалённая test database разрешается только явным двойным allowlist точного host и database name. Нельзя указывать shared, staging или production database:
+
+```powershell
+$env:TEST_DATABASE_URL='postgresql://USER:PASSWORD@test-db.example.com:5432/test_database?sslmode=verify-full'
+$env:ALLOW_REMOTE_TEST_DATABASE='true'
+$env:TEST_DATABASE_ALLOWED_HOSTS='test-db.example.com'
+$env:TEST_DATABASE_ALLOWED_NAMES='test_database'
+npm run test:integration
+npm run test:e2e
+```
+
+Реквизиты задаются только в окружении процесса и не сохраняются в `.env`, shell scripts или Git. Для provider-specific TLS следует использовать выданную провайдером trust configuration; отключать шифрование нельзя.
 
 Для проверки миграций с нуля следует использовать пустую выделенную database. Integration tests проверяют `SystemMetadata`, user upsert, Telegram idempotency, один активный draft при конкуренции, ownership и запрет изменения отменённого заказа. E2E проверяет HTTP foundation и Telegram-команды/callback через fake transport без запросов к Telegram API. Созданные тестовые записи удаляются после suite. SQLite не используется.
 

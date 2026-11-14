@@ -1,7 +1,6 @@
 import { randomInt } from 'node:crypto';
-import type { INestApplication } from '@nestjs/common';
 import { ForbiddenException } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { Test, type TestingModule } from '@nestjs/testing';
 import { AppModule } from '../src/app.module.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import {
@@ -19,7 +18,7 @@ import { CompilationApplicationService } from '../src/modules/compiler/compilati
 import { CompilerResourcesService } from '../src/modules/compiler/compiler-resources.service.js';
 
 describe('compiler (integration)', () => {
-  let application: INestApplication;
+  let module: TestingModule;
   let prisma: PrismaService;
   let compilations: CompilationApplicationService;
   let resources: CompilerResourcesService;
@@ -33,14 +32,12 @@ describe('compiler (integration)', () => {
   let toolId = '';
 
   beforeAll(async () => {
-    const module = await Test.createTestingModule({
+    module = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
-    application = module.createNestApplication();
-    await application.init();
-    prisma = application.get(PrismaService);
-    compilations = application.get(CompilationApplicationService);
-    resources = application.get(CompilerResourcesService);
+    prisma = module.get(PrismaService);
+    compilations = module.get(CompilationApplicationService);
+    resources = module.get(CompilerResourcesService);
 
     const [admin, client] = await Promise.all([
       prisma.user.create({
@@ -153,7 +150,7 @@ describe('compiler (integration)', () => {
     await prisma.user.deleteMany({
       where: { id: { in: [adminId, clientId] } },
     });
-    await application.close();
+    await module.close();
   });
 
   it('creates one queued compilation for concurrent identical admin requests', async () => {

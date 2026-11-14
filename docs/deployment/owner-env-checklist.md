@@ -46,6 +46,19 @@ Status means repository readiness, not that a Railway value already exists: `REA
 | `PAYMENT_CARD_NUMBER`                      | bank payment               |      yes | owner                               | MISSING  |
 | `PAYMENT_CARD_RECIPIENT`                   | bank payment               | personal | owner-approved display name         | MISSING  |
 | `USDT_TRC20_WALLET`                        | future USDT flow           |   public | owner                               | NOT_USED |
+| `CATALOG_INITIAL_TOOL_CODE`                | clean catalog bootstrap    |       no | owner-approved stable business code | MISSING  |
+| `CATALOG_INITIAL_TOOL_DISPLAY_NAME`        | clean catalog bootstrap    |       no | owner                               | MISSING  |
+| `CATALOG_INITIAL_TOOL_TYPE`                | clean catalog bootstrap    |       no | owner; `PEN` or `PENCIL`            | MISSING  |
+| `CATALOG_INITIAL_TOOL_COLOR`               | clean catalog bootstrap    |       no | owner/physical inventory            | MISSING  |
+| `CATALOG_INITIAL_TOOL_VARIANT`             | optional tool variant      |       no | owner/physical inventory            | READY    |
+| `CATALOG_INITIAL_TOOL_MAIN_TEXT_PRICE_KGS` | clean catalog bootstrap    |       no | owner; explicit zero is valid       | MISSING  |
+| `CATALOG_INITIAL_TOOL_HEADINGS_PRICE_KGS`  | clean catalog bootstrap    |       no | owner; explicit zero is valid       | MISSING  |
+| `CATALOG_INITIAL_TOOL_LABELS_PRICE_KGS`    | clean catalog bootstrap    |       no | owner; explicit zero is valid       | MISSING  |
+| `CATALOG_INITIAL_TOOL_EMPHASIS_PRICE_KGS`  | clean catalog bootstrap    |       no | owner; explicit zero is valid       | MISSING  |
+| `CATALOG_INITIAL_TOOL_DRAWINGS_PRICE_KGS`  | clean catalog bootstrap    |       no | owner; explicit zero is valid       | MISSING  |
+| `CATALOG_INITIAL_MEDIA_CODE`               | clean catalog bootstrap    |       no | owner-approved stable business code | MISSING  |
+| `CATALOG_INITIAL_MEDIA_DISPLAY_NAME`       | clean catalog bootstrap    |       no | owner                               | MISSING  |
+| `CATALOG_INITIAL_MEDIA_PRICE_KGS`          | clean catalog bootstrap    |       no | owner; explicit zero is valid       | MISSING  |
 | `INVOICE_PAYMENT_WINDOW_SECONDS`           | invoices                   |       no | owner policy                        | MISSING  |
 | `PAYMENT_RECEIPT_MAX_SIZE_BYTES`           | bank receipt               |       no | owner policy; `0` disables          | MISSING  |
 | `PAYMENT_RECEIPT_RETENTION_DAYS`           | bank receipt               |       no | owner policy                        | MISSING  |

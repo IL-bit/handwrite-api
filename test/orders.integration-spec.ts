@@ -1,27 +1,24 @@
 import { randomInt } from 'node:crypto';
-import type { INestApplication } from '@nestjs/common';
 import { ForbiddenException } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { Test, type TestingModule } from '@nestjs/testing';
 import { AppModule } from '../src/app.module.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import { OrderUrgency } from '../src/generated/prisma/enums.js';
 import { OrdersService } from '../src/modules/orders/orders.service.js';
 
 describe('orders (integration)', () => {
-  let application: INestApplication;
+  let module: TestingModule;
   let prisma: PrismaService;
   let orders: OrdersService;
   const telegramId = BigInt(1_800_000_000 + randomInt(1, 10_000_000));
   const otherTelegramId = telegramId + 10_000_000n;
 
   beforeAll(async () => {
-    const module = await Test.createTestingModule({
+    module = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
-    application = module.createNestApplication();
-    await application.init();
-    prisma = application.get(PrismaService);
-    orders = application.get(OrdersService);
+    prisma = module.get(PrismaService);
+    orders = module.get(OrdersService);
   });
 
   afterAll(async () => {
@@ -41,7 +38,7 @@ describe('orders (integration)', () => {
     });
     await prisma.order.deleteMany({ where: { id: { in: orderIds } } });
     await prisma.user.deleteMany({ where: { id: { in: userIds } } });
-    await application.close();
+    await module.close();
   });
 
   it('creates one active draft under concurrent commands and enforces ownership', async () => {

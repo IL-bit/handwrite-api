@@ -74,223 +74,237 @@ export class CompilationApplicationService {
       throw new ConflictException('Invalid idempotency key');
     }
     try {
-      return await this.prisma.$transaction(async (transaction) => {
-        const lockedOrder = await transaction.$queryRaw<Array<{ id: string }>>(
-          Prisma.sql`SELECT "id" FROM "orders" WHERE "id" = ${orderId} FOR UPDATE`,
-        );
-        if (lockedOrder.length === 0) {
-          throw new NotFoundException('Order not found');
-        }
-        const existing = await transaction.compilationJob.findUnique({
-          where: { idempotencyKey },
-          include: { compilation: true },
-        });
-        if (existing !== null) {
-          if (existing.compilation.orderId !== orderId) {
+      return await this.prisma.$transaction(
+        async (transaction) => {
+          const lockedOrder = await transaction.$queryRaw<
+            Array<{ id: string }>
+          >(
+            Prisma.sql`SELECT "id" FROM "orders" WHERE "id" = ${orderId} FOR UPDATE`,
+          );
+          if (lockedOrder.length === 0) {
+            throw new NotFoundException('Order not found');
+          }
+          const existing = await transaction.compilationJob.findUnique({
+            where: { idempotencyKey },
+            include: { compilation: true },
+          });
+          if (existing !== null) {
+            if (existing.compilation.orderId !== orderId) {
+              throw new ConflictException(
+                'Idempotency key belongs to another order',
+              );
+            }
+            return existing.compilation;
+          }
+          const order = await transaction.order.findUnique({
+            where: { id: orderId },
+          });
+          if (order === null) throw new NotFoundException('Order not found');
+          if (order.productionHoldReason === 'HANDWRITING_NOT_READY') {
+            throw new ConflictException({
+              code: 'HANDWRITING_NOT_READY',
+              message: 'Verified handwriting asset is required for compilation',
+            });
+          }
+          if (
+            (order.status !== OrderStatus.PAID &&
+              order.status !== OrderStatus.QUEUED &&
+              order.status !== OrderStatus.IN_PRODUCTION &&
+              order.status !== OrderStatus.READY) ||
+            order.paymentHold
+          ) {
             throw new ConflictException(
-              'Idempotency key belongs to another order',
+              'Order is not eligible for compilation',
             );
           }
-          return existing.compilation;
-        }
-        const order = await transaction.order.findUnique({
-          where: { id: orderId },
-        });
-        if (order === null) throw new NotFoundException('Order not found');
-        if (order.productionHoldReason === 'HANDWRITING_NOT_READY') {
-          throw new ConflictException({
-            code: 'HANDWRITING_NOT_READY',
-            message: 'Verified handwriting asset is required for compilation',
+          if (order.handwritingProfileId === null) {
+            throw new ConflictException('Handwriting profile is required');
+          }
+          const source = await transaction.orderFile.findFirst({
+            where: {
+              orderId,
+              type: OrderFileType.SOURCE_DOCX,
+              status: OrderFileStatus.READY,
+              isCurrent: true,
+            },
           });
-        }
-        if (
-          (order.status !== OrderStatus.PAID &&
-            order.status !== OrderStatus.QUEUED &&
-            order.status !== OrderStatus.IN_PRODUCTION &&
-            order.status !== OrderStatus.READY) ||
-          order.paymentHold
-        ) {
-          throw new ConflictException('Order is not eligible for compilation');
-        }
-        if (order.handwritingProfileId === null) {
-          throw new ConflictException('Handwriting profile is required');
-        }
-        const source = await transaction.orderFile.findFirst({
-          where: {
-            orderId,
-            type: OrderFileType.SOURCE_DOCX,
-            status: OrderFileStatus.READY,
-            isCurrent: true,
-          },
-        });
-        if (source === null)
-          throw new ConflictException('Current source DOCX is required');
-        const analysis = await transaction.documentAnalysis.findFirst({
-          where: {
-            orderId,
-            orderFileId: source.id,
-            status: DocumentAnalysisStatus.COMPLETED,
-          },
-          orderBy: { version: 'desc' },
-        });
-        if (
-          analysis === null ||
-          analysis.pageCount === null ||
-          analysis.rendererName === null ||
-          analysis.rendererVersion === null
-        ) {
-          throw new ConflictException(
-            'Completed document analysis is required',
-          );
-        }
-        const [profile, handwritingFont, configurationRecord, selections] =
-          await Promise.all([
-            transaction.handwritingProfile.findFirst({
-              where: {
-                id: order.handwritingProfileId,
-                status: HandwritingProfileStatus.ACTIVE,
-                OR: [
-                  {
-                    type: HandwritingProfileType.PRESET,
-                    ownerId: null,
-                  },
-                  {
-                    type: HandwritingProfileType.CUSTOM,
-                    ownerId: order.userId,
-                    preparation: {
-                      is: { status: HandwritingPreparationStatus.COMPLETED },
+          if (source === null)
+            throw new ConflictException('Current source DOCX is required');
+          const analysis = await transaction.documentAnalysis.findFirst({
+            where: {
+              orderId,
+              orderFileId: source.id,
+              status: DocumentAnalysisStatus.COMPLETED,
+            },
+            orderBy: { version: 'desc' },
+          });
+          if (
+            analysis === null ||
+            analysis.pageCount === null ||
+            analysis.rendererName === null ||
+            analysis.rendererVersion === null
+          ) {
+            throw new ConflictException(
+              'Completed document analysis is required',
+            );
+          }
+          const [profile, handwritingFont, configurationRecord, selections] =
+            await Promise.all([
+              transaction.handwritingProfile.findFirst({
+                where: {
+                  id: order.handwritingProfileId,
+                  status: HandwritingProfileStatus.ACTIVE,
+                  OR: [
+                    {
+                      type: HandwritingProfileType.PRESET,
+                      ownerId: null,
                     },
-                  },
-                ],
-              },
-            }),
-            this.handwritingFonts.getActive(
-              order.handwritingProfileId,
-              transaction,
-            ),
-            transaction.compilerConfigurationVersion.findFirst({
-              where: { status: CompilerConfigurationStatus.ACTIVE },
-              orderBy: { version: 'desc' },
-            }),
-            transaction.orderToolSelection.findMany({
-              where: { orderId, analysisId: analysis.id },
-            }),
-          ]);
-        if (profile === null) {
-          throw new ConflictException('Handwriting profile is unavailable');
-        }
-        if (configurationRecord === null) {
-          throw new ConflictException(
-            'Active compiler configuration is required',
+                    {
+                      type: HandwritingProfileType.CUSTOM,
+                      ownerId: order.userId,
+                      preparation: {
+                        is: { status: HandwritingPreparationStatus.COMPLETED },
+                      },
+                    },
+                  ],
+                },
+              }),
+              this.handwritingFonts.getActive(
+                order.handwritingProfileId,
+                transaction,
+              ),
+              transaction.compilerConfigurationVersion.findFirst({
+                where: { status: CompilerConfigurationStatus.ACTIVE },
+                orderBy: { version: 'desc' },
+              }),
+              transaction.orderToolSelection.findMany({
+                where: { orderId, analysisId: analysis.id },
+              }),
+            ]);
+          if (profile === null) {
+            throw new ConflictException('Handwriting profile is unavailable');
+          }
+          if (configurationRecord === null) {
+            throw new ConflictException(
+              'Active compiler configuration is required',
+            );
+          }
+          const configuration = parseCompilerConfiguration(
+            configurationRecord.configuration,
           );
-        }
-        const configuration = parseCompilerConfiguration(
-          configurationRecord.configuration,
-        );
-        if (
-          configurationChecksum(configuration) !== configurationRecord.checksum
-        ) {
-          throw new ConflictException(
-            'Compiler configuration checksum mismatch',
+          if (
+            configurationChecksum(configuration) !==
+            configurationRecord.checksum
+          ) {
+            throw new ConflictException(
+              'Compiler configuration checksum mismatch',
+            );
+          }
+          const contentCategories: ContentCategory[] = ['MAIN_TEXT'];
+          if (contentCount(analysis.contentSummary, 'headings') > 0)
+            contentCategories.push('HEADINGS');
+          if (
+            contentFlag(analysis.contentSummary, 'bold') ||
+            contentFlag(analysis.contentSummary, 'italic') ||
+            contentFlag(analysis.contentSummary, 'underline') ||
+            contentCount(analysis.contentSummary, 'textColors') > 0
+          ) {
+            contentCategories.push('EMPHASIS');
+          }
+          const toolsByCategory = Object.fromEntries(
+            selections.map((selection) => [
+              selection.category,
+              selection.toolId,
+            ]),
+          ) as Partial<Record<ContentCategory, string>>;
+          const missingCategory = contentCategories.find(
+            (category) => toolsByCategory[category] === undefined,
           );
-        }
-        const contentCategories: ContentCategory[] = ['MAIN_TEXT'];
-        if (contentCount(analysis.contentSummary, 'headings') > 0)
-          contentCategories.push('HEADINGS');
-        if (
-          contentFlag(analysis.contentSummary, 'bold') ||
-          contentFlag(analysis.contentSummary, 'italic') ||
-          contentFlag(analysis.contentSummary, 'underline') ||
-          contentCount(analysis.contentSummary, 'textColors') > 0
-        ) {
-          contentCategories.push('EMPHASIS');
-        }
-        const toolsByCategory = Object.fromEntries(
-          selections.map((selection) => [selection.category, selection.toolId]),
-        ) as Partial<Record<ContentCategory, string>>;
-        const missingCategory = contentCategories.find(
-          (category) => toolsByCategory[category] === undefined,
-        );
-        if (missingCategory !== undefined) {
-          throw new ConflictException(
-            `Tool mapping is required for ${missingCategory}`,
-          );
-        }
-        const compilationId = randomUUID();
-        const createdAt = new Date();
-        const input: CompilationInput = {
-          schemaVersion: 1,
-          compilationId,
-          orderId,
-          orderVersion: order.version,
-          sourceFileId: source.id,
-          sourceSha256: source.sha256,
-          documentAnalysisId: analysis.id,
-          documentAnalysisVersion: analysis.version,
-          parserVersion: PARSER_VERSION,
-          renderer: {
-            name: analysis.rendererName,
-            version: analysis.rendererVersion,
-          },
-          pageCount: analysis.pageCount,
-          paperSizes: analysis.paperSizes,
-          contentCategories,
-          handwritingProfileId: order.handwritingProfileId,
-          handwritingAsset: {
-            id: handwritingFont.id,
-            version: handwritingFont.version,
-            sha256: handwritingFont.checksum,
-          },
-          toolsByCategory,
-          density: { glyphHeightMm: 5, letterSpacingMm: 0.6 },
-          compilerConfiguration: {
-            id: configurationRecord.id,
-            version: configurationRecord.version,
-            checksum: configurationRecord.checksum,
-          },
-          createdAt: createdAt.toISOString(),
-        };
-        const compilation = await transaction.compilation.create({
-          data: {
-            id: compilationId,
+          if (missingCategory !== undefined) {
+            throw new ConflictException(
+              `Tool mapping is required for ${missingCategory}`,
+            );
+          }
+          const compilationId = randomUUID();
+          const createdAt = new Date();
+          const input: CompilationInput = {
+            schemaVersion: 1,
+            compilationId,
             orderId,
+            orderVersion: order.version,
             sourceFileId: source.id,
+            sourceSha256: source.sha256,
             documentAnalysisId: analysis.id,
+            documentAnalysisVersion: analysis.version,
+            parserVersion: PARSER_VERSION,
+            renderer: {
+              name: analysis.rendererName,
+              version: analysis.rendererVersion,
+            },
+            pageCount: analysis.pageCount,
+            paperSizes: analysis.paperSizes,
+            contentCategories,
             handwritingProfileId: order.handwritingProfileId,
-            handwritingAssetId: handwritingFont.id,
-            compilerConfigurationId: configurationRecord.id,
-            requestedByUserId: admin.id,
-            inputSnapshot: input as unknown as Prisma.InputJsonValue,
-            inputChecksum: semanticInputChecksum(input),
-            compilerVersion: COMPILER_VERSION,
-            configurationVersion: configurationRecord.version,
-            createdAt,
-          },
-        });
-        await transaction.compilationJob.create({
-          data: { compilationId, idempotencyKey },
-        });
-        await transaction.orderEvent.create({
-          data: {
-            orderId,
-            type: 'COMPILATION_QUEUED',
-            actorKind: 'ADMIN',
-            actorUserId: admin.id,
-            idempotencyKey: `compilation:${compilationId}:queued`,
-            metadata: { compilationId },
-          },
-        });
-        await transaction.adminAuditEvent.create({
-          data: {
-            actorUserId: admin.id,
-            action: 'START_COMPILATION',
-            entityType: 'Compilation',
-            entityId: compilationId,
-            metadata: { orderId },
-          },
-        });
-        return compilation;
-      });
+            handwritingAsset: {
+              id: handwritingFont.id,
+              version: handwritingFont.version,
+              sha256: handwritingFont.checksum,
+            },
+            toolsByCategory,
+            density: { glyphHeightMm: 5, letterSpacingMm: 0.6 },
+            compilerConfiguration: {
+              id: configurationRecord.id,
+              version: configurationRecord.version,
+              checksum: configurationRecord.checksum,
+            },
+            createdAt: createdAt.toISOString(),
+          };
+          const compilation = await transaction.compilation.create({
+            data: {
+              id: compilationId,
+              orderId,
+              sourceFileId: source.id,
+              documentAnalysisId: analysis.id,
+              handwritingProfileId: order.handwritingProfileId,
+              handwritingAssetId: handwritingFont.id,
+              compilerConfigurationId: configurationRecord.id,
+              requestedByUserId: admin.id,
+              inputSnapshot: input as unknown as Prisma.InputJsonValue,
+              inputChecksum: semanticInputChecksum(input),
+              compilerVersion: COMPILER_VERSION,
+              configurationVersion: configurationRecord.version,
+              createdAt,
+            },
+          });
+          await transaction.compilationJob.create({
+            data: { compilationId, idempotencyKey },
+          });
+          await transaction.orderEvent.create({
+            data: {
+              orderId,
+              type: 'COMPILATION_QUEUED',
+              actorKind: 'ADMIN',
+              actorUserId: admin.id,
+              idempotencyKey: `compilation:${compilationId}:queued`,
+              metadata: { compilationId },
+            },
+          });
+          await transaction.adminAuditEvent.create({
+            data: {
+              actorUserId: admin.id,
+              action: 'START_COMPILATION',
+              entityType: 'Compilation',
+              entityId: compilationId,
+              metadata: { orderId },
+            },
+          });
+          return compilation;
+        },
+        {
+          maxWait: 15_000,
+          timeout: 30_000,
+        },
+      );
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         const existing = await this.prisma.compilationJob.findUnique({

@@ -6,7 +6,7 @@ import { SYSTEM_HANDWRITING_RELEASES } from '../compiler/handwriting/system-hand
 import { checksum } from '../pricing/pricing-rules.js';
 
 export const CATALOG_BOOTSTRAP_MANIFEST = {
-  release: '2026-11-13.1',
+  release: '2026-11-14.1',
   tariffs: [
     {
       code: TariffCode.BASIC,

@@ -29,6 +29,7 @@ export class DeliveryWorkerService
   ) {}
 
   onApplicationBootstrap(): void {
+    if (process.env.NODE_ENV === 'test') return;
     this.timer = setInterval(() => void this.runSafely(), POLL_INTERVAL_MS);
     this.timer.unref();
     void this.runSafely();
@@ -43,18 +44,48 @@ export class DeliveryWorkerService
     this.running = true;
     try {
       if (await this.processDeliveryEvent()) return;
+      if (await this.reconcileMissingDelivery()) return;
+      const staleBefore = new Date(Date.now() - 15 * 60_000);
+      await this.prisma.deliveryJob.updateMany({
+        where: {
+          status: DeliveryJobStatus.PROCESSING,
+          attempts: { gte: 5 },
+          lockedAt: { lt: staleBefore },
+        },
+        data: {
+          status: DeliveryJobStatus.FAILED,
+          lockedAt: null,
+          lastErrorCode: 'DELIVERY_JOB_LEASE_EXHAUSTED',
+        },
+      });
       const job = await this.prisma.deliveryJob.findFirst({
         where: {
-          status: DeliveryJobStatus.PENDING,
           attempts: { lt: 5 },
           availableAt: { lte: new Date() },
+          OR: [
+            { status: DeliveryJobStatus.PENDING },
+            {
+              status: DeliveryJobStatus.PROCESSING,
+              lockedAt: { lt: staleBefore },
+            },
+          ],
         },
         orderBy: { createdAt: 'asc' },
         include: { proposal: true, delivery: true },
       });
       if (job === null) return;
       const claimed = await this.prisma.deliveryJob.updateMany({
-        where: { id: job.id, status: DeliveryJobStatus.PENDING },
+        where: {
+          id: job.id,
+          attempts: job.attempts,
+          OR: [
+            { status: DeliveryJobStatus.PENDING },
+            {
+              status: DeliveryJobStatus.PROCESSING,
+              lockedAt: { lt: staleBefore },
+            },
+          ],
+        },
         data: {
           status: DeliveryJobStatus.PROCESSING,
           attempts: { increment: 1 },
@@ -217,6 +248,35 @@ export class DeliveryWorkerService
       });
       throw error;
     }
+    return true;
+  }
+
+  private async reconcileMissingDelivery(): Promise<boolean> {
+    const readyOrder = await this.prisma.order.findFirst({
+      where: {
+        status: 'READY',
+        deliveries: { none: { type: 'FINAL_DELIVERY' } },
+      },
+      orderBy: { updatedAt: 'asc' },
+      select: { id: true },
+    });
+    if (readyOrder !== null) {
+      await this.deliveries.ensureFinalDelivery(readyOrder.id);
+      return true;
+    }
+    const heldNotebookJob = await this.prisma.productionJob.findFirst({
+      where: {
+        mediaAvailable: false,
+        order: {
+          selectedMediaType: { is: { kind: 'CLIENT_NOTEBOOK' } },
+          deliveries: { none: { type: 'CLIENT_NOTEBOOK_INTAKE' } },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+      select: { orderId: true },
+    });
+    if (heldNotebookJob === null) return false;
+    await this.deliveries.ensureNotebookIntake(heldNotebookJob.orderId);
     return true;
   }
 

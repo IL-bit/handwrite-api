@@ -29,6 +29,7 @@ export class PaymentsWorker
   ) {}
 
   onApplicationBootstrap(): void {
+    if (process.env.NODE_ENV === 'test') return;
     this.timer = setInterval(() => void this.runSafely(), JOB_INTERVAL_MS);
     this.timer.unref();
     void this.runSafely();
@@ -43,6 +44,18 @@ export class PaymentsWorker
     this.running = true;
     try {
       const staleBefore = new Date(now.getTime() - JOB_LEASE_MS);
+      await this.prisma.paymentJob.updateMany({
+        where: {
+          status: PaymentJobStatus.PROCESSING,
+          attempts: { gte: MAX_JOB_ATTEMPTS },
+          lockedAt: { lt: staleBefore },
+        },
+        data: {
+          status: PaymentJobStatus.FAILED,
+          lockedAt: null,
+          lastErrorCode: 'PAYMENT_JOB_LEASE_EXHAUSTED',
+        },
+      });
       const job = await this.prisma.paymentJob.findFirst({
         where: {
           type: PaymentJobType.EXPIRE_INVOICE,

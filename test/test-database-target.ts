@@ -5,7 +5,15 @@ const ALLOWED_TEST_DATABASE_HOSTS = new Set([
 ]);
 const ALLOWED_TEST_DATABASE_NAMES = new Set(['handwrite_test']);
 
-export function validateTestDatabaseUrl(value: string): string {
+type TestDatabaseTargetOptions = {
+  allowedHosts?: readonly string[];
+  allowedDatabaseNames?: readonly string[];
+};
+
+export function validateTestDatabaseUrl(
+  value: string,
+  options: TestDatabaseTargetOptions = {},
+): string {
   let url: URL;
   try {
     url = new URL(value);
@@ -16,16 +24,24 @@ export function validateTestDatabaseUrl(value: string): string {
   if (url.protocol !== 'postgresql:' && url.protocol !== 'postgres:') {
     throw new Error('TEST_DATABASE_URL must use the PostgreSQL protocol');
   }
-  if (!ALLOWED_TEST_DATABASE_HOSTS.has(url.hostname)) {
+  const allowedHosts = new Set([
+    ...ALLOWED_TEST_DATABASE_HOSTS,
+    ...(options.allowedHosts ?? []),
+  ]);
+  if (!allowedHosts.has(url.hostname)) {
     throw new Error(
-      `TEST_DATABASE_URL host must be one of: ${[...ALLOWED_TEST_DATABASE_HOSTS].join(', ')}`,
+      `TEST_DATABASE_URL host must be one of: ${[...allowedHosts].join(', ')}`,
     );
   }
 
   const databaseName = decodeURIComponent(url.pathname.slice(1));
-  if (!ALLOWED_TEST_DATABASE_NAMES.has(databaseName)) {
+  const allowedDatabaseNames = new Set([
+    ...ALLOWED_TEST_DATABASE_NAMES,
+    ...(options.allowedDatabaseNames ?? []),
+  ]);
+  if (!allowedDatabaseNames.has(databaseName)) {
     throw new Error(
-      `TEST_DATABASE_URL database must be one of: ${[...ALLOWED_TEST_DATABASE_NAMES].join(', ')}`,
+      `TEST_DATABASE_URL database must be one of: ${[...allowedDatabaseNames].join(', ')}`,
     );
   }
 

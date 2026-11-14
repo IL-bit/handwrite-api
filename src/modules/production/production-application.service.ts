@@ -94,7 +94,11 @@ export class ProductionApplicationService {
           });
           return job;
         },
-        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+          maxWait: 15_000,
+          timeout: 30_000,
+        },
       );
     } catch (error) {
       if (isConcurrentWrite(error)) {

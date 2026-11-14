@@ -74,6 +74,7 @@ export class CatalogReadinessService
   }
 
   onApplicationBootstrap(): void {
+    if (process.env.NODE_ENV === 'test') return;
     this.timer = setInterval(
       () => void this.reconcile().catch(() => undefined),
       15 * 60 * 1_000,
@@ -199,55 +200,6 @@ export class CatalogReadinessService
         repairAction: 'admin:tariffs',
         repairLabel: '✅ Активировать тариф',
       });
-    }
-    for (const expected of CATALOG_BOOTSTRAP_MANIFEST.tariffs) {
-      const tariff = tariffs.find(({ code }) => code === expected.code);
-      const current = tariff?.versions.find(
-        (version) =>
-          version.validFrom <= at &&
-          (version.validTo === null || version.validTo > at),
-      );
-      if (tariff === undefined || !tariff.isActive || current === undefined) {
-        add({
-          code: 'CANONICAL_TARIFF_MISSING',
-          severity: CatalogIssueSeverity.BLOCKING,
-          title: `Тариф ${expected.code} не готов`,
-          explanation:
-            'Стартовый каталог должен содержать действующую утверждённую редакцию.',
-          affectedClientFlow: 'Выбор тарифа',
-          repairAction: 'admin:tariffs',
-          repairLabel: '📋 Проверить тарифы',
-          entityId: expected.code,
-          group: 'TARIFFS',
-        });
-        continue;
-      }
-      const matches =
-        current.displayName === expected.displayName &&
-        current.description === expected.description &&
-        current.pricePerPageKgs.equals(expected.pricePerPageKgs) &&
-        current.includedDrawingType === expected.includedDrawingType &&
-        current.includedDrawingCount === expected.includedDrawingCount;
-      const publishedPrice = rules?.tariffPricesByVersion[current.id];
-      if (
-        !matches ||
-        (publishedPrice !== undefined &&
-          publishedPrice !== expected.pricePerPageKgs)
-      ) {
-        add({
-          code: 'CANONICAL_TARIFF_INVALID',
-          severity: CatalogIssueSeverity.BLOCKING,
-          title: `Условия тарифа ${expected.code} не соответствуют утверждённым`,
-          explanation:
-            'Восстановите актуальную immutable-версию через bootstrap.',
-          affectedClientFlow: 'Выбор тарифа и расчёт',
-          repairAction: 'admin:catalog:readiness',
-          repairLabel: '🔄 Проверить снова',
-          entityId: current.id,
-          state: 'INVALID_VALUE',
-          group: 'TARIFFS',
-        });
-      }
     }
     for (const tariff of activeTariffs) {
       const current = tariff.versions.find(
@@ -499,7 +451,10 @@ export class CatalogReadinessService
         const draftValue = draftRules?.mediaPrices?.[item.id];
         add({
           code: 'MEDIA_PRICING_RULE_MISSING',
-          severity: CatalogIssueSeverity.BLOCKING,
+          severity:
+            item.kind === 'CLIENT_NOTEBOOK'
+              ? CatalogIssueSeverity.WARNING
+              : CatalogIssueSeverity.BLOCKING,
           title:
             draftValue === undefined
               ? `Для носителя «${item.displayName}» нет цены`
@@ -643,26 +598,6 @@ export class CatalogReadinessService
               scope: 'DRAWING_ORDER',
               ...(draftValue === undefined ? {} : { draftValue }),
             });
-          } else if (
-            rules.drawingPricesByTypeAndComplexity[key] !==
-            CATALOG_BOOTSTRAP_MANIFEST.drawingPricesByTypeAndComplexity[
-              key as keyof typeof CATALOG_BOOTSTRAP_MANIFEST.drawingPricesByTypeAndComplexity
-            ]
-          ) {
-            add({
-              code: 'DRAWING_PRICING_RULE_INVALID',
-              severity: CatalogIssueSeverity.WARNING,
-              title: `Неверная доплата для ${type} · ${complexity}`,
-              explanation:
-                'Опубликованное значение отличается от утверждённой матрицы.',
-              affectedClientFlow: 'Расчёт документа с рисунками',
-              repairAction: 'admin:pricing:rules:drawing',
-              repairLabel: `💰 Исправить ${type} · ${complexity}`,
-              entityId: key,
-              state: 'INVALID_VALUE',
-              group: 'DRAWINGS',
-              scope: 'DRAWING_ORDER',
-            });
           }
         }
       }
@@ -755,12 +690,8 @@ export class CatalogReadinessService
     const tariffIds = new Set(
       tariffs.flatMap((tariff) => tariff.versions.map(({ id }) => id)),
     );
-    const activeToolIds = new Set(
-      tools.filter(({ isActive }) => isActive).map(({ id }) => id),
-    );
-    const activeMediaIds = new Set(
-      media.filter(({ isActive }) => isActive).map(({ id }) => id),
-    );
+    const knownToolIds = new Set(tools.map(({ id }) => id));
+    const knownMediaIds = new Set(media.map(({ id }) => id));
     const activeProfileIds = new Set(
       profiles
         .filter(({ status }) => status === HandwritingProfileStatus.ACTIVE)
@@ -771,14 +702,14 @@ export class CatalogReadinessService
         (id) => !tariffIds.has(id),
       ),
       ...Object.keys(rules.mediaPrices ?? {}).filter(
-        (id) => !activeMediaIds.has(id),
+        (id) => !knownMediaIds.has(id),
       ),
       ...Object.keys(rules.handwritingCoefficients ?? {}).filter(
         (id) => !activeProfileIds.has(id) && id !== 'CUSTOM_DEFAULT',
       ),
       ...Object.keys(rules.toolChargesByToolAndCategory ?? {})
         .map((key) => key.split(':')[0] ?? '')
-        .filter((id) => !activeToolIds.has(id)),
+        .filter((id) => !knownToolIds.has(id)),
     ];
     for (const entityId of new Set(orphan)) {
       add({

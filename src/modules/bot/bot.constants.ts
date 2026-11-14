@@ -21,6 +21,7 @@ export const BOT_CALLBACKS = {
   ADMIN_PRODUCTION: 'admin:production',
   ADMIN_ARCHIVE: 'admin:archive',
   ADMIN_DELIVERY: 'admin:delivery',
+  ADMIN_SUPPORT: 'admin:support',
   ADMIN_SYSTEM: 'admin:system',
   ADMIN_TARIFFS: 'admin:tariffs',
   ADMIN_TARIFF_CREATE: 'admin:tariff:new',

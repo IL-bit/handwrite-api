@@ -58,19 +58,49 @@ export class ArchiveWorkerService
     if (this.running) return;
     this.running = true;
     try {
-      if (await this.processProductionEvent()) return;
+      if (await this.processDeliveryEvent()) return;
+      if (await this.reconcileCompletedOrder()) return;
+      const staleBefore = new Date(Date.now() - 15 * 60_000);
+      await this.prisma.archiveJob.updateMany({
+        where: {
+          status: ArchiveJobStatus.PROCESSING,
+          attempts: { gte: 5 },
+          lockedAt: { lt: staleBefore },
+        },
+        data: {
+          status: ArchiveJobStatus.FAILED,
+          lockedAt: null,
+          lastErrorCode: 'ARCHIVE_JOB_LEASE_EXHAUSTED',
+        },
+      });
       const job = await this.prisma.archiveJob.findFirst({
         where: {
-          status: ArchiveJobStatus.PENDING,
           attempts: { lt: 5 },
           availableAt: { lte: new Date() },
+          OR: [
+            { status: ArchiveJobStatus.PENDING },
+            {
+              status: ArchiveJobStatus.PROCESSING,
+              lockedAt: { lt: staleBefore },
+            },
+          ],
         },
         orderBy: { createdAt: 'asc' },
         include: { archive: true },
       });
       if (job === null) return;
       const claimed = await this.prisma.archiveJob.updateMany({
-        where: { id: job.id, status: ArchiveJobStatus.PENDING },
+        where: {
+          id: job.id,
+          attempts: job.attempts,
+          OR: [
+            { status: ArchiveJobStatus.PENDING },
+            {
+              status: ArchiveJobStatus.PROCESSING,
+              lockedAt: { lt: staleBefore },
+            },
+          ],
+        },
         data: {
           status: ArchiveJobStatus.PROCESSING,
           lockedAt: new Date(),
@@ -247,10 +277,10 @@ export class ArchiveWorkerService
     });
   }
 
-  private async processProductionEvent(): Promise<boolean> {
+  private async processDeliveryEvent(): Promise<boolean> {
     const message = await this.prisma.outboxMessage.findFirst({
       where: {
-        eventType: 'production.completed.v1',
+        eventType: 'delivery.confirmed.v1',
         processedAt: null,
         attempts: { lt: 10 },
         availableAt: { lte: new Date() },
@@ -266,13 +296,13 @@ export class ArchiveWorkerService
       typeof payload.orderId === 'string'
         ? payload.orderId
         : null;
-    if (orderId === null) throw new Error('INVALID_PRODUCTION_EVENT');
+    if (orderId === null) throw new Error('INVALID_DELIVERY_EVENT');
     try {
       const order = await this.prisma.order.findUnique({
         where: { id: orderId },
         select: { status: true },
       });
-      if (order?.status === 'READY')
+      if (order?.status === 'COMPLETED')
         await this.archives.ensureFinalArchive(orderId);
       await this.prisma.outboxMessage.updateMany({
         where: { id: message.id, processedAt: null },
@@ -293,6 +323,36 @@ export class ArchiveWorkerService
       });
       throw error;
     }
+    return true;
+  }
+
+  private async reconcileCompletedOrder(): Promise<boolean> {
+    const orders = await this.prisma.order.findMany({
+      where: { status: 'COMPLETED' },
+      orderBy: { updatedAt: 'asc' },
+      take: 20,
+      select: {
+        id: true,
+        version: true,
+        archives: {
+          orderBy: { version: 'desc' },
+          take: 1,
+          select: { sourceSnapshot: true },
+        },
+      },
+    });
+    const order = orders.find((candidate) => {
+      const snapshot = candidate.archives[0]?.sourceSnapshot;
+      return (
+        typeof snapshot !== 'object' ||
+        snapshot === null ||
+        Array.isArray(snapshot) ||
+        snapshot.orderStatus !== 'COMPLETED' ||
+        snapshot.orderVersion !== candidate.version
+      );
+    });
+    if (order === undefined) return false;
+    await this.archives.ensureFinalArchive(order.id);
     return true;
   }
 

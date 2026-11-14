@@ -90,6 +90,15 @@ describe('Telegram bot (e2e with fake transport)', () => {
     await prisma.processedTelegramUpdate.deleteMany({
       where: { updateId: { in: usedUpdateIds } },
     });
+    await prisma.botNotification.deleteMany({
+      where: {
+        user: {
+          telegramId: {
+            in: [BigInt(clientId), BigInt(blockedClientId), BigInt(adminId)],
+          },
+        },
+      },
+    });
     await prisma.user.deleteMany({
       where: {
         telegramId: {

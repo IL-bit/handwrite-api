@@ -894,18 +894,6 @@ export class PlotterGatewayService {
         })}::jsonb
       ) ON CONFLICT ("idempotency_key") DO NOTHING
     `);
-    await transaction.$executeRaw(Prisma.sql`
-      INSERT INTO "outbox_messages" (
-        "id", "event_type", "aggregate_type", "aggregate_id", "payload",
-        "idempotency_key"
-      ) VALUES (
-        ${randomUUID()}, 'production.completed.v1', 'ProductionJob',
-        ${job.productionJobId}, ${JSON.stringify({
-          productionJobId: job.productionJobId,
-          orderId: job.orderId,
-        })}::jsonb, ${`outbox:production:${job.productionJobId}:completed`}
-      ) ON CONFLICT ("idempotency_key") DO NOTHING
-    `);
     return {
       completionReceipt: {
         assignmentId: assignment.id,

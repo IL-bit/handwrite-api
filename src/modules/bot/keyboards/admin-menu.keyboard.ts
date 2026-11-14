@@ -26,6 +26,7 @@ export function createAdminMenu(): BotInlineKeyboard {
       ],
       [{ text: '🗄 Архивы', callback_data: BOT_CALLBACKS.ADMIN_ARCHIVE }],
       [{ text: '🤝 Выдача', callback_data: BOT_CALLBACKS.ADMIN_DELIVERY }],
+      [{ text: '💬 Поддержка', callback_data: BOT_CALLBACKS.ADMIN_SUPPORT }],
       [
         {
           text: '📊 Состояние системы',

@@ -17,3 +17,5 @@ Use Railway structured logs and CPU/memory/network metrics first. Poll `/health/
 | backup restore overdue               | no successful drill in owner interval          | high/owner        | schedule isolated restore drill             |
 
 Owner must set SLOs after load tests: availability, Telegram latency, max analysis/compiler/archive job age, payment review time, heartbeat detection, RPO and RTO. Record CPU, memory, DB connections, temp disk, storage bandwidth and job latency for representative DOCX/archive workloads. Do not load-test physical motion.
+
+The admin action `Состояние системы` lists terminal document, payment, compilation, handwriting, archive, delivery, Telegram notification and outbox failures. Retry is available only through the shown allowlisted action, requires confirmation, rechecks terminal state server-side and writes `OPERATIONAL_JOB_RETRIED` to the admin audit log. Do not reset attempts or locks with ad-hoc SQL.

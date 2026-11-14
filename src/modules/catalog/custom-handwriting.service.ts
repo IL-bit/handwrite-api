@@ -90,6 +90,7 @@ export class CustomHandwritingService
   ) {}
 
   onApplicationBootstrap(): void {
+    if (process.env.NODE_ENV === 'test') return;
     this.workerTimer = setInterval(
       () => void this.processNext().catch(() => undefined),
       5_000,

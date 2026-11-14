@@ -375,3 +375,19 @@ clean migrations
 3. No DB migration/reset, S3 write, Telegram send, payment or physical plotter action executed.
 4. Source/import/FSM/callback/worker/outbox trace completed.
 5. Only the two audit Markdown outputs were added.
+
+## 18. Post-remediation verification — 2026-11-15
+
+Исторические результаты разделов 1–17 описывают состояние аудита до исправлений. После реализации remediation выделенная пустая Railway PostgreSQL была подключена через явный test-only allowlist без сохранения credentials в репозитории.
+
+Подтверждено на реальной PostgreSQL:
+
+- все 15 migrations применились с нуля; повторный `migrate deploy` сообщает об отсутствии pending migrations;
+- `npm run test:integration`: 6 suites, 10 tests — PASS;
+- `npm run test:e2e`: 3 suites, 14 tests — PASS;
+- конкурентные users/orders/payments/compiler/production сценарии и DB trigger неизменяемости verified plotter profile выполнены фактически;
+- локально после исправлений: `npm test` — 52 suites / 192 tests, `build`, `lint`, `format:check` и `security:secrets` — PASS.
+
+Во время удалённого прогона дополнительно исправлены bounded transaction waits/retry для payment, compiler и production, безопасный explicit allowlist удалённой test database, а также изоляция polling workers от Jest lifecycle.
+
+PostgreSQL migration/integration/e2e больше не относятся к `UNVERIFIED`. Полный пользовательский заказ всё ещё нельзя объявить фактически пройденным без Telegram staging, S3 contract, LibreOffice, handwriting runtime, compiler/plotter runtime и платёжных fixtures.

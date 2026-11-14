@@ -18,4 +18,30 @@ describe('validateTestDatabaseUrl', () => {
   ])('rejects a production-like or malformed target: %s', (value) => {
     expect(() => validateTestDatabaseUrl(value)).toThrow();
   });
+
+  it('accepts an explicitly allowlisted remote test target', () => {
+    const value = 'postgresql://user:password@test-db.example.com:5432/railway';
+
+    expect(
+      validateTestDatabaseUrl(value, {
+        allowedHosts: ['test-db.example.com'],
+        allowedDatabaseNames: ['railway'],
+      }),
+    ).toBe(new URL(value).toString());
+  });
+
+  it('still requires both the remote host and database name to be allowlisted', () => {
+    const value = 'postgresql://user:password@test-db.example.com:5432/railway';
+
+    expect(() =>
+      validateTestDatabaseUrl(value, {
+        allowedHosts: ['test-db.example.com'],
+      }),
+    ).toThrow();
+    expect(() =>
+      validateTestDatabaseUrl(value, {
+        allowedDatabaseNames: ['railway'],
+      }),
+    ).toThrow();
+  });
 });

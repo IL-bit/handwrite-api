@@ -333,27 +333,6 @@ export class InvoicesService {
                 availableAt: expiresAt,
               },
             }),
-            transaction.paymentJob.create({
-              data: {
-                type: PaymentJobType.SEND_INVOICE_MESSAGE,
-                invoiceId: invoice.id,
-                idempotencyKey: `send-invoice:${invoice.id}`,
-              },
-            }),
-            transaction.outboxMessage.create({
-              data: {
-                eventType: 'invoice.issued.v1',
-                aggregateType: 'Invoice',
-                aggregateId: invoice.id,
-                idempotencyKey: `invoice.issued:${invoice.id}`,
-                payload: {
-                  invoiceId: invoice.id,
-                  orderId: invoice.orderId,
-                  method,
-                  expiresAt: expiresAt.toISOString(),
-                },
-              },
-            }),
             transaction.orderEvent.create({
               data: {
                 orderId: invoice.orderId,

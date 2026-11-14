@@ -65,6 +65,7 @@ export function buildArchiveReport(snapshot: ArchiveSourceSnapshot): string {
     '',
     `- Order: ${escapeMarkdown(snapshot.orderPublicId)}`,
     `- Order version: ${snapshot.orderVersion}`,
+    `- Order status: ${snapshot.orderStatus}`,
     `- Compiler: ${escapeMarkdown(snapshot.compilerVersion)}`,
     `- Payment confirmed: ${snapshot.paymentConfirmed ? 'yes' : 'no'}`,
     `- Receipt included: no`,
@@ -119,6 +120,7 @@ export function buildArchiveManifest(input: {
     ),
     orderSummary: {
       version: input.snapshot.orderVersion,
+      status: input.snapshot.orderStatus,
       paymentConfirmed: input.snapshot.paymentConfirmed,
     },
     productionSummary: {
@@ -151,6 +153,7 @@ export function parseArchiveManifest(value: unknown): ArchiveManifest {
     Number.isNaN(Date.parse(manifest.generatedAt)) ||
     !/^[a-f0-9]{64}$/.test(manifest.sourceSnapshotChecksum) ||
     !Array.isArray(manifest.entries) ||
+    manifest.orderSummary?.status !== 'COMPLETED' ||
     manifest.receiptPolicy?.included !== false ||
     manifest.retentionPolicy?.startsAfterConfirmedDownload !== true ||
     manifest.retentionPolicy.hours !== 48
@@ -183,6 +186,7 @@ export function parseArchiveSnapshot(value: unknown): ArchiveSourceSnapshot {
     !Number.isSafeInteger(snapshot.schemaVersion) ||
     typeof snapshot.orderId !== 'string' ||
     typeof snapshot.orderPublicId !== 'string' ||
+    snapshot.orderStatus !== 'COMPLETED' ||
     typeof snapshot.compilerVersion !== 'string' ||
     !Array.isArray(snapshot.entries) ||
     snapshot.receiptIncluded !== false

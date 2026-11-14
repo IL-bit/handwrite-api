@@ -144,6 +144,30 @@ export class SupportService {
     });
   }
 
+  async listForAdmin(admin: User) {
+    this.assertAdmin(admin);
+    const tickets = await this.prisma.supportTicket.findMany({
+      where: { status: { not: SupportTicketStatus.CLOSED } },
+      orderBy: { updatedAt: 'desc' },
+      take: 50,
+      include: {
+        order: { select: { publicId: true } },
+        messages: { orderBy: { createdAt: 'desc' }, take: 1 },
+      },
+    });
+    const priority: Record<SupportTicketStatus, number> = {
+      WAITING_FOR_ADMIN: 0,
+      OPEN: 1,
+      WAITING_FOR_USER: 2,
+      CLOSED: 3,
+    };
+    return tickets.sort(
+      (left, right) =>
+        priority[left.status] - priority[right.status] ||
+        right.updatedAt.getTime() - left.updatedAt.getTime(),
+    );
+  }
+
   async getOwn(user: User, ticketId: string) {
     const ticket = await this.prisma.supportTicket.findFirst({
       where: { id: ticketId, userId: user.id },

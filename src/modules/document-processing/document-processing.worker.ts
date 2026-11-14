@@ -52,6 +52,7 @@ export class DocumentProcessingWorker
   ) {}
 
   onApplicationBootstrap(): void {
+    if (process.env.NODE_ENV === 'test') return;
     this.timer = setInterval(() => void this.runSafely(), JOB_INTERVAL_MS);
     this.timer.unref();
     void this.runSafely();
@@ -85,6 +86,18 @@ export class DocumentProcessingWorker
 
   private async processAnalysisJob(): Promise<void> {
     const staleBefore = new Date(Date.now() - JOB_LEASE_MS);
+    await this.prisma.documentJob.updateMany({
+      where: {
+        status: DocumentJobStatus.PROCESSING,
+        attempts: { gte: MAX_JOB_ATTEMPTS },
+        lockedAt: { lt: staleBefore },
+      },
+      data: {
+        status: DocumentJobStatus.FAILED,
+        lockedAt: null,
+        lastErrorCode: 'DOCUMENT_JOB_LEASE_EXHAUSTED',
+      },
+    });
     const candidate = await this.prisma.documentJob.findFirst({
       where: {
         attempts: { lt: MAX_JOB_ATTEMPTS },
@@ -191,13 +204,24 @@ export class DocumentProcessingWorker
               metadata: { analysisId: candidate.analysisId },
             },
           });
-          await transaction.telegramNotification.create({
-            data: {
+          await transaction.telegramNotification.upsert({
+            where: { documentAnalysisId: candidate.analysisId },
+            create: {
               userId: order.userId,
               documentAnalysisId: candidate.analysisId,
               type: unsupportedPaper
                 ? 'DOCUMENT_ANALYSIS_FAILED'
                 : 'DOCUMENT_ANALYSIS_COMPLETED',
+            },
+            update: {
+              type: unsupportedPaper
+                ? 'DOCUMENT_ANALYSIS_FAILED'
+                : 'DOCUMENT_ANALYSIS_COMPLETED',
+              status: 'PENDING',
+              attempts: 0,
+              availableAt: new Date(),
+              lockedAt: null,
+              lastErrorCode: null,
             },
           });
         }
@@ -259,11 +283,20 @@ export class DocumentProcessingWorker
                 },
               },
             });
-            await transaction.telegramNotification.create({
-              data: {
+            await transaction.telegramNotification.upsert({
+              where: { documentAnalysisId: candidate.analysisId },
+              create: {
                 userId: order.userId,
                 documentAnalysisId: candidate.analysisId,
                 type: 'DOCUMENT_ANALYSIS_FAILED',
+              },
+              update: {
+                type: 'DOCUMENT_ANALYSIS_FAILED',
+                status: 'PENDING',
+                attempts: 0,
+                availableAt: new Date(),
+                lockedAt: null,
+                lastErrorCode: null,
               },
             });
           }

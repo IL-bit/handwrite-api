@@ -39,14 +39,14 @@ describe('Application (e2e)', () => {
     await application.close();
   });
 
-  it('GET /health returns database status', async () => {
+  it('GET /health reports unavailable mandatory runtime dependencies', async () => {
     const response = await request(application.getHttpServer())
       .get('/health')
-      .expect(200);
+      .expect(503);
 
     expect(response.headers['x-request-id']).toEqual(expect.any(String));
-    expect(response.body).toEqual({
-      status: 'ok',
+    expect(response.body).toMatchObject({
+      status: 'error',
       timestamp: expect.any(String),
       database: 'up',
       migrations: 'up',

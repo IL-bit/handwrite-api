@@ -69,6 +69,15 @@ describe('production queue (e2e)', () => {
         },
       },
     });
+    await prisma.botNotification.deleteMany({
+      where: {
+        user: {
+          telegramId: {
+            in: [BigInt(adminTelegramId), BigInt(clientTelegramId)],
+          },
+        },
+      },
+    });
     await prisma.user.deleteMany({
       where: {
         telegramId: {
