@@ -69,6 +69,50 @@ describe('CatalogQueryService', () => {
     ]);
   });
 
+  it('offers arbitrary media codes by typed kind and accepts an explicit zero price', async () => {
+    const findFirst = jest.fn(({ where }: { where: { status: string } }) =>
+      where.status === 'PUBLISHED'
+        ? {
+            id: 'published-id',
+            version: 2,
+            rules: { mediaPrices: { 'custom-media': '0' } },
+          }
+        : {
+            id: 'draft-id',
+            version: 3,
+            rules: { mediaPrices: { 'draft-only': '10' } },
+          },
+    );
+    const service = new CatalogQueryService({
+      pricingConfigurationVersion: { findFirst },
+      mediaType: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'custom-media',
+            code: 'A4_SERVICE_MATERIAL',
+            kind: 'SEPARATE_SHEETS',
+            isActive: true,
+          },
+          {
+            id: 'draft-only',
+            code: 'OWN_PAD',
+            kind: 'CLIENT_NOTEBOOK',
+            isActive: true,
+          },
+        ]),
+      },
+    } as never);
+
+    await expect(service.listPricedMediaTypes()).resolves.toEqual([
+      expect.objectContaining({
+        id: 'custom-media',
+        code: 'A4_SERVICE_MATERIAL',
+        kind: 'SEPARATE_SHEETS',
+        priceKgs: '0',
+      }),
+    ]);
+  });
+
   it('returns ready system fonts first and queries custom fonts by owner', async () => {
     const findMany = jest
       .fn()

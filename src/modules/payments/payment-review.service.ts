@@ -139,6 +139,27 @@ export class PaymentReviewService {
         const fullyPaid = allInvoiceObligationsPaid && allAdjustmentsPaid;
         if (fullyPaid) {
           if (attempt.invoice.order.status === OrderStatus.AWAITING_PAYMENT) {
+            const reservation = await transaction.capacityReservation.findFirst(
+              {
+                where: {
+                  orderId: attempt.invoice.orderId,
+                  status: 'HELD',
+                  expiresAt: { gte: attempt.submittedAt },
+                },
+                orderBy: { createdAt: 'desc' },
+              },
+            );
+            if (reservation === null) {
+              throw new ConflictException(
+                'Capacity reservation expired before payment',
+              );
+            }
+            await transaction.capacityReservation.update({
+              where: { id: reservation.id },
+              data: { status: 'CONSUMED' },
+            });
+          }
+          if (attempt.invoice.order.status === OrderStatus.AWAITING_PAYMENT) {
             await transaction.order.updateMany({
               where: {
                 id: attempt.invoice.orderId,

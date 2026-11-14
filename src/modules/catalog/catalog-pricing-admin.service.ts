@@ -1,6 +1,10 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma, type User } from '../../generated/prisma/client.js';
-import { ContentCategory, ToolType } from '../../generated/prisma/enums.js';
+import {
+  ContentCategory,
+  OrderMediaType,
+  ToolType,
+} from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
 import { CatalogAdminService } from './catalog-admin.service.js';
@@ -34,6 +38,7 @@ export interface CreateToolWithPricingInput extends BaseInput {
 }
 
 export interface CreateMediaWithPricingInput extends BaseInput {
+  kind: OrderMediaType;
   requiresMeeting: boolean;
   priceKgs: string;
 }
@@ -165,6 +170,7 @@ export class CatalogPricingAdminService {
         media = await this.catalog.createMediaType(actor, {
           code: input.code,
           displayName: input.displayName,
+          kind: input.kind,
           requiresMeeting: input.requiresMeeting,
           operationId: input.operationId,
         });
@@ -254,12 +260,17 @@ export class CatalogPricingAdminService {
   }
 
   private sameMedia(
-    media: { displayName: string; requiresMeeting: boolean },
+    media: {
+      displayName: string;
+      requiresMeeting: boolean;
+      kind: OrderMediaType | null;
+    },
     input: CreateMediaWithPricingInput,
   ): boolean {
     return (
       media.displayName === input.displayName.trim() &&
-      media.requiresMeeting === input.requiresMeeting
+      media.kind === input.kind &&
+      media.requiresMeeting === (input.kind === OrderMediaType.CLIENT_NOTEBOOK)
     );
   }
 

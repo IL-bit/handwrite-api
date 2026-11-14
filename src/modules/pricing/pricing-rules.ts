@@ -16,6 +16,7 @@ const ROOT_KEYS = new Set([
   'mediaPrices',
   'handwritingCoefficients',
   'customHandwritingSetupPrices',
+  'urgencyCoefficients',
   'volumeDiscounts',
   'firstOrderDiscount',
   'minimumOrderKgs',
@@ -130,7 +131,10 @@ export function validatePricingRules(value: unknown): PricingRules {
   }
   const source = record(value, 'rules');
   assertExactKeys(source, ROOT_KEYS, 'rules');
-  if (source.schemaVersion !== PRICING_SCHEMA_VERSION) {
+  if (
+    source.schemaVersion !== 1 &&
+    source.schemaVersion !== PRICING_SCHEMA_VERSION
+  ) {
     throw new BadRequestException('unsupported pricing schemaVersion');
   }
   if (
@@ -150,7 +154,7 @@ export function validatePricingRules(value: unknown): PricingRules {
   }
 
   const rules: PricingRules = {
-    schemaVersion: PRICING_SCHEMA_VERSION,
+    schemaVersion: source.schemaVersion,
     quoteValidityMinutes: Number(source.quoteValidityMinutes),
     tariffPricesByVersion: decimalMap(
       source.tariffPricesByVersion,
@@ -197,6 +201,32 @@ export function validatePricingRules(value: unknown): PricingRules {
       source.customHandwritingSetupPrices,
       'customHandwritingSetupPrices',
     );
+  }
+  if (source.urgencyCoefficients !== undefined) {
+    const coefficients = decimalMap(
+      source.urgencyCoefficients,
+      'urgencyCoefficients',
+      COEFFICIENT_PATTERN,
+    );
+    if (
+      Object.keys(coefficients).some(
+        (key) => key !== 'STANDARD' && key !== 'EXPRESS',
+      ) ||
+      coefficients.STANDARD === undefined ||
+      !new Prisma.Decimal(coefficients.STANDARD).equals(1) ||
+      coefficients.EXPRESS === undefined ||
+      new Prisma.Decimal(coefficients.EXPRESS).lessThan(1)
+    ) {
+      throw new BadRequestException(
+        'urgency coefficients require STANDARD=1 and EXPRESS>=1',
+      );
+    }
+    rules.urgencyCoefficients = {
+      STANDARD: coefficients.STANDARD,
+      EXPRESS: coefficients.EXPRESS,
+    };
+  } else if (source.schemaVersion === PRICING_SCHEMA_VERSION) {
+    throw new BadRequestException('urgencyCoefficients are required');
   }
   if (source.volumeDiscounts !== undefined) {
     rules.volumeDiscounts = volumeDiscounts(source.volumeDiscounts);

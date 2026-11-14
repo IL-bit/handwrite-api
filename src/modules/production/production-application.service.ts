@@ -38,6 +38,7 @@ export class ProductionApplicationService {
           if (existing !== null) return existing;
           const order = await transaction.order.findUnique({
             where: { id: orderId },
+            include: { selectedMediaType: { select: { kind: true } } },
           });
           if (order === null) throw new NotFoundException('Order not found');
           if (order.productionHoldReason === 'HANDWRITING_NOT_READY') {
@@ -58,15 +59,16 @@ export class ProductionApplicationService {
                   ? ProductionServiceClass.EXPRESS
                   : ProductionServiceClass.STANDARD,
               paymentHold: false,
-              mediaAvailable: order.mediaType !== 'CLIENT_NOTEBOOK',
+              mediaAvailable:
+                order.selectedMediaType?.kind !== 'CLIENT_NOTEBOOK',
               mediaHoldReason:
-                order.mediaType === 'CLIENT_NOTEBOOK'
+                order.selectedMediaType?.kind === 'CLIENT_NOTEBOOK'
                   ? 'CLIENT_NOTEBOOK_INTAKE_REQUIRED'
                   : null,
               idempotencyKey,
             },
           });
-          if (order.mediaType === 'CLIENT_NOTEBOOK') {
+          if (order.selectedMediaType?.kind === 'CLIENT_NOTEBOOK') {
             await transaction.outboxMessage.create({
               data: {
                 eventType: 'delivery.notebook-intake-required.v1',

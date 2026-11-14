@@ -293,7 +293,8 @@ export class CatalogAdminService {
         data: {
           code: input.code,
           displayName: input.displayName.trim(),
-          requiresMeeting: input.requiresMeeting,
+          kind: input.kind,
+          requiresMeeting: input.kind === 'CLIENT_NOTEBOOK',
           metadata: input.metadata ?? {},
         },
       });
@@ -333,6 +334,33 @@ export class CatalogAdminService {
           metadata: {},
         },
       });
+    });
+  }
+
+  async setMediaTypeKind(
+    actor: User,
+    mediaTypeId: string,
+    kind: 'SEPARATE_SHEETS' | 'CLIENT_NOTEBOOK',
+  ) {
+    this.assertAdmin(actor);
+    return this.prisma.$transaction(async (transaction) => {
+      const media = await transaction.mediaType.update({
+        where: { id: mediaTypeId },
+        data: {
+          kind,
+          requiresMeeting: kind === 'CLIENT_NOTEBOOK',
+        },
+      });
+      await transaction.adminAuditEvent.create({
+        data: {
+          actorUserId: actor.id,
+          action: 'MEDIA_TYPE_KIND_CHANGED',
+          entityType: 'MediaType',
+          entityId: media.id,
+          metadata: { kind },
+        },
+      });
+      return media;
     });
   }
 

@@ -462,7 +462,26 @@ export class CatalogReadinessService
       });
     }
 
-    const activeMedia = media.filter((item) => item.isActive);
+    for (const item of media.filter((candidate) => candidate.kind === null)) {
+      add({
+        code: 'MEDIA_KIND_MISSING',
+        severity: item.isActive
+          ? CatalogIssueSeverity.BLOCKING
+          : CatalogIssueSeverity.WARNING,
+        title: `Для носителя «${item.displayName}» не задан тип`,
+        explanation:
+          'Администратор должен явно выбрать материал сервиса или носитель клиента; название и code не используются для догадок.',
+        affectedClientFlow: 'Выбор носителя',
+        repairAction: `admin:catalog:media:${item.id}`,
+        repairLabel: '📄 Задать тип носителя',
+        entityId: item.id,
+        state: 'MISSING',
+        group: 'MEDIA',
+      });
+    }
+    const activeMedia = media.filter(
+      (item) => item.isActive && item.kind !== null,
+    );
     if (activeMedia.length === 0) {
       add({
         code: 'MEDIA_MISSING',
@@ -502,7 +521,7 @@ export class CatalogReadinessService
           state: draftValue === undefined ? 'MISSING' : 'FIXED_IN_DRAFT',
           group: 'MEDIA',
           scope:
-            item.code === 'CLIENT_NOTEBOOK'
+            item.kind === 'CLIENT_NOTEBOOK'
               ? 'NOTEBOOK_ORDER'
               : 'STANDARD_ORDER',
           ...(draftValue === undefined ? {} : { draftValue }),
@@ -510,10 +529,10 @@ export class CatalogReadinessService
       }
     }
     const hasSheets = activeMedia.some(
-      (item) => item.code === 'SEPARATE_SHEETS',
+      (item) => item.kind === 'SEPARATE_SHEETS',
     );
     const hasNotebook = activeMedia.some(
-      (item) => item.code === 'CLIENT_NOTEBOOK',
+      (item) => item.kind === 'CLIENT_NOTEBOOK',
     );
     if (hasSheets && !hasNotebook) {
       add({
@@ -524,6 +543,20 @@ export class CatalogReadinessService
         affectedClientFlow: 'Дополнительный вариант носителя',
         repairAction: 'admin:catalog:media',
         repairLabel: '📄 Добавить тетрадь',
+      });
+    }
+    if (rules !== null && rules.urgencyCoefficients?.EXPRESS === undefined) {
+      add({
+        code: 'EXPRESS_PRICING_MISSING',
+        severity: CatalogIssueSeverity.WARNING,
+        title: 'Срочная обработка не опубликована',
+        explanation:
+          'Обычный срок работает. Для Express владелец должен задать коэффициент не меньше 1 и опубликовать прайс.',
+        affectedClientFlow: 'Выбор срочности',
+        repairAction: 'admin:pricing:urgency',
+        repairLabel: '⚡ Настроить цену Express',
+        group: 'SYSTEM',
+        scope: 'STANDARD_ORDER',
       });
     }
 
@@ -546,7 +579,10 @@ export class CatalogReadinessService
           const draftValue = draftRules?.toolChargesByToolAndCategory?.[key];
           add({
             code: 'TOOL_CATEGORY_PRICING_MISSING',
-            severity: CatalogIssueSeverity.BLOCKING,
+            severity:
+              category === 'MAIN_TEXT'
+                ? CatalogIssueSeverity.BLOCKING
+                : CatalogIssueSeverity.WARNING,
             title:
               draftValue === undefined
                 ? `${tool.displayName} · ${category}: нет доплаты`
@@ -567,7 +603,8 @@ export class CatalogReadinessService
             entityId: key,
             state: draftValue === undefined ? 'MISSING' : 'FIXED_IN_DRAFT',
             group: 'TOOLS',
-            scope: 'STANDARD_ORDER',
+            scope:
+              category === 'MAIN_TEXT' ? 'STANDARD_ORDER' : 'DRAWING_ORDER',
             ...(draftValue === undefined ? {} : { draftValue }),
           });
         }

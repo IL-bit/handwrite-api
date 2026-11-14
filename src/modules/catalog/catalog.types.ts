@@ -2,6 +2,7 @@ import type {
   IncludedDrawingType,
   TariffCode,
   ToolType,
+  OrderMediaType,
 } from '../../generated/prisma/enums.js';
 
 export interface CreateTariffVersionInput {
@@ -28,6 +29,7 @@ export interface CreateMediaTypeInput {
   code: string;
   displayName: string;
   requiresMeeting: boolean;
+  kind: OrderMediaType;
   metadata?: Record<string, string | number | boolean>;
   operationId?: string;
 }

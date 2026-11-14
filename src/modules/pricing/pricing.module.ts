@@ -1,9 +1,8 @@
 import { Module } from '@nestjs/common';
 import { DatabaseModule } from '../../database/database.module.js';
-import {
-  CAPACITY_ESTIMATOR,
-  UnavailableCapacityEstimator,
-} from './capacity-estimator.port.js';
+import { CAPACITY_ESTIMATOR } from './capacity-estimator.port.js';
+import { DatabaseCapacityEstimator } from './database-capacity-estimator.service.js';
+import { CapacityService } from './capacity.service.js';
 import { PricingApplicationService } from './pricing-application.service.js';
 import { PricingConfigurationService } from './pricing-configuration.service.js';
 import { PricingService } from './pricing.service.js';
@@ -16,13 +15,16 @@ import { DrawingAssessmentService } from './drawing-assessment.service.js';
     PricingApplicationService,
     PricingConfigurationService,
     DrawingAssessmentService,
-    { provide: CAPACITY_ESTIMATOR, useClass: UnavailableCapacityEstimator },
+    DatabaseCapacityEstimator,
+    CapacityService,
+    { provide: CAPACITY_ESTIMATOR, useExisting: DatabaseCapacityEstimator },
   ],
   exports: [
     PricingService,
     PricingApplicationService,
     PricingConfigurationService,
     DrawingAssessmentService,
+    CapacityService,
     CAPACITY_ESTIMATOR,
   ],
 })

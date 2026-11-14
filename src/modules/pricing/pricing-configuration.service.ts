@@ -162,6 +162,34 @@ export class PricingConfigurationService {
     );
   }
 
+  setUrgencyCoefficient(
+    actor: User,
+    draftId: string,
+    urgency: 'STANDARD' | 'EXPRESS',
+    coefficient: string,
+  ) {
+    const normalized = this.coefficient(coefficient);
+    if (urgency === 'STANDARD' && !new Prisma.Decimal(normalized).equals(1)) {
+      throw new BadRequestException(
+        'STANDARD urgency coefficient must equal 1',
+      );
+    }
+    return this.updateDraft(
+      actor,
+      draftId,
+      'PRICING_URGENCY_COEFFICIENT_CHANGED',
+      (rules) => {
+        const coefficients = this.ruleMap(rules.urgencyCoefficients);
+        coefficients.STANDARD =
+          urgency === 'STANDARD' ? normalized : (coefficients.STANDARD ?? '1');
+        coefficients[urgency] = normalized;
+        rules.urgencyCoefficients = coefficients;
+        rules.schemaVersion = 2;
+      },
+      { urgency, coefficient: normalized },
+    );
+  }
+
   setRoundingPolicy(
     actor: User,
     draftId: string,
@@ -629,7 +657,7 @@ export class PricingConfigurationService {
     const mediaIds = Object.keys(rules.mediaPrices ?? {});
     if (
       (await database.mediaType.count({
-        where: { id: { in: mediaIds }, isActive: true },
+        where: { id: { in: mediaIds }, isActive: true, kind: { not: null } },
       })) !== mediaIds.length
     ) {
       throw new BadRequestException('Pricing references an unknown media type');

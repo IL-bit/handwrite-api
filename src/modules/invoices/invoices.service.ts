@@ -109,6 +109,19 @@ export class InvoicesService {
           ) {
             throw new ConflictException('Price quote is stale or expired');
           }
+          const reservation = await transaction.capacityReservation.findFirst({
+            where: {
+              orderId: quote.orderId,
+              status: 'HELD',
+              expiresAt: { gt: acceptedAt },
+            },
+            orderBy: { createdAt: 'desc' },
+          });
+          if (reservation === null) {
+            throw new ConflictException(
+              'Capacity reservation is stale or expired',
+            );
+          }
           const accepted = await transaction.priceQuote.updateMany({
             where: {
               id: quote.id,
@@ -222,9 +235,24 @@ export class InvoicesService {
     }
 
     const prepared = await this.prepareIssuance(existing, method, issuedAt);
-    const expiresAt = new Date(
+    const reservation = await this.prisma.capacityReservation.findFirst({
+      where: {
+        orderId: existing.orderId,
+        status: 'HELD',
+        expiresAt: { gt: issuedAt },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (existing.kind === InvoiceKind.INITIAL && reservation === null) {
+      throw new ConflictException('Capacity reservation is stale or expired');
+    }
+    const paymentExpiry = new Date(
       issuedAt.getTime() + this.paymentWindowSeconds * 1000,
     );
+    const expiresAt =
+      reservation === null || reservation.expiresAt > paymentExpiry
+        ? paymentExpiry
+        : reservation.expiresAt;
 
     try {
       return await this.prisma.$transaction(

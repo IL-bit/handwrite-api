@@ -225,6 +225,14 @@ export class DocumentProcessingService {
             where: { orderId: order.id, status: 'DRAFT' },
             data: { status: 'CANCELLED', cancelledAt: now },
           });
+          await transaction.capacityReservation.updateMany({
+            where: { orderId: order.id, status: 'HELD' },
+            data: { status: 'RELEASED' },
+          });
+          await transaction.capacityReviewRequest.updateMany({
+            where: { orderId: order.id, status: 'PENDING' },
+            data: { status: 'CANCELLED' },
+          });
           await transaction.orderFile.create({
             data: {
               id: fileId,

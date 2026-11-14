@@ -86,6 +86,11 @@ export class PricingApplicationService {
           },
         },
         selectedMediaType: true,
+        capacityReservations: {
+          where: { status: 'HELD' },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+        },
         files: {
           where: { isCurrent: true },
           take: 1,
@@ -174,16 +179,31 @@ export class PricingApplicationService {
     ) {
       throw new ConflictException('Handwriting profile is unavailable');
     }
-    if (order.selectedMediaType?.isActive !== true) {
+    if (
+      order.selectedMediaType?.isActive !== true ||
+      order.selectedMediaType.kind === null
+    ) {
       throw new ConflictException('Media type is unavailable');
     }
     if (order.urgency === null || order.requestedDeadline === null) {
       throw new ConflictException('Order deadline and urgency are required');
     }
-    if (order.urgency === OrderUrgency.EXPRESS) {
-      throw new ConflictException(
-        'Express order requires manual capacity review',
-      );
+    const reservation = order.capacityReservations[0];
+    if (
+      reservation === undefined ||
+      reservation.expiresAt <= calculatedAt ||
+      reservation.urgency !== order.urgency ||
+      reservation.requestedDeadline.getTime() !==
+        order.requestedDeadline.getTime()
+    ) {
+      throw new ConflictException('Capacity reservation is missing or expired');
+    }
+    if (
+      order.urgency === OrderUrgency.EXPRESS &&
+      !customReady &&
+      handwriting.type === HandwritingProfileType.CUSTOM
+    ) {
+      throw new ConflictException('Express requires a ready handwriting asset');
     }
     const selectedCategories = new Set(
       analysis.toolSelections.map((selection) => selection.category),
@@ -224,6 +244,12 @@ export class PricingApplicationService {
       throw new ConflictException('Published pricing is unavailable');
     }
     const rules = validatePricingRules(configuration.rules);
+    const urgencyCoefficient =
+      rules.urgencyCoefficients?.[order.urgency] ??
+      (order.urgency === OrderUrgency.STANDARD ? '1' : undefined);
+    if (urgencyCoefficient === undefined) {
+      throw new ConflictException('Express pricing is not published');
+    }
     const [customHandwritingSetupAlreadyPaid, completedPaidOrderCount] =
       await Promise.all([
         handwriting.type === HandwritingProfileType.CUSTOM
@@ -270,6 +296,14 @@ export class PricingApplicationService {
       mediaDisplayName: order.selectedMediaType.displayName,
       urgency: order.urgency,
       requestedDeadline: order.requestedDeadline.toISOString(),
+      capacity: {
+        reservationId: reservation.id,
+        expectedCompletion: reservation.expectedCompletion.toISOString(),
+        expiresAt: reservation.expiresAt.toISOString(),
+        estimatorVersion: reservation.estimatorVersion,
+        decision: 'FEASIBLE',
+      },
+      urgencyCoefficient,
       customerFacts: { completedPaidOrderCount },
       pricingConfigurationVersionId: configuration.id,
       calculatedAt: calculatedAt.toISOString(),
@@ -297,6 +331,20 @@ export class PricingApplicationService {
           },
         });
         if (current === null) throw new ConflictException('Order was changed');
+        const existing = await transaction.priceQuote.findFirst({
+          where: {
+            orderId: order.id,
+            orderVersion: order.version,
+            documentAnalysisId: analysis.id,
+            pricingConfigurationVersionId: configuration.id,
+            status: PriceQuoteStatus.OFFERED,
+            expiresAt: { gt: calculatedAt },
+          },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (existing !== null && existing.checksum === result.checksum) {
+          return existing;
+        }
         await transaction.priceQuote.updateMany({
           where: {
             orderId: order.id,

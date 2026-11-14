@@ -99,6 +99,8 @@ describe('OrdersService', () => {
         updateMany: jest.fn(),
       },
       priceQuote: { updateMany: jest.fn() },
+      capacityReservation: { updateMany: jest.fn() },
+      capacityReviewRequest: { updateMany: jest.fn() },
       orderEvent: { create: jest.fn() },
       tariffVersion: {
         findFirst: jest.fn().mockResolvedValue({ id: 'tariff-id' }),

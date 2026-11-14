@@ -54,12 +54,14 @@ function fixture() {
     {
       id: 'sheets',
       code: 'SEPARATE_SHEETS',
+      kind: 'SEPARATE_SHEETS',
       isActive: true,
       displayName: 'Листы',
     },
     {
       id: 'notebook',
       code: 'CLIENT_NOTEBOOK',
+      kind: 'CLIENT_NOTEBOOK',
       isActive: true,
       displayName: 'Тетрадь',
     },
@@ -70,7 +72,7 @@ function fixture() {
     ),
   );
   const rules = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     quoteValidityMinutes: 60,
     tariffPricesByVersion: Object.fromEntries(
       CATALOG_BOOTSTRAP_MANIFEST.tariffs.map((definition) => [
@@ -88,6 +90,7 @@ function fixture() {
       CUSTOM_DEFAULT: '1.1',
     },
     customHandwritingSetupPrices: { CUSTOM_DEFAULT: '0' },
+    urgencyCoefficients: { STANDARD: '1', EXPRESS: '1.5' },
     roundingPolicy: { mode: 'HALF_UP', scale: 2 },
   };
   return {

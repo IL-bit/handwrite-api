@@ -569,7 +569,137 @@ export class TelegramTransport
         : {};
       let text: string;
       let inlineKeyboard: Array<Array<{ text: string; callback_data: string }>>;
-      if (notification.type === 'HANDWRITING_READY') {
+      if (notification.type === 'DRAWING_ASSESSMENT_REQUIRED') {
+        const analysisId =
+          typeof payload.analysisId === 'string' ? payload.analysisId : '';
+        const count =
+          typeof payload.count === 'number' &&
+          Number.isSafeInteger(payload.count)
+            ? payload.count
+            : 0;
+        const orderPublicId =
+          typeof payload.orderPublicId === 'string'
+            ? payload.orderPublicId
+            : '—';
+        text = `<b>🖼 Нужна оценка рисунков</b>\n\nЗаказ: <code>${escapeHtml(orderPublicId)}</code>\nОбъектов: ${count}. Оцени каждый объект; внутренние ID клиенту не показываются.`;
+        inlineKeyboard = Array.from(
+          { length: Math.min(count, 20) },
+          (_, index) => [
+            {
+              text: `${index + 1}. Эскиз · простой`,
+              callback_data: `admin:draw:${analysisId}:${index}:S:S`,
+            },
+            {
+              text: `${index + 1}. Эскиз · средний`,
+              callback_data: `admin:draw:${analysisId}:${index}:S:M`,
+            },
+          ],
+        );
+        for (let index = 0; index < Math.min(count, 20); index += 1) {
+          inlineKeyboard.push([
+            {
+              text: `${index + 1}. Эскиз · сложный`,
+              callback_data: `admin:draw:${analysisId}:${index}:S:C`,
+            },
+          ]);
+          inlineKeyboard.push([
+            {
+              text: `${index + 1}. Чертёж · простой`,
+              callback_data: `admin:draw:${analysisId}:${index}:D:S`,
+            },
+            {
+              text: `${index + 1}. Чертёж · средний`,
+              callback_data: `admin:draw:${analysisId}:${index}:D:M`,
+            },
+            {
+              text: `${index + 1}. Чертёж · сложный`,
+              callback_data: `admin:draw:${analysisId}:${index}:D:C`,
+            },
+          ]);
+        }
+      } else if (notification.type === 'DRAWING_ASSESSMENT_COMPLETED') {
+        const orderId =
+          typeof payload.orderId === 'string' ? payload.orderId : '';
+        text =
+          '<b>✅ Рисунки оценены</b>\n\nМожно продолжить оформление и получить точный расчёт.';
+        inlineKeyboard =
+          orderId === ''
+            ? []
+            : [
+                [
+                  {
+                    text: 'Продолжить заказ',
+                    callback_data: `event:order:${orderId}`,
+                  },
+                ],
+              ];
+      } else if (notification.type === 'CAPACITY_REVIEW_REQUIRED') {
+        const requestId =
+          typeof payload.requestId === 'string' ? payload.requestId : '';
+        text =
+          '<b>📅 Нужна ручная проверка срока</b>\n\nПроверь очередь и выбери решение. Оплата клиента остаётся закрытой до подтверждения.';
+        inlineKeyboard =
+          requestId === ''
+            ? []
+            : [
+                [
+                  {
+                    text: '✅ Подтвердить',
+                    callback_data: `admin:cap:${requestId}:approve`,
+                  },
+                ],
+                [
+                  {
+                    text: '📅 Предложить +1 день',
+                    callback_data: `admin:cap:${requestId}:alternative`,
+                  },
+                ],
+                [
+                  {
+                    text: '❌ Отклонить',
+                    callback_data: `admin:cap:${requestId}:reject`,
+                  },
+                ],
+              ];
+      } else if (notification.type === 'CAPACITY_REVIEW_APPROVED') {
+        const orderId =
+          typeof payload.orderId === 'string' ? payload.orderId : '';
+        text =
+          '<b>✅ Срок подтверждён</b>\n\nПродолжите заказ: расчёт и оплата теперь доступны в пределах срока резерва.';
+        inlineKeyboard =
+          orderId === ''
+            ? []
+            : [
+                [
+                  {
+                    text: 'Продолжить заказ',
+                    callback_data: `event:order:${orderId}`,
+                  },
+                ],
+              ];
+      } else if (notification.type === 'CAPACITY_REVIEW_DECIDED') {
+        const orderId =
+          typeof payload.orderId === 'string' ? payload.orderId : '';
+        const alternative =
+          typeof payload.alternativeDeadline === 'string'
+            ? new Date(payload.alternativeDeadline)
+            : null;
+        text =
+          alternative === null
+            ? '<b>Срок не подтверждён</b>\n\nВыберите другую дату или обычную обработку.'
+            : `<b>Предложен другой срок</b>\n\nБлижайший вариант: ${escapeHtml(alternative.toLocaleString('ru-RU', { timeZone: 'Asia/Bishkek' }))}.`;
+        inlineKeyboard =
+          orderId === '' || alternative === null
+            ? []
+            : [
+                [
+                  {
+                    text: 'Принять предложенный срок',
+                    callback_data: `order:deadline:${orderId}:${alternative.getTime()}`,
+                  },
+                ],
+              ];
+      } else if (notification.type === 'HANDWRITING_READY') {
         const name =
           typeof payload.profileName === 'string'
             ? payload.profileName

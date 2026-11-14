@@ -30,6 +30,14 @@ function input(overrides: Partial<PricingInput> = {}): PricingInput {
     mediaTypeId: 'media-1',
     urgency: 'STANDARD',
     requestedDeadline: '2026-11-20T10:00:00.000Z',
+    capacity: {
+      reservationId: 'reservation-1',
+      expectedCompletion: '2026-11-20T09:00:00.000Z',
+      expiresAt: '2026-11-10T11:00:00.000Z',
+      estimatorVersion: 'test-v1',
+      decision: 'FEASIBLE',
+    },
+    urgencyCoefficient: '1',
     customerFacts: { completedPaidOrderCount: 1 },
     pricingConfigurationVersionId: 'pricing-1',
     calculatedAt: '2026-11-10T10:00:00.000Z',
@@ -296,9 +304,20 @@ describe('PricingService', () => {
     ).toThrow('overlap');
   });
 
-  it('blocks express pricing without capacity review', () => {
-    expect(() =>
-      service.calculate(input({ urgency: 'EXPRESS' }), TEST_RULES),
-    ).toThrow('manual review');
+  it('prices express as a separate urgency line', () => {
+    const result = service.calculate(
+      input({ urgency: 'EXPRESS', urgencyCoefficient: '1.5' }),
+      {
+        ...TEST_RULES,
+        schemaVersion: 2,
+        urgencyCoefficients: { STANDARD: '1', EXPRESS: '1.5' },
+      },
+    );
+
+    expect(result.lineItems).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: 'URGENCY', quantity: '1.5' }),
+      ]),
+    );
   });
 });

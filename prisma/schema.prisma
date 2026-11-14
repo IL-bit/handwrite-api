@@ -64,6 +64,7 @@ model User {
   supportTickets          SupportTicket[]               @relation("SupportTicketOwner")
   supportMessages         SupportMessage[]              @relation("SupportMessageAuthor")
   handwritingSourceFiles  HandwritingSourceFile[]       @relation("HandwritingSourceUploader")
+  capacityReviews         CapacityReviewRequest[]
 
   @@map("users")
 }
@@ -139,8 +140,10 @@ enum BotSessionState {
   AWAITING_DOCUMENT
   UPLOADING_DOCUMENT
   AWAITING_A3_CONFIRMATION
+  AWAITING_DRAWING_ASSESSMENT
   AWAITING_HANDWRITING
   AWAITING_TOOL
+  AWAITING_CAPACITY_REVIEW
   AWAITING_QUOTE_CONFIRMATION
   AWAITING_PAYMENT_METHOD
   AWAITING_PAYMENT_EVIDENCE
@@ -215,6 +218,8 @@ model Order {
   archives                 Archive[]
   deliveries               Delivery[]
   supportTickets           SupportTicket[]
+  capacityReservations     CapacityReservation[]
+  capacityReviewRequests   CapacityReviewRequest[]
 
   @@index([userId])
   @@map("orders")
@@ -463,18 +468,86 @@ model Tool {
 }
 
 model MediaType {
-  id              String   @id @default(cuid())
-  code            String   @unique @db.VarChar(64)
-  displayName     String   @map("display_name") @db.VarChar(100)
-  requiresMeeting Boolean  @default(false) @map("requires_meeting")
-  isActive        Boolean  @default(false) @map("is_active")
+  id              String          @id @default(cuid())
+  code            String          @unique @db.VarChar(64)
+  displayName     String          @map("display_name") @db.VarChar(100)
+  kind            OrderMediaType?
+  requiresMeeting Boolean         @default(false) @map("requires_meeting")
+  isActive        Boolean         @default(false) @map("is_active")
   metadata        Json
-  createdAt       DateTime @default(now()) @map("created_at")
-  updatedAt       DateTime @updatedAt @map("updated_at")
+  createdAt       DateTime        @default(now()) @map("created_at")
+  updatedAt       DateTime        @updatedAt @map("updated_at")
   orders          Order[]
 
   @@index([isActive, displayName])
   @@map("media_types")
+}
+
+enum CapacityReservationStatus {
+  HELD
+  CONSUMED
+  RELEASED
+  EXPIRED
+}
+
+enum CapacityDecisionStatus {
+  FEASIBLE
+  REQUIRES_REVIEW
+  INFEASIBLE
+  UNAVAILABLE
+}
+
+enum CapacityReviewStatus {
+  PENDING
+  APPROVED
+  ALTERNATIVE_PROPOSED
+  REJECTED
+  CANCELLED
+}
+
+model CapacityReservation {
+  id                       String                    @id @default(cuid())
+  orderId                  String                    @map("order_id")
+  order                    Order                     @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  urgency                  OrderUrgency
+  requestedDeadline        DateTime                  @map("requested_deadline")
+  estimatedDurationSeconds Int                       @map("estimated_duration_seconds")
+  expectedCompletion       DateTime                  @map("expected_completion")
+  status                   CapacityReservationStatus @default(HELD)
+  expiresAt                DateTime                  @map("expires_at")
+  estimatorVersion         String                    @map("estimator_version") @db.VarChar(64)
+  inputSnapshot            Json                      @map("input_snapshot")
+  createdAt                DateTime                  @default(now()) @map("created_at")
+  updatedAt                DateTime                  @updatedAt @map("updated_at")
+
+  @@index([status, expiresAt])
+  @@index([orderId, createdAt])
+  @@map("capacity_reservations")
+}
+
+model CapacityReviewRequest {
+  id                       String                 @id @default(cuid())
+  orderId                  String                 @map("order_id")
+  order                    Order                  @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  status                   CapacityReviewStatus   @default(PENDING)
+  decisionStatus           CapacityDecisionStatus @map("decision_status")
+  urgency                  OrderUrgency
+  requestedDeadline        DateTime               @map("requested_deadline")
+  estimatedDurationSeconds Int?                   @map("estimated_duration_seconds")
+  estimatorVersion         String                 @map("estimator_version") @db.VarChar(64)
+  inputSnapshot            Json                   @map("input_snapshot")
+  alternativeDeadline      DateTime?              @map("alternative_deadline")
+  decisionReason           String?                @map("decision_reason") @db.VarChar(500)
+  reviewedByUserId         String?                @map("reviewed_by_user_id")
+  reviewedBy               User?                  @relation(fields: [reviewedByUserId], references: [id], onDelete: Restrict)
+  reviewedAt               DateTime?              @map("reviewed_at")
+  idempotencyKey           String                 @unique @map("idempotency_key") @db.VarChar(191)
+  createdAt                DateTime               @default(now()) @map("created_at")
+  updatedAt                DateTime               @updatedAt @map("updated_at")
+
+  @@index([status, createdAt])
+  @@index([orderId, createdAt])
+  @@map("capacity_review_requests")
 }
 
 enum HandwritingProfileType {

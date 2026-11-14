@@ -727,6 +727,16 @@ export class CustomHandwritingService
           })),
           skipDuplicates: true,
         });
+        await transaction.outboxMessage.createMany({
+          data: heldOrders.map((order) => ({
+            eventType: 'order.production-hold-released.v1',
+            aggregateType: 'Order',
+            aggregateId: order.id,
+            idempotencyKey: `production-hold-released:${order.id}:${created.id}`,
+            payload: { orderId: order.id, handwritingAssetId: created.id },
+          })),
+          skipDuplicates: true,
+        });
       }
       await transaction.botNotification.upsert({
         where: {

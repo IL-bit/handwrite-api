@@ -1,4 +1,4 @@
-export const PRICING_SCHEMA_VERSION = 1 as const;
+export const PRICING_SCHEMA_VERSION = 2 as const;
 
 export type MoneyString = string;
 export type RoundingMode = 'HALF_UP' | 'UP';
@@ -10,7 +10,7 @@ export interface VolumeDiscountRule {
 }
 
 export interface PricingRules {
-  schemaVersion: typeof PRICING_SCHEMA_VERSION;
+  schemaVersion: 1 | typeof PRICING_SCHEMA_VERSION;
   quoteValidityMinutes: number;
   tariffPricesByVersion: Record<string, MoneyString>;
   drawingPricesByTypeAndComplexity?: Record<string, MoneyString>;
@@ -18,6 +18,7 @@ export interface PricingRules {
   mediaPrices?: Record<string, MoneyString>;
   handwritingCoefficients?: Record<string, MoneyString>;
   customHandwritingSetupPrices?: Record<string, MoneyString>;
+  urgencyCoefficients?: Record<'STANDARD' | 'EXPRESS', MoneyString>;
   volumeDiscounts?: VolumeDiscountRule[];
   firstOrderDiscount?: { percent: MoneyString };
   minimumOrderKgs?: MoneyString;
@@ -58,6 +59,14 @@ export interface PricingInput {
   mediaDisplayName?: string;
   urgency: 'STANDARD' | 'EXPRESS';
   requestedDeadline: string | null;
+  capacity: {
+    reservationId: string;
+    expectedCompletion: string;
+    expiresAt: string;
+    estimatorVersion: string;
+    decision: 'FEASIBLE';
+  };
+  urgencyCoefficient: MoneyString;
   customerFacts: { completedPaidOrderCount: number };
   pricingConfigurationVersionId: string;
   calculatedAt: string;
@@ -70,6 +79,7 @@ export type PriceLineItemKind =
   | 'HANDWRITING_COEFFICIENT'
   | 'HANDWRITING_SETUP'
   | 'MEDIA'
+  | 'URGENCY'
   | 'VOLUME_DISCOUNT'
   | 'FIRST_ORDER_DISCOUNT'
   | 'MINIMUM_ORDER_ADJUSTMENT'

@@ -72,6 +72,7 @@ export class PricingService {
     running = this.addTools(input, rules, lineItems, running);
     running = this.addHandwriting(input, rules, lineItems, running);
     running = this.addMedia(input, rules, lineItems, running);
+    running = this.addUrgency(input, rules, lineItems, running);
     const subtotal = running;
     running = this.applyDiscounts(input, rules, lineItems, running);
     const discount = Prisma.Decimal.max(subtotal.minus(running), ZERO);
@@ -301,6 +302,44 @@ export class PricingService {
     return running;
   }
 
+  private addUrgency(
+    input: PricingInput,
+    rules: PricingRules,
+    lineItems: PriceLineItem[],
+    initial: Prisma.Decimal,
+  ): Prisma.Decimal {
+    if (
+      input.urgency === 'STANDARD' &&
+      rules.urgencyCoefficients === undefined
+    ) {
+      return initial;
+    }
+    const coefficient = requiredRule(
+      rules.urgencyCoefficients ?? {},
+      input.urgency,
+      'urgency coefficient',
+    );
+    if (!coefficient.equals(input.urgencyCoefficient)) {
+      throw new BadRequestException('urgency coefficient snapshot is stale');
+    }
+    const running = initial.times(coefficient);
+    const adjustment = running.minus(initial);
+    lineItems.push(
+      this.line(
+        'URGENCY',
+        `urgency:${input.urgency}`,
+        coefficient.toString(),
+        initial,
+        adjustment,
+        adjustment,
+        input.urgency === 'EXPRESS'
+          ? `Срочная обработка · коэффициент ×${coefficient.toString()}`
+          : 'Обычная обработка · без надбавки',
+      ),
+    );
+    return running;
+  }
+
   private applyDiscounts(
     input: PricingInput,
     rules: PricingRules,
@@ -396,9 +435,6 @@ export class PricingService {
       input.includedDrawingCount < 0
     ) {
       throw new BadRequestException('includedDrawingCount is invalid');
-    }
-    if (input.urgency === 'EXPRESS') {
-      throw new BadRequestException('express pricing requires manual review');
     }
     const categories = new Set(input.contentCategories);
     if (categories.size !== input.contentCategories.length) {

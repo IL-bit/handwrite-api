@@ -123,6 +123,7 @@ describe('BotService', () => {
           findFirst: jest
             .fn()
             .mockResolvedValue({ screenMessageId: 99, state: 'IDLE' }),
+          upsert: jest.fn().mockResolvedValue({}),
         },
       } as never,
       {
@@ -150,7 +151,14 @@ describe('BotService', () => {
   });
 
   it('does not execute a mutation from a stale screen', async () => {
-    const orders = { configure: jest.fn() };
+    const orders = {
+      configure: jest.fn(),
+      createOrGetDraft: jest.fn().mockResolvedValue({ id: 'order-id' }),
+      getSummary: jest.fn().mockResolvedValue({
+        status: 'CREATED',
+        tariffVersionId: null,
+      }),
+    };
     const service = new BotService(
       {
         processedTelegramUpdate: {
@@ -161,6 +169,7 @@ describe('BotService', () => {
           findFirst: jest
             .fn()
             .mockResolvedValue({ screenMessageId: 99, state: 'IDLE' }),
+          upsert: jest.fn().mockResolvedValue({}),
         },
       } as never,
       {
@@ -181,9 +190,7 @@ describe('BotService', () => {
     );
 
     expect(orders.configure).not.toHaveBeenCalled();
-    expect(response?.text).toContain(
-      'Действие со старого сообщения не выполнено',
-    );
+    expect(response?.text).toContain('нет опубликованных тарифов');
     expect(response?.text).not.toContain('Этот экран устарел');
   });
 
@@ -206,7 +213,10 @@ describe('BotService', () => {
     };
     const orders = {
       createOrGetDraft: jest.fn().mockResolvedValue({ id: 'order-id' }),
-      getSummary: jest.fn().mockResolvedValue({ status: 'CREATED' }),
+      getSummary: jest.fn().mockResolvedValue({
+        status: 'CREATED',
+        tariffVersionId: null,
+      }),
     };
     const catalogQuery = {
       listPublishedTariffs: jest.fn().mockResolvedValue([]),

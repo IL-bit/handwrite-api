@@ -66,8 +66,9 @@ export class DeliveryApplicationService {
   async ensureNotebookIntake(orderId: string) {
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },
+      include: { selectedMediaType: { select: { kind: true } } },
     });
-    if (order === null || order.mediaType !== 'CLIENT_NOTEBOOK') {
+    if (order === null || order.selectedMediaType?.kind !== 'CLIENT_NOTEBOOK') {
       throw new ConflictException('Client notebook order is required');
     }
     return this.ensureDelivery(orderId, DeliveryType.CLIENT_NOTEBOOK_INTAKE);

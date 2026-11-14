@@ -196,7 +196,7 @@ export class CatalogQueryService {
 
   listMediaTypes() {
     return this.prisma.mediaType.findMany({
-      where: { isActive: true },
+      where: { isActive: true, kind: { not: null } },
       orderBy: { displayName: 'asc' },
     });
   }

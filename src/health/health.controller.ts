@@ -6,7 +6,7 @@ import {
   type StoragePort,
 } from '../modules/storage/storage.port.js';
 
-export const REQUIRED_MIGRATION = '20261113120000_support_font_fulfillment';
+export const REQUIRED_MIGRATION = '20261114100000_order_creation_end_to_end';
 
 interface ReadinessResponse {
   status: 'ok' | 'error';

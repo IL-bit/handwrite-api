@@ -42,14 +42,19 @@ export class ProductionOutboxWorker
     try {
       const message = await this.prisma.outboxMessage.findFirst({
         where: {
-          eventType: 'payment.confirmed.v1',
+          eventType: {
+            in: ['payment.confirmed.v1', 'order.production-hold-released.v1'],
+          },
           processedAt: null,
           attempts: { lt: 10 },
           availableAt: { lte: new Date() },
         },
         orderBy: { createdAt: 'asc' },
       });
-      if (message === null) return;
+      if (message === null) {
+        await this.reconcileOne();
+        return;
+      }
       try {
         const payload = message.payload;
         const orderId =
@@ -91,6 +96,22 @@ export class ProductionOutboxWorker
       }
     } finally {
       this.running = false;
+    }
+  }
+
+  private async reconcileOne(): Promise<void> {
+    const order = await this.prisma.order.findFirst({
+      where: {
+        status: 'PAID',
+        paymentHold: false,
+        productionHoldReason: null,
+        productionJobs: { none: { kind: 'INITIAL' } },
+      },
+      orderBy: { updatedAt: 'asc' },
+      select: { id: true },
+    });
+    if (order !== null) {
+      await this.production.ensureInitialForPaidOrder(order.id);
     }
   }
 

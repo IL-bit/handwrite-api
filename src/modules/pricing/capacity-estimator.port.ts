@@ -4,6 +4,8 @@ export interface CapacityEstimate {
   earliestFeasibleCompletion: string | null;
   calculatedAt: string;
   sourceVersion: string;
+  estimatedDurationSeconds: number | null;
+  inputSnapshot: Record<string, unknown>;
 }
 
 export interface CapacityEstimatorPort {
@@ -20,6 +22,8 @@ export class UnavailableCapacityEstimator implements CapacityEstimatorPort {
       earliestFeasibleCompletion: null,
       calculatedAt: calculatedAt.toISOString(),
       sourceVersion: 'unavailable-v1',
+      estimatedDurationSeconds: null,
+      inputSnapshot: { reason: 'estimator-not-configured' },
     });
   }
 }

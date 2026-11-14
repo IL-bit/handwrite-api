@@ -57,6 +57,8 @@ import type { OperatorChecklist } from '../production/production.types.js';
 import { ArchiveApplicationService } from '../archive/archive-application.service.js';
 import { DeliveryApplicationService } from '../delivery/delivery-application.service.js';
 import { PricingApplicationService } from '../pricing/pricing-application.service.js';
+import { CapacityService } from '../pricing/capacity.service.js';
+import { DrawingAssessmentService } from '../pricing/drawing-assessment.service.js';
 import { InvoicesService } from '../invoices/invoices.service.js';
 import { PaymentsService } from '../payments/payments.service.js';
 import { PaymentReviewService } from '../payments/payment-review.service.js';
@@ -170,15 +172,9 @@ interface RateLimitEntry {
 }
 
 interface OrderFlowData {
-  tariffVersionId?: string;
-  mediaTypeId?: string;
-  handwritingProfileId?: string;
   analysisId?: string;
   categories?: ContentCategory[];
   categoryIndex?: number;
-  quotePublicId?: string;
-  invoicePublicId?: string;
-  paymentMethod?: PaymentMethod;
   handwritingPending?: boolean;
 }
 
@@ -374,6 +370,8 @@ export class BotService {
     @Optional() private readonly archives?: ArchiveApplicationService,
     @Optional() private readonly deliveries?: DeliveryApplicationService,
     @Optional() private readonly pricingApplication?: PricingApplicationService,
+    @Optional() private readonly capacity?: CapacityService,
+    @Optional() private readonly drawingAssessments?: DrawingAssessmentService,
     @Optional() private readonly invoices?: InvoicesService,
     @Optional() private readonly payments?: PaymentsService,
     @Optional() private readonly paymentReview?: PaymentReviewService,
@@ -386,9 +384,15 @@ export class BotService {
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
+    this.bankPaymentConfigured =
+      config?.get('PAYMENT_CARD_NUMBER', { infer: true }) !== undefined;
+    this.usdtPaymentConfigured =
+      config?.get('USDT_TRC20_WALLET', { infer: true }) !== undefined;
   }
 
   private readonly documentMaxSize: number;
+  private readonly bankPaymentConfigured: boolean;
+  private readonly usdtPaymentConfigured: boolean;
 
   async process(update: unknown): Promise<BotResponse | null> {
     const updateId = readUpdateId(update);
@@ -500,11 +504,10 @@ export class BotService {
 
     switch (update.action.command) {
       case '/start':
-        return this.screen(
-          update,
-          BOT_MESSAGES.START,
-          createMainMenu(user.role),
-        );
+        return (await this.orders?.findActiveDraft(user.id)) === null ||
+          this.orders === undefined
+          ? this.screen(update, BOT_MESSAGES.START, createMainMenu(user.role))
+          : this.startOrder(update, user);
       case '/help':
         return this.showHelp(update, user);
       case '/cancel':
@@ -616,12 +619,15 @@ export class BotService {
           { errorCode: 'STALE_MUTATION_REJECTED' },
           'Stale Telegram mutation rejected',
         );
+        const current = callback.startsWith('order:')
+          ? await this.startOrder(update, user)
+          : this.screen(
+              update,
+              '<b>Данные обновлены</b>\n\nДействие со старого сообщения не выполнено. Открой актуальный раздел и подтверди его ещё раз.',
+              createMainMenu(user.role),
+            );
         return {
-          ...this.screen(
-            update,
-            '<b>Данные обновлены</b>\n\nДействие со старого сообщения не выполнено. Открой актуальный раздел и подтверди его ещё раз.',
-            createMainMenu(user.role),
-          ),
+          ...current,
           presentation: 'new-screen',
           callbackAnswer: 'Данные обновлены',
           deactivateSource: true,
@@ -661,6 +667,16 @@ export class BotService {
     if (orderCard !== null) {
       return this.showOrderCard(update, user, orderCard[1] ?? '');
     }
+    const orderContinuation = /^order:continue:([a-z0-9-]{1,40})$/u.exec(
+      callback,
+    );
+    if (orderContinuation !== null) {
+      return this.continueOrder(update, user, orderContinuation[1] ?? '');
+    }
+    const orderPayment = /^order:pay:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (orderPayment !== null) {
+      return this.resumePayment(update, user, orderPayment[1] ?? '');
+    }
     const eventOrderCard = /^event:order:([a-z0-9-]{1,40})$/u.exec(callback);
     if (eventOrderCard !== null) {
       const response = await this.showOrderCard(
@@ -669,6 +685,55 @@ export class BotService {
         eventOrderCard[1] ?? '',
       );
       return { ...response, presentation: 'new-screen' };
+    }
+    const productionCard = /^p:v:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (productionCard !== null) {
+      return this.showProductionJob(update, user, productionCard[1] ?? '');
+    }
+    const productionCompile = /^p:c:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (productionCompile !== null) {
+      return this.compileProductionFromUi(
+        update,
+        user,
+        productionCompile[1] ?? '',
+      );
+    }
+    const productionNc = /^p:n:([a-z0-9-]{1,40}):([a-z0-9-]{1,40})$/u.exec(
+      callback,
+    );
+    if (productionNc !== null) {
+      return this.generateProductionFromUi(
+        update,
+        user,
+        productionNc[1] ?? '',
+        productionNc[2] ?? '',
+      );
+    }
+    const productionStart = /^p:s:(c:)?([a-z0-9-]{1,40})$/u.exec(callback);
+    if (productionStart !== null) {
+      return this.startProductionFromUi(
+        update,
+        user,
+        productionStart[2] ?? '',
+        productionStart[1] === 'c:',
+      );
+    }
+    const productionOperation = /^p:o:(s|c):([a-z0-9-]{1,40})$/u.exec(callback);
+    if (productionOperation !== null) {
+      return this.updateProductionOperationFromUi(
+        update,
+        user,
+        productionOperation[2] ?? '',
+        productionOperation[1] === 'c' ? 'COMPLETE' : 'START',
+      );
+    }
+    const productionFinish = /^p:f:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (productionFinish !== null) {
+      return this.finishProductionFromUi(
+        update,
+        user,
+        productionFinish[1] ?? '',
+      );
     }
     if (callback === 'event:home') {
       return {
@@ -702,6 +767,20 @@ export class BotService {
     const tariffSelection = /^order:t:([a-z0-9-]{1,40})$/u.exec(callback);
     if (tariffSelection !== null) {
       return this.chooseTariff(update, user, tariffSelection[1] ?? '');
+    }
+    const mediaSelection = /^order:media:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (mediaSelection !== null) {
+      return this.chooseMedia(update, user, mediaSelection[1] ?? '');
+    }
+    const suggestedDeadline =
+      /^order:deadline:([a-z0-9-]{1,40}):(\d{10,13})$/u.exec(callback);
+    if (suggestedDeadline !== null) {
+      return this.acceptSuggestedDeadline(
+        update,
+        user,
+        suggestedDeadline[1] ?? '',
+        Number(suggestedDeadline[2]),
+      );
     }
     const handwritingSelection = /^order:h:([a-z0-9-]{1,40})$/u.exec(callback);
     if (handwritingSelection !== null) {
@@ -871,6 +950,79 @@ export class BotService {
         paymentRejection[1] ?? '',
       );
     }
+    const drawingReview =
+      /^admin:draw:([a-z0-9-]{1,40}):(\d{1,4}):(S|D):(S|M|C)$/u.exec(callback);
+    if (drawingReview !== null) {
+      if (
+        !(await this.adminGuard.canActivate(user.telegramId)) ||
+        this.drawingAssessments === undefined
+      ) {
+        return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+      }
+      const analysisId = drawingReview[1] ?? '';
+      const analysis = await this.prisma.documentAnalysis.findUnique({
+        where: { id: analysisId },
+        select: { orderId: true },
+      });
+      if (analysis === null) throw new NotFoundException();
+      await this.drawingAssessments.confirm(
+        user,
+        analysis.orderId,
+        analysisId,
+        Number(drawingReview[2]),
+        drawingReview[3] === 'D' ? DrawingType.DRAWING : DrawingType.SKETCH,
+        drawingReview[4] === 'C'
+          ? DrawingComplexity.COMPLEX
+          : drawingReview[4] === 'M'
+            ? DrawingComplexity.MEDIUM
+            : DrawingComplexity.SIMPLE,
+        'Подтверждено администратором в очереди оценки',
+      );
+      return this.screen(
+        update,
+        '<b>✅ Рисунок оценён</b>\n\nРешение сохранено идемпотентно. После последней оценки клиент получит уведомление.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_ORDERS),
+      );
+    }
+    const capacityReview =
+      /^admin:cap:([a-z0-9-]{1,40}):(approve|alternative|reject)$/u.exec(
+        callback,
+      );
+    if (capacityReview !== null) {
+      if (
+        !(await this.adminGuard.canActivate(user.telegramId)) ||
+        this.capacity === undefined
+      ) {
+        return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+      }
+      const request = await this.prisma.capacityReviewRequest.findUnique({
+        where: { id: capacityReview[1] ?? '' },
+      });
+      if (request === null) throw new NotFoundException();
+      const action = capacityReview[2];
+      if (action === 'approve') {
+        await this.capacity.approveReview(
+          user,
+          request.id,
+          request.requestedDeadline,
+          'Срок подтверждён администратором',
+        );
+      } else if (action === 'alternative') {
+        await this.capacity.resolveReview(
+          user,
+          request.id,
+          'ALTERNATIVE_PROPOSED',
+          new Date(request.requestedDeadline.getTime() + 24 * 60 * 60 * 1_000),
+        );
+      } else {
+        await this.capacity.resolveReview(user, request.id, 'REJECTED');
+      }
+      return this.screen(
+        update,
+        '<b>✅ Решение по сроку сохранено</b>\n\nКлиент получил понятное действие для продолжения.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_ORDERS),
+      );
+    }
     const dynamicAdminCallback =
       callback.startsWith('admin:tariff:') ||
       callback.startsWith('admin:tariffs:') ||
@@ -879,7 +1031,8 @@ export class BotService {
       callback === BOT_CALLBACKS.ADMIN_PRICING_VALIDITY ||
       callback === BOT_CALLBACKS.ADMIN_PRICING_PREVIEW ||
       callback === BOT_CALLBACKS.ADMIN_PRICING_PUBLISH ||
-      callback.startsWith('admin:catalog:');
+      callback.startsWith('admin:catalog:') ||
+      callback.startsWith('admin:media:');
     if (dynamicAdminCallback) {
       if (!(await this.isPricingAdmin(user))) {
         return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
@@ -934,9 +1087,8 @@ export class BotService {
       case BOT_CALLBACKS.ORDER_URGENCY_EXPRESS:
         return this.chooseUrgency(update, user, OrderUrgency.EXPRESS);
       case BOT_CALLBACKS.ORDER_MEDIA_SHEETS:
-        return this.chooseMedia(update, user, OrderMediaType.SEPARATE_SHEETS);
       case BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK:
-        return this.chooseMedia(update, user, OrderMediaType.CLIENT_NOTEBOOK);
+        return this.startOrder(update, user);
       case BOT_CALLBACKS.ORDER_QUOTE_CONFIRM:
         return this.confirmQuote(update, user);
       case BOT_CALLBACKS.ORDER_PAYMENT_BANK:
@@ -1093,11 +1245,18 @@ export class BotService {
       callback.startsWith('order:t:') ||
       callback.startsWith('order:h:') ||
       callback.startsWith('order:tool:') ||
+      callback.startsWith('order:media:') ||
+      callback.startsWith('order:deadline:') ||
+      callback.startsWith('order:pay:') ||
+      callback.startsWith('p:') ||
       callback.startsWith('handwriting:confirm:') ||
       callback.startsWith('handwriting:disable:confirm:') ||
       callback.startsWith('admin:pay:confirm:') ||
       callback.startsWith('admin:pay:reject:') ||
       callback.startsWith('admin:support:close:') ||
+      callback.startsWith('admin:draw:') ||
+      callback.startsWith('admin:cap:') ||
+      callback.startsWith('admin:media:') ||
       /^admin:tariff:(?:on|off|keep|code|draw):/u.test(callback) ||
       callback === 'admin:tariff:date:confirm' ||
       /^admin:pricing:(?:add|remove-tariff|round):/u.test(callback) ||
@@ -1944,11 +2103,25 @@ export class BotService {
       where: { id: orderId, userId: user.id },
       include: {
         tariffVersion: true,
+        selectedMediaType: true,
+        handwritingProfile: true,
         invoices: {
           orderBy: { createdAt: 'desc' },
           take: 1,
           include: {
             paymentAttempts: { orderBy: { createdAt: 'desc' }, take: 1 },
+          },
+        },
+        deliveries: {
+          where: { type: 'FINAL_DELIVERY' },
+          orderBy: { updatedAt: 'desc' },
+          take: 1,
+          include: {
+            proposals: {
+              where: { status: 'PROPOSED' },
+              orderBy: { createdAt: 'desc' },
+              take: 1,
+            },
           },
         },
       },
@@ -1967,8 +2140,12 @@ export class BotService {
       `Создан: ${formatBishkekDate(order.createdAt)}`,
       `Статус: ${visibleStatus}`,
       `Тариф: ${order.tariffVersion === null ? 'ещё не выбран' : escapeHtml(order.tariffVersion.displayName)}`,
+      `Носитель: ${order.selectedMediaType === null ? 'ещё не выбран' : escapeHtml(order.selectedMediaType.displayName)}`,
+      `Шрифт: ${order.handwritingProfile === null ? 'ещё не выбран' : escapeHtml(order.handwritingProfile.name)}`,
       `Файл: ${summary.fileName === null ? 'ещё не загружен' : escapeHtml(summary.fileName)}`,
       `Объём: ${summary.pageCount === null ? 'ещё не определён' : `${summary.pageCount} стр.`}`,
+      `Срок: ${summary.requestedDeadline === null ? 'ещё не выбран' : formatBishkekDate(summary.requestedDeadline)}`,
+      `Обработка: ${summary.urgency === null ? 'ещё не выбрана' : summary.urgency === 'EXPRESS' ? 'Express' : 'Standard'}`,
       `Сумма: ${invoice === undefined ? 'ещё не рассчитана' : formatKgs(invoice.amountKgs)}`,
       ...(invoice === undefined
         ? []
@@ -1976,21 +2153,76 @@ export class BotService {
       '',
       this.orderNextStep(summary),
     ].join('\n');
-    const action =
-      summary.status === 'CREATED' || summary.status === 'CONFIGURING'
-        ? [
-            {
-              text:
-                summary.fileName === null
-                  ? 'Продолжить оформление'
-                  : 'Обновить статус',
-              callback_data:
-                summary.fileName === null
-                  ? BOT_CALLBACKS.NEW_ORDER
-                  : BOT_CALLBACKS.ORDER_STATUS,
-            },
-          ]
-        : [];
+    const actionRows: BotInlineKeyboard['inline_keyboard'] = [];
+    if (summary.status === 'CREATED' || summary.status === 'CONFIGURING') {
+      actionRows.push([
+        {
+          text:
+            summary.analysisStatus === 'PENDING' ||
+            summary.analysisStatus === 'PROCESSING'
+              ? 'Проверить анализ'
+              : 'Продолжить оформление',
+          callback_data: `order:continue:${orderId}`,
+        },
+      ]);
+    } else if (summary.status === 'AWAITING_PAYMENT') {
+      actionRows.push([
+        {
+          text: 'Открыть оплату',
+          callback_data: `order:pay:${orderId}`,
+        },
+      ]);
+    } else if (
+      summary.status === 'WAITING_FOR_HANDWRITING' &&
+      summary.handwritingProfileId !== null
+    ) {
+      actionRows.push([
+        {
+          text: 'Статус моего шрифта',
+          callback_data: `handwriting:view:${summary.handwritingProfileId}`,
+        },
+      ]);
+    } else if (summary.status === 'READY') {
+      const delivery = order.deliveries[0];
+      const proposal = delivery?.proposals[0];
+      if (proposal !== undefined) {
+        actionRows.push([
+          {
+            text: '✅ Принять время выдачи',
+            callback_data: `delivery:accept:${proposal.id}:${proposal.version}`,
+          },
+          {
+            text: 'Предложить другое',
+            callback_data: `delivery:decline:${proposal.id}:${proposal.version}`,
+          },
+        ]);
+      } else if (delivery?.status === 'HANDED_OVER') {
+        actionRows.push([
+          {
+            text: '✅ Подтвердить получение',
+            callback_data: `delivery:confirm:${delivery.id}`,
+          },
+        ]);
+      } else {
+        actionRows.push([
+          {
+            text: '🔄 Проверить выдачу',
+            callback_data: `order:v:${orderId}`,
+          },
+        ]);
+      }
+    } else if (
+      summary.status === 'PAID' ||
+      summary.status === 'QUEUED' ||
+      summary.status === 'IN_PRODUCTION'
+    ) {
+      actionRows.push([
+        {
+          text: '🔄 Обновить статус',
+          callback_data: `order:v:${orderId}`,
+        },
+      ]);
+    }
     return this.screen(
       update,
       text,
@@ -2000,11 +2232,68 @@ export class BotService {
           ...(invoice === undefined
             ? []
             : [[copyButton('📋 Скопировать номер счёта', invoice.publicId)]]),
-          ...(action.length === 0 ? [] : [action]),
+          ...actionRows,
+          [
+            {
+              text: '📞 Поддержка',
+              callback_data: BOT_CALLBACKS.SUPPORT,
+            },
+          ],
         ],
         BOT_CALLBACKS.MY_ORDERS,
       ),
     );
+  }
+
+  private async continueOrder(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    if (this.orders === undefined)
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    const summary = await this.orders.getSummary(user, orderId);
+    if (summary.status === 'AWAITING_PAYMENT') {
+      return this.resumePayment(update, user, orderId);
+    }
+    if (summary.status !== 'CREATED' && summary.status !== 'CONFIGURING') {
+      return this.showOrderCard(update, user, orderId);
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_DOCUMENT,
+      orderId,
+      undefined,
+      {},
+    );
+    return this.showOrderStatus(update, user);
+  }
+
+  private async resumePayment(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    const invoice = await this.prisma.invoice.findFirst({
+      where: {
+        orderId,
+        order: { userId: user.id, status: 'AWAITING_PAYMENT' },
+        status: { in: ['DRAFT', 'ISSUED'] },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (invoice === null) return this.showOrderCard(update, user, orderId);
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_PAYMENT_METHOD,
+      orderId,
+      undefined,
+      {},
+    );
+    if (invoice.paymentMethod !== null) {
+      return this.choosePaymentMethod(update, user, invoice.paymentMethod);
+    }
+    return this.paymentMethodResponse(update, invoice);
   }
 
   private showCatalogMenu(update: ParsedBotUpdate): BotResponse {
@@ -2232,6 +2521,7 @@ export class BotService {
           `<b>📄 ${escapeHtml(media.displayName)}</b>`,
           '',
           `Код: ${escapeHtml(media.code)}`,
+          `Тип: ${media.kind === OrderMediaType.CLIENT_NOTEBOOK ? 'носитель клиента' : media.kind === OrderMediaType.SEPARATE_SHEETS ? 'материал сервиса' : 'не задан'}`,
           `Нужна встреча: ${media.requiresMeeting ? 'да' : 'нет'}`,
           `Статус: ${media.isActive ? 'Активен' : 'Неактивен'}`,
           `Применение: один раз за заказ`,
@@ -2242,6 +2532,18 @@ export class BotService {
         navigationKeyboard(
           [
             [copyButton('📋 Скопировать ID', media.id)],
+            [
+              {
+                text: '📄 Материал сервиса',
+                callback_data: `admin:media:k:s:${media.id}`,
+              },
+            ],
+            [
+              {
+                text: '📓 Носитель клиента',
+                callback_data: `admin:media:k:n:${media.id}`,
+              },
+            ],
             [
               {
                 text: '💰 Изменить доплату',
@@ -2497,7 +2799,8 @@ export class BotService {
     if (
       typeof flow.code !== 'string' ||
       displayName.length === 0 ||
-      typeof flow.requiresMeeting !== 'boolean' ||
+      (flow.kind !== OrderMediaType.SEPARATE_SHEETS &&
+        flow.kind !== OrderMediaType.CLIENT_NOTEBOOK) ||
       typeof flow.priceKgs !== 'string'
     ) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
@@ -2509,6 +2812,7 @@ export class BotService {
         `<b>📓 ${escapeHtml(displayName)}</b>`,
         '',
         `Требуется встреча: ${flow.requiresMeeting ? 'Да' : 'Нет'}`,
+        `Тип: ${flow.kind === OrderMediaType.CLIENT_NOTEBOOK ? 'носитель клиента' : 'материал сервиса'}`,
         `Доплата: ${surchargeLabel(flow.priceKgs)} один раз за заказ`,
         '',
         'После сохранения носитель будет создан неактивным, а правило попадёт в неопубликованные изменения прайса. Клиенты увидят его только после активации и публикации.',
@@ -2601,6 +2905,7 @@ export class BotService {
         : await this.catalogPricingAdmin.createMedia(user, {
             code: flow.code,
             displayName: flow.displayName,
+            kind: flow.kind as OrderMediaType,
             requiresMeeting: Boolean(flow.requiresMeeting),
             priceKgs: String(flow.priceKgs),
             operationId: flow.operationId,
@@ -2724,14 +3029,14 @@ export class BotService {
       const tool = flow.step === 'catalogToolName';
       await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
         ...flow,
-        step: tool ? 'catalogToolType' : 'catalogMediaMeeting',
+        step: tool ? 'catalogToolType' : 'catalogMediaKind',
         displayName: text,
       });
       return this.screen(
         update,
         tool
           ? '<b>Новый инструмент · тип</b>\n\nВыберите физический тип.'
-          : '<b>Новый носитель · передача</b>\n\nТребуется ли встреча с клиентом для передачи носителя?',
+          : '<b>Новый носитель · тип</b>\n\nВыберите операционный тип. Название и технический code не влияют на процесс заказа.',
         navigationKeyboard(
           tool
             ? [
@@ -2749,12 +3054,16 @@ export class BotService {
             : [
                 [
                   {
-                    text: 'Да',
-                    callback_data: 'admin:catalog:create:media:meeting:yes',
+                    text: '📄 Материал сервиса',
+                    callback_data:
+                      'admin:catalog:create:media:kind:SEPARATE_SHEETS',
                   },
+                ],
+                [
                   {
-                    text: 'Нет',
-                    callback_data: 'admin:catalog:create:media:meeting:no',
+                    text: '📓 Носитель клиента',
+                    callback_data:
+                      'admin:catalog:create:media:kind:CLIENT_NOTEBOOK',
                   },
                 ],
               ],
@@ -3088,6 +3397,7 @@ export class BotService {
       `Правила носителей: ${ruleCount('mediaPrices')}`,
       `Коэффициенты почерка: ${ruleCount('handwritingCoefficients')}`,
       `Подготовка почерка: ${ruleCount('customHandwritingSetupPrices')}`,
+      `Срочность: ${this.record(rules?.urgencyCoefficients)?.EXPRESS === undefined ? 'Express не настроен' : `Standard ×1; Express ×${String(this.record(rules?.urgencyCoefficients)?.EXPRESS)}`}`,
       '',
       '<i>Эти изменения не влияют на клиентские расчёты до публикации.</i>',
     ].join('\n');
@@ -3142,6 +3452,12 @@ export class BotService {
             {
               text: '👤 Подготовка своего почерка',
               callback_data: 'admin:pricing:rules:handwritingSetup',
+            },
+          ],
+          [
+            {
+              text: '⚡ Коэффициент Express',
+              callback_data: 'admin:pricing:urgency',
             },
           ],
           [
@@ -3967,6 +4283,21 @@ export class BotService {
         callbackAnswer: 'Теперь отправьте количество минут',
       };
     }
+    if (
+      callback === 'admin:pricing:urgency' &&
+      this.pricingConfiguration !== undefined
+    ) {
+      const draft = await this.pricingConfiguration.createDraft(user);
+      await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+        step: 'urgencyCoefficient',
+        draftId: draft.id,
+      });
+      return this.screen(
+        update,
+        '<b>⚡ Цена Express</b>\n\nВведите коэффициент не меньше 1, например 1,5. Конкретное значение определяет владелец; Standard всегда равен 1.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_PRICING_DRAFT),
+      );
+    }
     const rounding = /^admin:pricing:round:(HALF_UP|UP):(0|2)$/u.exec(callback);
     if (rounding !== null && this.pricingConfiguration !== undefined) {
       const draft = await this.pricingConfiguration.createDraft(user);
@@ -4137,15 +4468,16 @@ export class BotService {
         navigationKeyboard([], 'admin:catalog:tools'),
       );
     }
-    const mediaMeeting = /^admin:catalog:create:media:meeting:(yes|no)$/u.exec(
-      callback,
-    );
-    if (mediaMeeting !== null) {
+    const mediaKind =
+      /^admin:catalog:create:media:kind:(SEPARATE_SHEETS|CLIENT_NOTEBOOK)$/u.exec(
+        callback,
+      );
+    if (mediaKind !== null) {
       const session = await this.getSession(user.id);
       const flow = this.record(session?.flowData);
       if (
         session?.state !== BotSessionState.ADMIN_PRICING_INPUT ||
-        flow?.step !== 'catalogMediaMeeting' ||
+        flow?.step !== 'catalogMediaKind' ||
         typeof flow.code !== 'string' ||
         typeof flow.displayName !== 'string' ||
         this.catalogAdmin === undefined
@@ -4155,7 +4487,8 @@ export class BotService {
       await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
         ...flow,
         step: 'catalogMediaPrice',
-        requiresMeeting: mediaMeeting[1] === 'yes',
+        kind: mediaKind[1],
+        requiresMeeting: mediaKind[1] === OrderMediaType.CLIENT_NOTEBOOK,
       });
       return this.screen(
         update,
@@ -4181,6 +4514,24 @@ export class BotService {
         update,
         catalogCard[1] as 'tool' | 'media' | 'handwriting',
         catalogCard[2] ?? '',
+      );
+    }
+    const mediaKindChange = /^admin:media:k:(s|n):([a-z0-9-]{1,40})$/u.exec(
+      callback,
+    );
+    if (mediaKindChange !== null && this.catalogAdmin !== undefined) {
+      await this.catalogAdmin.setMediaTypeKind(
+        user,
+        mediaKindChange[2] ?? '',
+        mediaKindChange[1] === 'n'
+          ? OrderMediaType.CLIENT_NOTEBOOK
+          : OrderMediaType.SEPARATE_SHEETS,
+      );
+      void this.catalogReadiness?.reconcile().catch(() => undefined);
+      return this.showAdminCatalogCard(
+        update,
+        'media',
+        mediaKindChange[2] ?? '',
       );
     }
     const handwritingTechnical =
@@ -4766,6 +5117,7 @@ export class BotService {
       mediaPrices: 'доплаты за носители',
       handwritingCoefficients: 'коэффициенты почерка',
       customHandwritingSetupPrices: 'подготовка своего почерка',
+      urgencyCoefficients: 'коэффициенты срочности',
       volumeDiscounts: 'скидки за объём',
       firstOrderDiscount: 'скидка на первый заказ',
       minimumOrderKgs: 'минимальная сумма',
@@ -4861,7 +5213,11 @@ export class BotService {
     }
     const jobs = await this.productionQueue.list();
     if (jobs.length === 0) {
-      return this.reply(update, 'Очередь производства пуста.');
+      return this.screen(
+        update,
+        '<b>🏭 Производство</b>\n\nОчередь пуста.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_OPEN),
+      );
     }
     const lines = jobs.slice(0, 20).map((job) => {
       const deadline =
@@ -4873,15 +5229,297 @@ export class BotService {
           : `${Math.floor(job.slackSeconds / 60)} мин`;
       return `${job.position}. ${job.orderPublicId} · ${job.status} · ${job.serviceClass} · срок ${deadline} · slack ${slack}`;
     });
-    return this.reply(
+    return this.screen(
       update,
       [
-        'Очередь производства:',
+        '<b>🏭 Очередь производства</b>',
+        '',
         ...lines,
         '',
         'NC доступен только после VERIFIED hardware profile и server-side validation.',
       ].join('\n'),
+      navigationKeyboard(
+        jobs.slice(0, 20).map((job) => [
+          {
+            text: `${job.position}. ${job.orderPublicId} · ${job.status}`,
+            callback_data: `p:v:${job.id}`,
+          },
+        ]),
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
     );
+  }
+
+  private async showProductionJob(
+    update: ParsedBotUpdate,
+    user: User,
+    jobId: string,
+  ): Promise<BotResponse> {
+    if (!(await this.adminGuard.canActivate(user.telegramId))) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const job = await this.prisma.productionJob.findUnique({
+      where: { id: jobId },
+      include: {
+        order: { select: { publicId: true } },
+        runs: {
+          orderBy: { attemptNumber: 'desc' },
+          take: 1,
+          include: { operations: { orderBy: { sequenceNumber: 'asc' } } },
+        },
+      },
+    });
+    if (job === null) throw new NotFoundException('Production job not found');
+    const [compilation, profiles] = await Promise.all([
+      this.prisma.compilation.findFirst({
+        where: { orderId: job.orderId },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.plotterProfile.findMany({
+        where: { status: 'VERIFIED' },
+        orderBy: [{ plotterCode: 'asc' }, { version: 'desc' }],
+        take: 8,
+      }),
+    ]);
+    const rows: BotInlineKeyboard['inline_keyboard'] = [];
+    if (compilation === null || compilation.status !== 'COMPLETED') {
+      rows.push([
+        {
+          text: compilation === null ? 'Скомпилировать' : 'Обновить компиляцию',
+          callback_data: `p:c:${job.id}`,
+        },
+      ]);
+    } else if (
+      job.status === 'QUEUED' ||
+      job.status === 'COMPILING' ||
+      job.status === 'READY_TO_PRINT'
+    ) {
+      rows.push(
+        ...profiles.map((profile) => [
+          {
+            text: `Создать/обновить NC · ${profile.plotterCode} v${profile.version}`,
+            callback_data: `p:n:${job.id}:${profile.id}`,
+          },
+        ]),
+      );
+    }
+    if (job.status === 'READY_TO_PRINT') {
+      rows.push([
+        {
+          text: 'Начать производство',
+          callback_data: `p:s:${job.id}`,
+        },
+      ]);
+    }
+    const run = job.runs[0];
+    if (job.status === 'PRINTING' && run !== undefined) {
+      const running = run.operations.find(
+        (operation) => operation.status === 'RUNNING',
+      );
+      const ready = run.operations.find(
+        (operation) => operation.status === 'READY',
+      );
+      if (running !== undefined) {
+        rows.push([
+          {
+            text: `Завершить операцию ${running.sequenceNumber}`,
+            callback_data: `p:o:c:${running.id}`,
+          },
+        ]);
+      } else if (ready !== undefined) {
+        rows.push([
+          {
+            text: `Начать операцию ${ready.sequenceNumber}`,
+            callback_data: `p:o:s:${ready.id}`,
+          },
+        ]);
+      } else if (
+        run.operations.length > 0 &&
+        run.operations.every((operation) => operation.status === 'COMPLETED')
+      ) {
+        rows.push([
+          {
+            text: 'Завершить производство',
+            callback_data: `p:f:${run.id}`,
+          },
+        ]);
+      }
+    }
+    rows.push([{ text: '🔄 Обновить', callback_data: `p:v:${job.id}` }]);
+    return this.screen(
+      update,
+      [
+        '<b>🏭 Производственное задание</b>',
+        '',
+        `Заказ: <code>${escapeHtml(job.order.publicId)}</code>`,
+        `Статус: ${escapeHtml(job.status)}`,
+        `Класс: ${escapeHtml(job.serviceClass)}`,
+        `Компиляция: ${compilation === null ? 'не создана' : escapeHtml(compilation.status)}`,
+        `Носитель принят: ${job.mediaAvailable ? 'да' : 'нет'}`,
+        '',
+        'Запуск остаётся ручным и требует подтверждения контрольного списка.',
+      ].join('\n'),
+      navigationKeyboard(rows, BOT_CALLBACKS.ADMIN_PRODUCTION),
+    );
+  }
+
+  private async compileProductionFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    jobId: string,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.compilations === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const job = await this.prisma.productionJob.findUnique({
+      where: { id: jobId },
+      select: { orderId: true },
+    });
+    if (job === null) throw new NotFoundException('Production job not found');
+    await this.compilations.startCompilation(
+      user,
+      job.orderId,
+      `tg:${update.updateId.toString()}:production-compile:${jobId}`,
+    );
+    return this.showProductionJob(update, user, jobId);
+  }
+
+  private async generateProductionFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    jobId: string,
+    profileId: string,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionCompiler === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const job = await this.prisma.productionJob.findUnique({
+      where: { id: jobId },
+      select: { orderId: true },
+    });
+    if (job === null) throw new NotFoundException('Production job not found');
+    const compilation = await this.prisma.compilation.findFirst({
+      where: { orderId: job.orderId, status: 'COMPLETED' },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true },
+    });
+    if (compilation === null) {
+      throw new ConflictException('Completed compilation is required');
+    }
+    await this.productionCompiler.generate(
+      user,
+      jobId,
+      compilation.id,
+      profileId,
+    );
+    return this.showProductionJob(update, user, jobId);
+  }
+
+  private async startProductionFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    jobId: string,
+    confirmed: boolean,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionRuns === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    if (!confirmed) {
+      return this.screen(
+        update,
+        [
+          '<b>Подтвердите безопасный запуск</b>',
+          '',
+          'Профиль VERIFIED; лист закреплён; clamps свободны; origin/homing проверены; установлен правильный инструмент; перо поднято; preview и checksum проверены; аварийная остановка доступна.',
+          '',
+          'Кнопка фиксирует ручное подтверждение и не запускает движение плоттера автоматически.',
+        ].join('\n'),
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '✅ Всё проверено, начать',
+                callback_data: `p:s:c:${jobId}`,
+              },
+            ],
+          ],
+          `p:v:${jobId}`,
+        ),
+      );
+    }
+    const checklist: OperatorChecklist = {
+      profileVerified: true,
+      mediaSecured: true,
+      clampsClear: true,
+      originAndHomingChecked: true,
+      correctToolInstalled: true,
+      penRaised: true,
+      previewChecked: true,
+      checksumChecked: true,
+      emergencyStopAvailable: true,
+    };
+    await this.productionRuns.start(user, jobId, checklist);
+    return this.showProductionJob(update, user, jobId);
+  }
+
+  private async updateProductionOperationFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    operationId: string,
+    action: 'START' | 'COMPLETE',
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionRuns === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const operation = await this.prisma.productionOperation.findUnique({
+      where: { id: operationId },
+      select: { productionRun: { select: { productionJobId: true } } },
+    });
+    if (operation === null) {
+      throw new NotFoundException('Production operation not found');
+    }
+    if (action === 'START') {
+      await this.productionRuns.startOperation(user, operationId);
+    } else {
+      await this.productionRuns.completeOperation(user, operationId);
+    }
+    return this.showProductionJob(
+      update,
+      user,
+      operation.productionRun.productionJobId,
+    );
+  }
+
+  private async finishProductionFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    runId: string,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionRuns === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const run = await this.prisma.productionRun.findUnique({
+      where: { id: runId },
+      select: { productionJobId: true },
+    });
+    if (run === null) throw new NotFoundException('Production run not found');
+    await this.productionRuns.finish(user, runId);
+    return this.showProductionJob(update, user, run.productionJobId);
   }
 
   private async generateProductionArtifacts(
@@ -5725,48 +6363,23 @@ export class BotService {
     if (summary.status === 'AWAITING_PAYMENT') {
       return this.showOrderCard(update, user, order.id);
     }
-    const currentSession = await this.getSession(user.id);
-    const flow =
-      currentSession?.orderId === order.id
-        ? this.orderFlowData(currentSession.flowData)
-        : {};
-    if (flow.tariffVersionId === undefined) {
+    if (summary.tariffVersionId === null) {
       await this.setSession(
         user.id,
         BotSessionState.AWAITING_TARIFF,
         order.id,
         undefined,
-        flow,
+        {},
       );
       return this.showTariffSelection(update);
     }
-    if (summary.requestedDeadline === null) {
-      await this.setSession(
-        user.id,
-        BotSessionState.AWAITING_DEADLINE,
-        order.id,
-        undefined,
-        flow,
-      );
-      return this.deadlineResponse(update);
-    }
-    if (summary.urgency === null) {
-      await this.setSession(
-        user.id,
-        BotSessionState.AWAITING_URGENCY,
-        order.id,
-        undefined,
-        flow,
-      );
-      return this.urgencyResponse(update);
-    }
-    if (summary.mediaType === null) {
+    if (summary.mediaTypeId === null) {
       await this.setSession(
         user.id,
         BotSessionState.AWAITING_MEDIA,
         order.id,
         undefined,
-        flow,
+        {},
       );
       return this.mediaResponse(update);
     }
@@ -5775,7 +6388,7 @@ export class BotService {
       BotSessionState.AWAITING_DOCUMENT,
       order.id,
       undefined,
-      flow,
+      {},
     );
     return this.showOrderStatus(update, user);
   }
@@ -5837,7 +6450,8 @@ export class BotService {
     const session = await this.getSession(user.id);
     if (
       session?.state !== BotSessionState.AWAITING_TARIFF ||
-      session.orderId === null
+      session.orderId === null ||
+      this.orders === undefined
     ) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
@@ -5845,20 +6459,26 @@ export class BotService {
     if (!tariffs.some((tariff) => tariff.id === tariffVersionId)) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
+    await this.orders.selectTariff(
+      user,
+      session.orderId,
+      tariffVersionId,
+      `tg:${update.updateId.toString()}:tariff`,
+    );
     await this.setSession(
       user.id,
-      BotSessionState.AWAITING_DEADLINE,
+      BotSessionState.AWAITING_MEDIA,
       session.orderId,
       undefined,
-      { ...this.orderFlowData(session.flowData), tariffVersionId },
+      {},
     );
-    return this.deadlineResponse(update);
+    return this.mediaResponse(update);
   }
 
   private deadlineResponse(update: ParsedBotUpdate): BotResponse {
     return this.screen(
       update,
-      `<b>Оформление · шаг 2</b>\n\n${BOT_MESSAGES.NEW_ORDER}`,
+      `<b>Оформление · желаемый срок</b>\n\n${BOT_MESSAGES.NEW_ORDER}`,
       navigationKeyboard([
         [
           {
@@ -6185,23 +6805,24 @@ export class BotService {
     ) {
       return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
     }
-    const [code, rawRequiresMeeting, rawPrice, rawName] =
-      this.commandArgs(update);
+    const [code, rawKind, rawPrice, rawName] = this.commandArgs(update);
     if (
       code === undefined ||
-      (rawRequiresMeeting !== 'true' && rawRequiresMeeting !== 'false') ||
+      (rawKind !== OrderMediaType.SEPARATE_SHEETS &&
+        rawKind !== OrderMediaType.CLIENT_NOTEBOOK) ||
       rawPrice === undefined ||
       rawName === undefined
     ) {
       return this.reply(
         update,
-        'Формат: /catalog_media_create <code> <true|false> <surcharge_once> <name_with_underscores>',
+        'Формат: /catalog_media_create <code> <SEPARATE_SHEETS|CLIENT_NOTEBOOK> <surcharge_once> <name_with_underscores>',
       );
     }
     const result = await this.catalogPricingAdmin.createMedia(user, {
       code,
       displayName: rawName.replaceAll('_', ' '),
-      requiresMeeting: rawRequiresMeeting === 'true',
+      kind: rawKind,
+      requiresMeeting: rawKind === OrderMediaType.CLIENT_NOTEBOOK,
       priceKgs: rawPrice,
       operationId: `tg:${update.updateId.toString()}:catalog:media`,
     });
@@ -6376,17 +6997,21 @@ export class BotService {
       session.orderId !== null &&
       update.action.kind === 'text'
     ) {
-      const flow = this.orderFlowData(session.flowData);
-      if (
-        flow.paymentMethod !== PaymentMethod.USDT_TRC20 ||
-        flow.invoicePublicId === undefined ||
-        this.payments === undefined
-      ) {
+      const invoice = await this.prisma.invoice.findFirst({
+        where: {
+          orderId: session.orderId,
+          order: { userId: user.id },
+          status: 'ISSUED',
+          paymentMethod: PaymentMethod.USDT_TRC20,
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (invoice === null || this.payments === undefined) {
         return this.reply(update, 'Отправь PDF-чек документом.');
       }
       await this.payments.submitUsdtTransaction(
         user,
-        flow.invoicePublicId,
+        invoice.publicId,
         update.action.text,
       );
       await this.clearSession(user.id);
@@ -6503,6 +7128,28 @@ export class BotService {
         await this.updatePricingRule(user, flow.draftId, kind, flow.key, value);
         await this.clearFlow(user.id);
         return this.showPricingRules(update, kind);
+      }
+      if (
+        flow?.step === 'urgencyCoefficient' &&
+        typeof flow.draftId === 'string' &&
+        this.pricingConfiguration !== undefined
+      ) {
+        const coefficient = text.replace(',', '.');
+        if (!/^(?:1|[2-9]\d{0,7}|1\d{1,7})(?:\.\d{1,4})?$/u.test(coefficient)) {
+          return this.screen(
+            update,
+            '<b>⚠️ Некорректный коэффициент</b>\n\nВведите число не меньше 1 и не более четырёх знаков после запятой.',
+            navigationKeyboard([], BOT_CALLBACKS.ADMIN_PRICING_DRAFT),
+          );
+        }
+        await this.pricingConfiguration.setUrgencyCoefficient(
+          user,
+          flow.draftId,
+          'EXPRESS',
+          coefficient,
+        );
+        await this.clearFlow(user.id);
+        return this.showPricingDraft(update, user);
       }
       const minutes = Number(text);
       if (
@@ -6672,12 +7319,6 @@ export class BotService {
     user: User,
     urgency: OrderUrgency,
   ): Promise<BotResponse> {
-    if (urgency === OrderUrgency.EXPRESS) {
-      return this.acknowledge(
-        update,
-        'Срочный срок пока недоступен без подтверждения производства.',
-      );
-    }
     const session = await this.getSession(user.id);
     if (
       session?.state !== BotSessionState.AWAITING_URGENCY ||
@@ -6692,20 +7333,112 @@ export class BotService {
       { urgency },
       `tg:${update.updateId.toString()}:urgency`,
     );
-    await this.setSession(
-      user.id,
-      BotSessionState.AWAITING_MEDIA,
+    return this.reserveCapacityAndContinue(
+      update,
+      user,
       session.orderId,
-      undefined,
       this.orderFlowData(session.flowData),
     );
-    return this.mediaResponse(update);
+  }
+
+  private async reserveCapacityAndContinue(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+    flow: OrderFlowData,
+  ): Promise<BotResponse> {
+    if (this.capacity === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const result = await this.capacity.reserve(user, orderId);
+    if (result.reservation !== null) {
+      return this.createQuoteResponse(update, user, orderId, flow);
+    }
+    if (
+      result.estimate.status === 'INFEASIBLE' &&
+      result.estimate.earliestFeasibleCompletion !== null
+    ) {
+      const deadline = new Date(result.estimate.earliestFeasibleCompletion);
+      return this.screen(
+        update,
+        `<b>Выбранный срок недостижим</b>\n\nБлижайшее доступное время: ${formatBishkekDate(deadline)}. Оплата не откроется, пока срок не будет подтверждён.`,
+        navigationKeyboard([
+          [
+            {
+              text: `Выбрать ${formatBishkekDate(deadline)}`,
+              callback_data: `order:deadline:${orderId}:${deadline.getTime()}`,
+            },
+          ],
+          [
+            {
+              text: '📅 Указать другую дату',
+              callback_data: BOT_CALLBACKS.ORDER_BACK_DEADLINE,
+            },
+          ],
+        ]),
+      );
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_CAPACITY_REVIEW,
+      orderId,
+      undefined,
+      flow,
+    );
+    return this.screen(
+      update,
+      '<b>Проверяем срок вручную</b>\n\nЗаказ сохранён. Администратор проверит загрузку и предложит подтверждённый вариант; до решения оплата недоступна.',
+      navigationKeyboard([
+        [
+          {
+            text: '🔄 Проверить решение',
+            callback_data: BOT_CALLBACKS.ORDER_STATUS,
+          },
+        ],
+        [{ text: '📞 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT }],
+      ]),
+    );
+  }
+
+  private async acceptSuggestedDeadline(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+    timestamp: number,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      orderId === '' ||
+      !Number.isSafeInteger(timestamp) ||
+      timestamp <= Date.now() ||
+      this.orders === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.orders.configure(
+      user,
+      orderId,
+      { requestedDeadline: new Date(timestamp) },
+      `tg:${update.updateId.toString()}:suggested-deadline`,
+    );
+    const flow =
+      session?.orderId === orderId
+        ? this.orderFlowData(session.flowData)
+        : this.orderFlowData(null);
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_DEADLINE,
+      orderId,
+      undefined,
+      flow,
+    );
+    return this.reserveCapacityAndContinue(update, user, orderId, flow);
   }
 
   private async chooseMedia(
     update: ParsedBotUpdate,
     user: User,
-    mediaType: OrderMediaType,
+    mediaTypeId: string,
   ): Promise<BotResponse> {
     const session = await this.getSession(user.id);
     if (
@@ -6715,20 +7448,16 @@ export class BotService {
     ) {
       return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
     }
-    const code =
-      mediaType === OrderMediaType.SEPARATE_SHEETS
-        ? 'SEPARATE_SHEETS'
-        : 'CLIENT_NOTEBOOK';
     const media = (
       (await this.catalogQuery?.listPricedMediaTypes()) ?? []
-    ).find((item) => item.code === code);
+    ).find((item) => item.id === mediaTypeId && item.kind !== null);
     if (media === undefined) {
       return this.acknowledge(update, 'Этот носитель сейчас недоступен.');
     }
-    await this.orders.configure(
+    await this.orders.selectMedia(
       user,
       session.orderId,
-      { mediaType },
+      media.id,
       `tg:${update.updateId.toString()}:media`,
     );
     await this.setSession(
@@ -6736,11 +7465,11 @@ export class BotService {
       BotSessionState.AWAITING_DOCUMENT,
       session.orderId,
       undefined,
-      { ...this.orderFlowData(session.flowData), mediaTypeId: media.id },
+      {},
     );
     return this.screen(
       update,
-      `<b>Оформление · шаг 5</b>\n\n${BOT_MESSAGES.ORDER_DOCUMENT}\n\nПроверь оформление, поля и размер страницы. После загрузки бот проверит структуру и количество страниц.`,
+      `<b>Оформление · документ</b>\n\n${media.kind === OrderMediaType.CLIENT_NOTEBOOK ? 'Для этого варианта потребуется передать носитель до запуска производства. Бот отдельно согласует время и место.\n\n' : ''}${BOT_MESSAGES.ORDER_DOCUMENT}\n\nПроверь оформление, поля и размер страницы. После загрузки бот проверит структуру и количество страниц.`,
       navigationKeyboard(
         [
           [
@@ -6850,22 +7579,14 @@ export class BotService {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
     const flow = this.orderFlowData(session.flowData);
-    if (
-      flow.tariffVersionId === undefined ||
-      flow.mediaTypeId === undefined ||
-      flow.analysisId === undefined
-    ) {
+    if (flow.analysisId === undefined) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
-    await this.orders.selectPricingCatalog(
+    await this.orders.selectHandwriting(
       user,
       session.orderId,
-      {
-        tariffVersionId: flow.tariffVersionId,
-        handwritingProfileId,
-        mediaTypeId: flow.mediaTypeId,
-      },
-      `tg:${update.updateId.toString()}:catalog`,
+      handwritingProfileId,
+      `tg:${update.updateId.toString()}:handwriting`,
     );
     const profiles =
       (await this.catalogQuery?.listPricedHandwritingProfiles(user)) ?? [];
@@ -6898,7 +7619,28 @@ export class BotService {
     const categories = flow.categories ?? [];
     const index = flow.categoryIndex ?? 0;
     if (index >= categories.length) {
-      return this.createQuoteResponse(update, user, orderId, flow);
+      const summary = await this.orders?.getSummary(user, orderId);
+      if (summary?.requestedDeadline === null) {
+        await this.setSession(
+          user.id,
+          BotSessionState.AWAITING_DEADLINE,
+          orderId,
+          undefined,
+          flow,
+        );
+        return this.deadlineResponse(update);
+      }
+      if (summary?.urgency === null) {
+        await this.setSession(
+          user.id,
+          BotSessionState.AWAITING_URGENCY,
+          orderId,
+          undefined,
+          flow,
+        );
+        return this.urgencyResponse(update);
+      }
+      return this.reserveCapacityAndContinue(update, user, orderId, flow);
     }
     const category = categories[index];
     const tools =
@@ -6995,13 +7737,12 @@ export class BotService {
         typeof item.amountAfterKgs === 'string' ? item.amountAfterKgs : '0.00';
       return `• ${escapeHtml(label)}: ${formatKgs(amount)}`;
     });
-    const nextFlow = { ...flow, quotePublicId: quote.publicId };
     await this.setSession(
       user.id,
       BotSessionState.AWAITING_QUOTE_CONFIRMATION,
       orderId,
       undefined,
-      nextFlow,
+      flow,
     );
     return this.screen(
       update,
@@ -7035,40 +7776,73 @@ export class BotService {
     user: User,
   ): Promise<BotResponse> {
     const session = await this.getSession(user.id);
-    const flow = this.orderFlowData(session?.flowData);
     if (
       session?.state !== BotSessionState.AWAITING_QUOTE_CONFIRMATION ||
       session.orderId === null ||
-      flow.quotePublicId === undefined ||
       this.invoices === undefined
     ) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
-    const invoice = await this.invoices.acceptQuote(user, flow.quotePublicId);
-    const nextFlow = { ...flow, invoicePublicId: invoice.publicId };
+    const quote = await this.prisma.priceQuote.findFirst({
+      where: {
+        orderId: session.orderId,
+        order: { userId: user.id },
+        status: 'OFFERED',
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (quote === null)
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    const invoice = await this.invoices.acceptQuote(user, quote.publicId);
     await this.setSession(
       user.id,
       BotSessionState.AWAITING_PAYMENT_METHOD,
       session.orderId,
       undefined,
-      nextFlow,
+      this.orderFlowData(session.flowData),
     );
+    return this.paymentMethodResponse(update, invoice);
+  }
+
+  private paymentMethodResponse(
+    update: ParsedBotUpdate,
+    invoice: { amountKgs: Prisma.Decimal; publicId: string },
+  ): BotResponse {
     return this.screen(
       update,
       `<b>💳 Оплата заказа</b>\n\nСумма: <b>${formatKgs(invoice.amountKgs)}</b>\nНомер счёта: <code>${escapeHtml(invoice.publicId)}</code>\n\nВыбери способ оплаты. Бот покажет только метод, который настроен владельцем сервиса.`,
       navigationKeyboard([
-        [
-          {
-            text: '💳 Банковская карта',
-            callback_data: BOT_CALLBACKS.ORDER_PAYMENT_BANK,
-          },
-        ],
-        [
-          {
-            text: '₮ USDT TRC20',
-            callback_data: BOT_CALLBACKS.ORDER_PAYMENT_USDT,
-          },
-        ],
+        ...(this.bankPaymentConfigured
+          ? [
+              [
+                {
+                  text: '💳 Банковская карта',
+                  callback_data: BOT_CALLBACKS.ORDER_PAYMENT_BANK,
+                },
+              ],
+            ]
+          : []),
+        ...(this.usdtPaymentConfigured
+          ? [
+              [
+                {
+                  text: '₮ USDT TRC20',
+                  callback_data: BOT_CALLBACKS.ORDER_PAYMENT_USDT,
+                },
+              ],
+            ]
+          : []),
+        ...(!this.bankPaymentConfigured && !this.usdtPaymentConfigured
+          ? [
+              [
+                {
+                  text: '📞 Поддержка',
+                  callback_data: BOT_CALLBACKS.SUPPORT,
+                },
+              ],
+            ]
+          : []),
       ]),
     );
   }
@@ -7079,18 +7853,27 @@ export class BotService {
     method: PaymentMethod,
   ): Promise<BotResponse> {
     const session = await this.getSession(user.id);
-    const flow = this.orderFlowData(session?.flowData);
     if (
       session?.state !== BotSessionState.AWAITING_PAYMENT_METHOD ||
       session.orderId === null ||
-      flow.invoicePublicId === undefined ||
       this.invoices === undefined
     ) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
+    const pendingInvoice = await this.prisma.invoice.findFirst({
+      where: {
+        orderId: session.orderId,
+        order: { userId: user.id },
+        status: { in: ['DRAFT', 'ISSUED'] },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (pendingInvoice === null) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
     const invoice = await this.invoices.issueInvoice(
       user,
-      flow.invoicePublicId,
+      pendingInvoice.publicId,
       method,
     );
     const details = this.record(invoice.paymentDetailsSnapshot);
@@ -7099,13 +7882,12 @@ export class BotService {
       select: { publicId: true },
     });
     if (order === null) throw new ForbiddenException();
-    const nextFlow = { ...flow, paymentMethod: method };
     await this.setSession(
       user.id,
       BotSessionState.AWAITING_PAYMENT_EVIDENCE,
       session.orderId,
       undefined,
-      nextFlow,
+      this.orderFlowData(session.flowData),
     );
     if (method === PaymentMethod.BANK_CARD) {
       const cardNumber =
@@ -7170,17 +7952,30 @@ export class BotService {
     user: User,
     session: NonNullable<Awaited<ReturnType<BotService['getSession']>>>,
   ): Promise<BotResponse> {
-    const flow = this.orderFlowData(session.flowData);
+    const invoice = await this.prisma.invoice.findFirst({
+      where: {
+        orderId: session.orderId ?? undefined,
+        order: { userId: user.id },
+        status: 'ISSUED',
+        paymentMethod: PaymentMethod.BANK_CARD,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
     if (
-      flow.paymentMethod !== PaymentMethod.BANK_CARD ||
-      flow.invoicePublicId === undefined ||
+      invoice === null ||
       this.payments === undefined ||
       this.telegramFiles === undefined ||
       update.action.kind !== 'document'
     ) {
       return this.reply(
         update,
-        flow.paymentMethod === PaymentMethod.USDT_TRC20
+        (await this.prisma.invoice.count({
+          where: {
+            orderId: session.orderId ?? undefined,
+            status: 'ISSUED',
+            paymentMethod: PaymentMethod.USDT_TRC20,
+          },
+        })) > 0
           ? 'Для USDT отправь хеш транзакции текстом.'
           : BOT_MESSAGES.UNKNOWN,
       );
@@ -7189,7 +7984,7 @@ export class BotService {
       return this.reply(update, 'Чек принимается только в формате PDF.');
     }
     const stream = await this.telegramFiles.download(update.action.fileId);
-    await this.payments.submitBankReceipt(user, flow.invoicePublicId, {
+    await this.payments.submitBankReceipt(user, invoice.publicId, {
       originalName: update.action.fileName,
       declaredMimeType: update.action.mimeType,
       declaredSize: update.action.fileSize,
@@ -7433,7 +8228,14 @@ export class BotService {
           orderFile: { isCurrent: true },
         },
         orderBy: { createdAt: 'desc' },
-        select: { contentSummary: true, paperSizes: true, warnings: true },
+        select: {
+          id: true,
+          contentSummary: true,
+          paperSizes: true,
+          warnings: true,
+          drawingAssessments: { select: { status: true } },
+          toolSelections: { select: { category: true } },
+        },
       });
       const content = this.record(analysis?.contentSummary);
       const paperSizes = Array.isArray(analysis?.paperSizes)
@@ -7505,14 +8307,84 @@ export class BotService {
           ]),
         );
       }
-      const flow = this.orderFlowData(session?.flowData);
-      const selection = await this.showHandwritingSelection(
-        update,
-        user,
+      if (analysis === null) {
+        return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+      }
+      const drawingCount =
+        typeof content?.embeddedImages === 'number' &&
+        Number.isSafeInteger(content.embeddedImages)
+          ? content.embeddedImages
+          : 0;
+      if (drawingCount > 0) {
+        await this.drawingAssessments?.ensureCandidates(orderId, analysis.id);
+        const confirmed = analysis.drawingAssessments.filter(
+          ({ status }) => status === 'CONFIRMED',
+        ).length;
+        if (confirmed < drawingCount) {
+          await this.setSession(
+            user.id,
+            BotSessionState.AWAITING_DRAWING_ASSESSMENT,
+            orderId,
+            undefined,
+            { analysisId: analysis.id },
+          );
+          return this.screen(
+            update,
+            `${text}\n\n<b>Оцениваем рисунки: ${confirmed}/${drawingCount}</b>\nРасчёт появится после подтверждения каждого объекта. Администратор уже получил одну задачу.`,
+            navigationKeyboard([
+              [
+                {
+                  text: '🔄 Проверить оценку',
+                  callback_data: BOT_CALLBACKS.ORDER_STATUS,
+                },
+              ],
+              [
+                {
+                  text: '📎 Заменить DOCX',
+                  callback_data: BOT_CALLBACKS.ORDER_REPLACE_DOCUMENT,
+                },
+              ],
+              [{ text: '📞 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT }],
+            ]),
+          );
+        }
+      }
+      const categories = Array.isArray(content?.contentCategories)
+        ? content.contentCategories.filter(
+            (category): category is ContentCategory =>
+              Object.values(ContentCategory).includes(
+                category as ContentCategory,
+              ),
+          )
+        : [];
+      const flow: OrderFlowData = {
+        analysisId: analysis.id,
+        categories,
+        categoryIndex: categories.findIndex(
+          (category) =>
+            !analysis.toolSelections.some(
+              (selection) => selection.category === category,
+            ),
+        ),
+      };
+      if (flow.categoryIndex === -1) flow.categoryIndex = categories.length;
+      if (summary.handwritingProfileId === null) {
+        const selection = await this.showHandwritingSelection(
+          update,
+          user,
+          orderId,
+          flow,
+        );
+        return { ...selection, text: `${text}\n\n${selection.text ?? ''}` };
+      }
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_TOOL,
         orderId,
+        undefined,
         flow,
       );
-      return { ...selection, text: `${text}\n\n${selection.text ?? ''}` };
+      return this.showToolSelection(update, user, orderId, flow);
     }
     return this.reply(update, BOT_MESSAGES.ORDER_DOCUMENT);
   }
@@ -7852,15 +8724,6 @@ export class BotService {
         )
       : undefined;
     return {
-      ...(typeof data.tariffVersionId === 'string'
-        ? { tariffVersionId: data.tariffVersionId }
-        : {}),
-      ...(typeof data.mediaTypeId === 'string'
-        ? { mediaTypeId: data.mediaTypeId }
-        : {}),
-      ...(typeof data.handwritingProfileId === 'string'
-        ? { handwritingProfileId: data.handwritingProfileId }
-        : {}),
       ...(typeof data.analysisId === 'string'
         ? { analysisId: data.analysisId }
         : {}),
@@ -7868,17 +8731,6 @@ export class BotService {
       ...(typeof data.categoryIndex === 'number' &&
       Number.isSafeInteger(data.categoryIndex)
         ? { categoryIndex: data.categoryIndex }
-        : {}),
-      ...(typeof data.quotePublicId === 'string'
-        ? { quotePublicId: data.quotePublicId }
-        : {}),
-      ...(typeof data.invoicePublicId === 'string'
-        ? { invoicePublicId: data.invoicePublicId }
-        : {}),
-      ...(Object.values(PaymentMethod).includes(
-        data.paymentMethod as PaymentMethod,
-      )
-        ? { paymentMethod: data.paymentMethod as PaymentMethod }
         : {}),
       ...(typeof data.handwritingPending === 'boolean'
         ? { handwritingPending: data.handwritingPending }
@@ -7920,9 +8772,19 @@ export class BotService {
     if (summary.status === 'CANCELLED') return 'Заказ отменён.';
     if (summary.status === 'COMPLETED') return 'Заказ завершён.';
     if (summary.status === 'READY')
-      return 'Заказ готов к согласованной выдаче.';
+      return 'Следующий шаг: согласовать выдачу и подтвердить получение.';
     if (summary.status === 'AWAITING_PAYMENT')
       return 'Следующий шаг: оплатить выставленный счёт.';
+    if (summary.status === 'WAITING_FOR_HANDWRITING')
+      return 'Следующий шаг: дождаться готовности собственного шрифта.';
+    if (summary.status === 'PAID')
+      return 'Следующий шаг: подготавливаем постановку в производство.';
+    if (summary.status === 'QUEUED')
+      return 'Следующий шаг: заказ находится в производственной очереди.';
+    if (summary.status === 'IN_PRODUCTION')
+      return 'Следующий шаг: дождаться завершения производства.';
+    if (summary.status === 'EXPIRED')
+      return 'Срок расчёта истёк. Продолжите оформление для нового расчёта.';
     if (summary.fileName === null)
       return 'Следующий шаг: продолжить оформление и загрузить DOCX.';
     if (
@@ -7931,7 +8793,11 @@ export class BotService {
     ) {
       return 'Следующий шаг: дождаться анализа DOCX и обновить статус.';
     }
-    return 'Откройте актуальный статус перед следующим действием.';
+    if (summary.analysisStatus === 'FAILED')
+      return 'Следующий шаг: заменить DOCX и повторить анализ.';
+    if (summary.analysisStatus === 'COMPLETED')
+      return 'Следующий шаг: продолжить выбор параметров и расчёт.';
+    return 'Следующий шаг: проверить документ и продолжить оформление.';
   }
 
   private knownErrorResponse(
@@ -8069,10 +8935,14 @@ export class BotService {
     };
   }
 
-  private urgencyResponse(update: ParsedBotUpdate): BotResponse {
+  private async urgencyResponse(update: ParsedBotUpdate): Promise<BotResponse> {
+    const snapshot = await this.catalogQuery?.getPricingRulesSnapshot();
+    const rules = this.record(snapshot?.published?.rules);
+    const urgencyCoefficients = this.record(rules?.urgencyCoefficients);
+    const expressCoefficient = urgencyCoefficients?.EXPRESS;
     return this.screen(
       update,
-      `<b>Оформление · шаг 3</b>\n\n${BOT_MESSAGES.ORDER_URGENCY}`,
+      `<b>Оформление · срочность</b>\n\nВыберите класс обработки для указанной даты. Срок будет подтверждён только после проверки текущей очереди.${typeof expressCoefficient === 'string' ? `\n\nExpress: коэффициент ×${escapeHtml(expressCoefficient)}.` : '\n\nExpress пока не опубликован владельцем; обычная обработка продолжает работать.'}`,
       navigationKeyboard(
         [
           [
@@ -8081,6 +8951,16 @@ export class BotService {
               callback_data: BOT_CALLBACKS.ORDER_URGENCY_STANDARD,
             },
           ],
+          ...(typeof expressCoefficient === 'string'
+            ? [
+                [
+                  {
+                    text: `⚡ Express · ×${expressCoefficient.replace('.', ',')}`,
+                    callback_data: BOT_CALLBACKS.ORDER_URGENCY_EXPRESS,
+                  },
+                ],
+              ]
+            : []),
           [
             {
               text: '✖️ Отменить',
@@ -8095,32 +8975,42 @@ export class BotService {
 
   private async mediaResponse(update: ParsedBotUpdate): Promise<BotResponse> {
     const media = (await this.catalogQuery?.listPricedMediaTypes()) ?? [];
-    const rows: BotInlineKeyboard['inline_keyboard'] = media.flatMap((item) => {
-      const callbackData =
-        item.code === 'SEPARATE_SHEETS'
-          ? BOT_CALLBACKS.ORDER_MEDIA_SHEETS
-          : item.code === 'CLIENT_NOTEBOOK'
-            ? BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK
-            : null;
-      return callbackData === null
+    const rows: BotInlineKeyboard['inline_keyboard'] = media.flatMap((item) =>
+      item.kind === null
         ? []
         : [
             [
               {
                 text: `${item.displayName} · ${surchargeLabel(item.priceKgs)}`,
-                callback_data: callbackData,
+                callback_data: `order:media:${item.id}`,
               },
             ],
-          ];
-    });
+          ],
+    );
     return this.screen(
       update,
-      media.length === 0
-        ? '<b>Оформление · шаг 4</b>\n\nСейчас нет носителей с опубликованной ценой. Заказ сохранён — попробуйте позже или обратитесь в поддержку.'
-        : `<b>Оформление · шаг 4</b>\n\n${BOT_MESSAGES.ORDER_MEDIA}\n\nПоказываются только активные носители с опубликованной ценой. Тетрадь клиента требует отдельного согласования передачи.`,
+      rows.length === 0
+        ? '<b>Оформление сохранено</b>\n\nРаздел носителей временно настраивается. Выбранный тариф и черновик не потеряны.'
+        : `<b>Оформление · носитель</b>\n\n${BOT_MESSAGES.ORDER_MEDIA}\n\nПоказываются только активные варианты с заданным типом и опубликованной ценой. Носитель клиента нужно передать до производства.`,
       navigationKeyboard(
         [
           ...rows,
+          ...(rows.length === 0
+            ? [
+                [
+                  {
+                    text: '🔄 Проверить снова',
+                    callback_data: BOT_CALLBACKS.NEW_ORDER,
+                  },
+                ],
+                [
+                  {
+                    text: '📞 Поддержка',
+                    callback_data: BOT_CALLBACKS.SUPPORT,
+                  },
+                ],
+              ]
+            : []),
           [
             {
               text: '✖️ Отменить',
