@@ -1,6 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { XMLParser } from 'fast-xml-parser';
 import type { ValidatedDocx } from '../../document-processing/docx-validator.service.js';
+import {
+  DEFAULT_MARGIN_MM,
+  defaultPaperSize,
+  resolvePaperSize,
+  scaleMargins,
+} from '../../document-processing/paper-size.js';
 import { CompilationError } from '../compilation-errors.js';
 import type {
   CompilationWarning,
@@ -132,21 +138,40 @@ function parsePaper(section: OrderedNode | null): {
         );
   const pageSize = firstChild(sectionChildren, 'w:pgSz');
   const pageMargins = firstChild(sectionChildren, 'w:pgMar');
-  if (pageSize === null) throw new CompilationError('MISSING_PAGE_SIZE');
-  const sizeAttributes = attributes(pageSize);
-  const width = twipsToMm(sizeAttributes['w:w']);
-  const height = twipsToMm(sizeAttributes['w:h']);
+  const sizeAttributes = pageSize === null ? {} : attributes(pageSize);
+  const landscapeFlag = sizeAttributes['w:orient'] === 'landscape';
+  // Same paper policy as the analysis: no w:pgSz → Word's default page;
+  // Letter and other sizes between A6 and A3 are fitted into A4.
+  const declared =
+    sizeAttributes['w:w'] === undefined && sizeAttributes['w:h'] === undefined
+      ? defaultPaperSize(landscapeFlag)
+      : {
+          width: twipsToMm(sizeAttributes['w:w']),
+          height: twipsToMm(sizeAttributes['w:h']),
+        };
+  const resolution = resolvePaperSize(declared.width, declared.height);
+  const { width, height } =
+    resolution.kind === 'NORMALIZED' ? resolution.size : declared;
   const marginAttributes =
     pageMargins === null ? null : attributes(pageMargins);
-  const margins =
+  const declaredMargins =
     marginAttributes === null
-      ? { top: 25.4, right: 25.4, bottom: 25.4, left: 25.4 }
+      ? {
+          top: DEFAULT_MARGIN_MM,
+          right: DEFAULT_MARGIN_MM,
+          bottom: DEFAULT_MARGIN_MM,
+          left: DEFAULT_MARGIN_MM,
+        }
       : {
           top: twipsToMm(marginAttributes['w:top']),
           right: twipsToMm(marginAttributes['w:right']),
           bottom: twipsToMm(marginAttributes['w:bottom']),
           left: twipsToMm(marginAttributes['w:left']),
         };
+  const margins =
+    resolution.kind === 'NORMALIZED' && marginAttributes !== null
+      ? scaleMargins(declaredMargins, declared, resolution.size)
+      : declaredMargins;
   if (
     width <= 0 ||
     height <= 0 ||
@@ -158,10 +183,7 @@ function parsePaper(section: OrderedNode | null): {
   return {
     size: { width, height },
     margins,
-    orientation:
-      attributes(pageSize)['w:orient'] === 'landscape' || width > height
-        ? 'LANDSCAPE'
-        : 'PORTRAIT',
+    orientation: landscapeFlag || width > height ? 'LANDSCAPE' : 'PORTRAIT',
   };
 }
 

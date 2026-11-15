@@ -1,12 +1,25 @@
 import { Injectable } from '@nestjs/common';
 import { XMLParser } from 'fast-xml-parser';
 import { ContentCategory } from '../../generated/prisma/enums.js';
-import type { ValidatedDocx } from './docx-validator.service.js';
+import {
+  InvalidDocxError,
+  type ValidatedDocx,
+} from './docx-validator.service.js';
+import {
+  DEFAULT_MARGIN_MM,
+  PAPER_SIZE_DEFAULTED,
+  PAPER_SIZE_NORMALIZED,
+  defaultPaperSize,
+  resolvePaperSize,
+  scaleMargins,
+  twipsToMm,
+} from './paper-size.js';
 
-interface PaperSize {
+export interface PaperSize {
   section: number;
   name: 'A3' | 'A4' | 'UNSUPPORTED';
   orientation: 'PORTRAIT' | 'LANDSCAPE';
+  /** Size the document is laid out on (the A4 target when normalized). */
   widthMm: number;
   heightMm: number;
   marginsMm: {
@@ -15,6 +28,12 @@ interface PaperSize {
     bottom: number;
     left: number;
   } | null;
+  /** Size declared in the DOCX when it differs from `widthMm × heightMm`. */
+  sourceWidthMm?: number;
+  sourceHeightMm?: number;
+  normalized?: boolean;
+  /** The section had no `w:pgSz`; Word's default page is assumed. */
+  defaulted?: boolean;
 }
 
 export interface StructuralAnalysis {
@@ -56,17 +75,19 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function twipsToMm(value: unknown): number {
-  const twips = Number(value);
-  return Number.isFinite(twips) ? Math.round((twips / 56.6929) * 10) / 10 : 0;
+function roundMm(value: number): number {
+  return Math.round(value * 10) / 10;
 }
 
-function classifyPaper(widthMm: number, heightMm: number): PaperSize['name'] {
-  const short = Math.min(widthMm, heightMm);
-  const long = Math.max(widthMm, heightMm);
-  if (Math.abs(short - 210) <= 3 && Math.abs(long - 297) <= 3) return 'A4';
-  if (Math.abs(short - 297) <= 3 && Math.abs(long - 420) <= 3) return 'A3';
-  return 'UNSUPPORTED';
+function roundMargins(margins: PaperSize['marginsMm']): PaperSize['marginsMm'] {
+  return margins === null
+    ? null
+    : {
+        top: roundMm(margins.top),
+        right: roundMm(margins.right),
+        bottom: roundMm(margins.bottom),
+        left: roundMm(margins.left),
+      };
 }
 
 @Injectable()
@@ -80,46 +101,25 @@ export class DocxAnalyzerService {
 
   analyze(docx: ValidatedDocx): StructuralAnalysis {
     const documentXml = docx.parts.get('word/document.xml');
-    if (documentXml === undefined)
-      throw new Error('DOCX_REQUIRED_PART_MISSING');
-    const document = this.parser.parse(documentXml.toString('utf8')) as unknown;
+    if (documentXml === undefined) {
+      throw new InvalidDocxError('DOCX_REQUIRED_PART_MISSING');
+    }
+    let document: unknown;
+    try {
+      document = this.parser.parse(documentXml.toString('utf8')) as unknown;
+    } catch {
+      throw new InvalidDocxError('DOCX_XML_INVALID');
+    }
     const paperSizes: PaperSize[] = [];
+    const sectionWarnings = new Set<string>();
     visit(document, 'w:sectPr', (sectionValue) => {
-      const section = asRecord(sectionValue);
-      const pageSize = asRecord(section?.['w:pgSz']);
-      if (pageSize === null) return;
-      const widthMm = twipsToMm(pageSize['w:w']);
-      const heightMm = twipsToMm(pageSize['w:h']);
-      const margin = asRecord(section?.['w:pgMar']);
-      paperSizes.push({
-        section: paperSizes.length + 1,
-        name: classifyPaper(widthMm, heightMm),
-        orientation:
-          pageSize['w:orient'] === 'landscape' || widthMm > heightMm
-            ? 'LANDSCAPE'
-            : 'PORTRAIT',
-        widthMm,
-        heightMm,
-        marginsMm:
-          margin === null
-            ? null
-            : {
-                top: twipsToMm(margin['w:top']),
-                right: twipsToMm(margin['w:right']),
-                bottom: twipsToMm(margin['w:bottom']),
-                left: twipsToMm(margin['w:left']),
-              },
-      });
+      paperSizes.push(
+        this.sectionPaper(sectionValue, paperSizes.length + 1, sectionWarnings),
+      );
     });
     if (paperSizes.length === 0) {
-      paperSizes.push({
-        section: 1,
-        name: 'UNSUPPORTED',
-        orientation: 'PORTRAIT',
-        widthMm: 0,
-        heightMm: 0,
-        marginsMm: null,
-      });
+      // A body without any w:sectPr: Word lays it out on its default page.
+      paperSizes.push(this.sectionPaper(null, 1, sectionWarnings));
     }
 
     let pageBreaks = 0;
@@ -144,7 +144,7 @@ export class DocxAnalyzerService {
       contentCategories.push(ContentCategory.EMPHASIS);
     }
 
-    const warnings = new Set<string>();
+    const warnings = new Set<string>(sectionWarnings);
     if (paperSizes.some((paper) => paper.name === 'UNSUPPORTED')) {
       warnings.add('UNSUPPORTED_PAPER_SIZE');
     }
@@ -174,6 +174,82 @@ export class DocxAnalyzerService {
         textColors,
       },
       warnings: [...warnings],
+    };
+  }
+
+  /** Paper of one section, normalized by the shared paper size policy. */
+  private sectionPaper(
+    sectionValue: unknown,
+    section: number,
+    warnings: Set<string>,
+  ): PaperSize {
+    const record = asRecord(sectionValue);
+    const pageSize = asRecord(record?.['w:pgSz']);
+    const margin = asRecord(record?.['w:pgMar']);
+    const landscapeFlag = pageSize?.['w:orient'] === 'landscape';
+    let widthMm: number | null;
+    let heightMm: number | null;
+    let defaulted = false;
+    if (
+      pageSize === null ||
+      (pageSize['w:w'] === undefined && pageSize['w:h'] === undefined)
+    ) {
+      const fallback = defaultPaperSize(landscapeFlag);
+      widthMm = fallback.width;
+      heightMm = fallback.height;
+      defaulted = true;
+      warnings.add(PAPER_SIZE_DEFAULTED);
+    } else {
+      widthMm = twipsToMm(pageSize['w:w']);
+      heightMm = twipsToMm(pageSize['w:h']);
+    }
+    const source = { width: widthMm ?? 0, height: heightMm ?? 0 };
+    const resolution = resolvePaperSize(source.width, source.height);
+    const marginsMm =
+      margin === null
+        ? null
+        : {
+            top: twipsToMm(margin['w:top']) ?? DEFAULT_MARGIN_MM,
+            right: twipsToMm(margin['w:right']) ?? DEFAULT_MARGIN_MM,
+            bottom: twipsToMm(margin['w:bottom']) ?? DEFAULT_MARGIN_MM,
+            left: twipsToMm(margin['w:left']) ?? DEFAULT_MARGIN_MM,
+          };
+    if (resolution.kind === 'UNSUPPORTED') {
+      return {
+        section,
+        name: 'UNSUPPORTED',
+        orientation:
+          landscapeFlag || source.width > source.height
+            ? 'LANDSCAPE'
+            : 'PORTRAIT',
+        widthMm: roundMm(source.width),
+        heightMm: roundMm(source.height),
+        marginsMm: roundMargins(marginsMm),
+      };
+    }
+    const size = resolution.size;
+    const normalized = resolution.kind === 'NORMALIZED';
+    if (normalized) warnings.add(PAPER_SIZE_NORMALIZED);
+    return {
+      section,
+      name: resolution.name,
+      orientation:
+        landscapeFlag || size.width > size.height ? 'LANDSCAPE' : 'PORTRAIT',
+      widthMm: roundMm(size.width),
+      heightMm: roundMm(size.height),
+      marginsMm: roundMargins(
+        normalized && marginsMm !== null
+          ? scaleMargins(marginsMm, source, size)
+          : marginsMm,
+      ),
+      ...(normalized
+        ? {
+            normalized: true,
+            sourceWidthMm: roundMm(source.width),
+            sourceHeightMm: roundMm(source.height),
+          }
+        : {}),
+      ...(defaulted ? { defaulted: true } : {}),
     };
   }
 }

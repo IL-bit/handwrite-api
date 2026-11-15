@@ -10,6 +10,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Prisma, type User } from '../../generated/prisma/client.js';
 import {
+  DocumentAnalysisStatus,
   ExchangeRateConvention,
   InvoiceKind,
   InvoiceStatus,
@@ -109,7 +110,8 @@ export class InvoicesService {
             quote.expiresAt <= acceptedAt ||
             quote.order.status !== OrderStatus.CONFIGURING ||
             quote.order.version !== quote.orderVersion ||
-            !quote.documentAnalysis.orderFile.isCurrent
+            !quote.documentAnalysis.orderFile.isCurrent ||
+            quote.documentAnalysis.status !== DocumentAnalysisStatus.COMPLETED
           ) {
             throw new ConflictException('Price quote is stale or expired');
           }
@@ -276,7 +278,19 @@ export class InvoicesService {
         async (transaction) => {
           const invoice = await transaction.invoice.findUnique({
             where: { id: existing.id },
-            include: { order: true },
+            include: {
+              order: true,
+              quote: {
+                select: {
+                  documentAnalysis: {
+                    select: {
+                      status: true,
+                      orderFile: { select: { isCurrent: true } },
+                    },
+                  },
+                },
+              },
+            },
           });
           this.assertOwned(invoice, user.id);
           if (
@@ -284,6 +298,19 @@ export class InvoicesService {
             invoice.paymentMethod === method
           ) {
             return invoice;
+          }
+          // Invariant: no payment details without a COMPLETED analysis of
+          // the order's current file behind the invoice.
+          const analysis = invoice.quote?.documentAnalysis;
+          if (
+            invoice.kind === InvoiceKind.INITIAL &&
+            (analysis === undefined ||
+              analysis.status !== DocumentAnalysisStatus.COMPLETED ||
+              !analysis.orderFile.isCurrent)
+          ) {
+            throw new InvoiceIssueConflictException(
+              INVOICE_ISSUE_CONFLICT.DOCUMENT_NOT_ANALYZED,
+            );
           }
           if (invoice.status !== InvoiceStatus.DRAFT) {
             throw new InvoiceIssueConflictException(
@@ -399,6 +426,107 @@ export class InvoicesService {
       }
       throw error;
     }
+  }
+
+  /**
+   * Checks that an order awaiting payment is backed by a COMPLETED analysis
+   * of its current file. When it is not (a race with a document change),
+   * the unpaid invoices are cancelled, the accepted quote is superseded and
+   * the order returns to CONFIGURING. Returns `false` in that case.
+   */
+  async ensurePayableDocument(user: User, orderId: string): Promise<boolean> {
+    return this.prisma.$transaction(
+      async (transaction) => {
+        const order = await transaction.order.findUnique({
+          where: { id: orderId },
+          include: {
+            files: {
+              where: { isCurrent: true },
+              take: 1,
+              include: {
+                analyses: { orderBy: { version: 'desc' }, take: 1 },
+              },
+            },
+            invoices: {
+              where: {
+                kind: InvoiceKind.INITIAL,
+                status: { in: [InvoiceStatus.DRAFT, InvoiceStatus.ISSUED] },
+              },
+              include: {
+                quote: { select: { documentAnalysisId: true } },
+                paymentAttempts: { select: { id: true }, take: 1 },
+              },
+            },
+          },
+        });
+        if (order === null) throw new NotFoundException('Order not found');
+        if (order.userId !== user.id) {
+          throw new ForbiddenException('Order access denied');
+        }
+        if (order.status !== OrderStatus.AWAITING_PAYMENT) return true;
+        const latest = order.files[0]?.analyses[0];
+        const healthy =
+          latest !== undefined &&
+          latest.status === DocumentAnalysisStatus.COMPLETED &&
+          order.invoices.every(
+            (invoice) => invoice.quote?.documentAnalysisId === latest.id,
+          );
+        if (healthy) return true;
+        // Evidence already submitted: leave it to the administrator.
+        if (
+          order.invoices.some((invoice) => invoice.paymentAttempts.length > 0)
+        ) {
+          return true;
+        }
+        const now = new Date();
+        await transaction.invoice.updateMany({
+          where: { id: { in: order.invoices.map(({ id }) => id) } },
+          data: { status: InvoiceStatus.CANCELLED, cancelledAt: now },
+        });
+        await transaction.priceQuote.updateMany({
+          where: {
+            orderId,
+            status: {
+              in: [
+                PriceQuoteStatus.CALCULATED,
+                PriceQuoteStatus.REQUIRES_REVIEW,
+                PriceQuoteStatus.OFFERED,
+                PriceQuoteStatus.ACCEPTED,
+              ],
+            },
+          },
+          data: { status: PriceQuoteStatus.SUPERSEDED },
+        });
+        const updated = await transaction.order.updateMany({
+          where: {
+            id: orderId,
+            status: OrderStatus.AWAITING_PAYMENT,
+            version: order.version,
+          },
+          data: {
+            status: OrderStatus.CONFIGURING,
+            version: { increment: 1 },
+          },
+        });
+        if (updated.count !== 1) {
+          throw new ConflictException('Order was changed');
+        }
+        await transaction.orderEvent.create({
+          data: {
+            orderId,
+            type: 'PAYMENT_BLOCKED_DOCUMENT_NOT_ANALYZED',
+            actorKind: OrderActorKind.SYSTEM,
+            metadata: {
+              analysisId: latest?.id ?? null,
+              analysisStatus: latest?.status ?? null,
+              cancelledInvoiceIds: order.invoices.map(({ id }) => id),
+            },
+          },
+        });
+        return false;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
   }
 
   async createReplacementDraft(user: User, invoicePublicId: string) {

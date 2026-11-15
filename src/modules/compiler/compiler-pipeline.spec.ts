@@ -235,6 +235,34 @@ describe('compiler prototype pipeline', () => {
     ).toBe(sha256(preview));
   });
 
+  it('lays out Letter and pages without w:pgSz on A4, like the analysis', () => {
+    const letter = SAMPLE_DOCX.replace(
+      '<w:pgSz w:w="11906" w:h="16838"/>',
+      '<w:pgSz w:w="12240" w:h="15840"/>',
+    );
+    const missing = SAMPLE_DOCX.replace(
+      '<w:pgSz w:w="11906" w:h="16838"/>',
+      '',
+    );
+    for (const xml of [letter, missing]) {
+      const normalized = new DocumentNormalizer().normalize(
+        docx(xml),
+        'a'.repeat(64),
+      );
+      const section = normalized.sections[0];
+      expect(section?.paperSizeMm).toEqual({ width: 210, height: 297 });
+      expect(() =>
+        new PageLayoutEngine().layout(
+          normalized,
+          createPrototypeHandwritingAsset(),
+          DEFAULT_COMPILER_CONFIGURATION,
+          input(),
+          false,
+        ),
+      ).not.toThrow('UNSUPPORTED_PAPER_SIZE');
+    }
+  });
+
   it('fails explicitly for unsupported tables and missing glyphs', () => {
     const table = SAMPLE_DOCX.replace(
       '<w:p><w:r><w:t>А Б</w:t></w:r></w:p>',

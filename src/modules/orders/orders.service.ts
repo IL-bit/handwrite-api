@@ -259,7 +259,16 @@ export class OrdersService {
       handwritingProfileId: order.handwritingProfileId,
       fileName: file?.originalName ?? null,
       analysisStatus: analysis?.status ?? null,
-      pageCount: analysis?.pageCount ?? null,
+      analysisFailureCode:
+        analysis?.status === DocumentAnalysisStatus.FAILED
+          ? analysis.failureCode
+          : null,
+      analysisPaperSizes: analysis?.paperSizes ?? null,
+      // Only a completed analysis has a trustworthy volume.
+      pageCount:
+        analysis?.status === DocumentAnalysisStatus.COMPLETED
+          ? analysis.pageCount
+          : null,
       hasA3: a3,
       a3Accepted: a3 && order.a3RiskAcceptedAnalysisId === analysis?.id,
     };

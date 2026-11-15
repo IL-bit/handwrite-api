@@ -286,6 +286,7 @@ function harness(
       },
     ),
     createReplacementDraft: asyncFn(() => ({})),
+    ensurePayableDocument: asyncFn(() => true),
   };
   const payments = {
     assertTransactionHashAvailable: asyncFn((value: string) => {

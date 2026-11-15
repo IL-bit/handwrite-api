@@ -13,6 +13,7 @@ export const INVOICE_ISSUE_CONFLICT = {
   VERSION_CONFLICT: 'INVOICE_VERSION_CONFLICT',
   AMOUNT_INVALID: 'INVOICE_AMOUNT_INVALID',
   METHOD_NOT_SUPPORTED: 'INVOICE_METHOD_NOT_SUPPORTED',
+  DOCUMENT_NOT_ANALYZED: 'INVOICE_DOCUMENT_NOT_ANALYZED',
 } as const;
 
 export type InvoiceIssueConflictCode =
@@ -29,6 +30,8 @@ export const INVOICE_ISSUE_CONFLICT_MESSAGES: Record<
   INVOICE_VERSION_CONFLICT: 'Invoice was already changed',
   INVOICE_AMOUNT_INVALID: 'Invoice amount must be positive',
   INVOICE_METHOD_NOT_SUPPORTED: 'Payment method is not supported',
+  INVOICE_DOCUMENT_NOT_ANALYZED:
+    'The current document has no completed analysis',
 };
 
 export class InvoiceIssueConflictException extends ConflictException {

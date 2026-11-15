@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { extname, join } from 'node:path';
+import { join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
@@ -34,14 +34,19 @@ import {
 } from './payments.policy.js';
 import { normalizeTransactionHash } from './payment-details.validation.js';
 import {
+  RECEIPT_NOT_PDF,
+  RECEIPT_TOO_LARGE,
   ReceiptValidatorService,
   type ScreenshotMimeType,
 } from './receipt-validator.service.js';
 
 const PDF_MIME = 'application/pdf';
+/** Telegram's declared type is advisory: the content is checked by signature. */
 const ALLOWED_RECEIPT_MIME_TYPES = new Set([
   PDF_MIME,
+  'application/x-pdf',
   'application/octet-stream',
+  '',
 ]);
 const ALLOWED_SCREENSHOT_MIME_TYPES = new Set([
   'image/jpeg',
@@ -136,11 +141,8 @@ export class PaymentsService {
     submittedAt = new Date(),
   ) {
     this.assertUploadsConfigured();
-    if (extname(receipt.originalName).toLowerCase() !== '.pdf') {
-      throw new BadRequestException('Only PDF receipts are supported');
-    }
-    if (!ALLOWED_RECEIPT_MIME_TYPES.has(receipt.declaredMimeType)) {
-      throw new BadRequestException('Unsupported receipt MIME type');
+    if (!ALLOWED_RECEIPT_MIME_TYPES.has(receipt.declaredMimeType.trim())) {
+      throw new BadRequestException(RECEIPT_NOT_PDF);
     }
     this.assertDeclaredSize(receipt.declaredSize);
     const amount = parseSubmittedAmount(submitted);
@@ -339,7 +341,7 @@ export class PaymentsService {
       size <= 0 ||
       size > this.maximumReceiptSize
     ) {
-      throw new BadRequestException('Receipt size is not allowed');
+      throw new BadRequestException(RECEIPT_TOO_LARGE);
     }
   }
 
@@ -378,7 +380,7 @@ export class PaymentsService {
             receivedSize > this.maximumReceiptSize ||
             receivedSize > incoming.declaredSize
           ) {
-            callback(new BadRequestException('Receipt exceeds the size limit'));
+            callback(new BadRequestException(RECEIPT_TOO_LARGE));
             return;
           }
           hash.update(chunk);
