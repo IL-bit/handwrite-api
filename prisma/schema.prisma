@@ -65,6 +65,12 @@ model User {
   supportMessages         SupportMessage[]              @relation("SupportMessageAuthor")
   handwritingSourceFiles  HandwritingSourceFile[]       @relation("HandwritingSourceUploader")
   capacityReviews         CapacityReviewRequest[]
+  paymentMethodConfigs    PaymentMethodConfig[]         @relation("PaymentMethodConfigCreator")
+  manualExchangeRates     ManualExchangeRate[]          @relation("ManualExchangeRateCreator")
+  revokedExchangeRates    ManualExchangeRate[]          @relation("ManualExchangeRateRevoker")
+  /// Accepted version of the client payment and refund terms (BOT_MESSAGES).
+  paymentTermsVersion     Int?                          @map("payment_terms_version")
+  paymentTermsAcceptedAt  DateTime?                     @map("payment_terms_accepted_at")
 
   @@map("users")
 }
@@ -100,6 +106,7 @@ enum OrderMediaType {
 enum OrderFileType {
   SOURCE_DOCX
   PAYMENT_RECEIPT
+  PAYMENT_SCREENSHOT
 }
 
 enum OrderFileStatus {
@@ -156,6 +163,14 @@ enum BotSessionState {
   AWAITING_SUPPORT_REPLY
   ADMIN_HANDWRITING_TTF_UPLOAD
   ADMIN_HANDWRITING_ASSET_UPLOAD
+  ADMIN_AWAITING_PAYMENT_CARD_NUMBER
+  ADMIN_AWAITING_PAYMENT_CARD_RECIPIENT
+  ADMIN_AWAITING_PAYMENT_CARD_BANK
+  ADMIN_AWAITING_PAYMENT_USDT_WALLET
+  ADMIN_AWAITING_PAYMENT_NOTE
+  ADMIN_AWAITING_USDT_RATE
+  ADMIN_AWAITING_USDT_RATE_NOTE
+  ADMIN_PAYMENT_CONFIG_CONFIRMATION
 }
 
 enum SupportTicketStatus {
@@ -854,6 +869,56 @@ enum PaymentMethod {
 
 enum ExchangeRateConvention {
   KGS_PER_USDT
+}
+
+enum PaymentMethodConfigStatus {
+  ACTIVE
+  SUPERSEDED
+}
+
+/// Immutable versions of payment details. Every change (including enable /
+/// disable) creates a new ACTIVE version and supersedes the previous one.
+/// A partial unique index keeps at most one ACTIVE row per method.
+model PaymentMethodConfig {
+  id              String                    @id @default(cuid())
+  method          PaymentMethod
+  version         Int
+  status          PaymentMethodConfigStatus @default(ACTIVE)
+  enabled         Boolean
+  cardNumber      String?                   @map("card_number") @db.VarChar(19)
+  cardRecipient   String?                   @map("card_recipient") @db.VarChar(100)
+  cardBankName    String?                   @map("card_bank_name") @db.VarChar(100)
+  walletAddress   String?                   @map("wallet_address") @db.VarChar(34)
+  network         String?                   @db.VarChar(16)
+  clientNote      String?                   @map("client_note") @db.VarChar(500)
+  createdByUserId String                    @map("created_by_user_id")
+  createdBy       User                      @relation("PaymentMethodConfigCreator", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  createdAt       DateTime                  @default(now()) @map("created_at")
+
+  @@unique([method, version])
+  @@index([method, status])
+  @@map("payment_method_configs")
+}
+
+/// Manually entered KGS/USDT rate. Rows are immutable; a new rate replaces the
+/// previous one, a revoke hides USDT immediately.
+model ManualExchangeRate {
+  id              String                 @id @default(cuid())
+  convention      ExchangeRateConvention
+  rate            Decimal                @db.Decimal(24, 8)
+  validFrom       DateTime               @map("valid_from")
+  validUntil      DateTime               @map("valid_until")
+  note            String?                @db.VarChar(200)
+  createdByUserId String                 @map("created_by_user_id")
+  createdBy       User                   @relation("ManualExchangeRateCreator", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  revokedAt       DateTime?              @map("revoked_at")
+  revokedByUserId String?                @map("revoked_by_user_id")
+  revokedBy       User?                  @relation("ManualExchangeRateRevoker", fields: [revokedByUserId], references: [id], onDelete: Restrict)
+  createdAt       DateTime               @default(now()) @map("created_at")
+
+  @@index([validUntil])
+  @@index([createdAt])
+  @@map("manual_exchange_rates")
 }
 
 enum PaymentAttemptStatus {

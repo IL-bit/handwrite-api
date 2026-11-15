@@ -32,20 +32,50 @@ import {
   USDT_EVIDENCE_POLICY,
   type UsdtEvidencePolicy,
 } from './payments.policy.js';
-import { normalizeTronTransactionHash } from './payment-state.js';
-import { ReceiptValidatorService } from './receipt-validator.service.js';
+import { normalizeTransactionHash } from './payment-details.validation.js';
+import {
+  ReceiptValidatorService,
+  type ScreenshotMimeType,
+} from './receipt-validator.service.js';
 
 const PDF_MIME = 'application/pdf';
 const ALLOWED_RECEIPT_MIME_TYPES = new Set([
   PDF_MIME,
   'application/octet-stream',
 ]);
+const ALLOWED_SCREENSHOT_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/octet-stream',
+]);
+const SCREENSHOT_EXTENSIONS: Record<ScreenshotMimeType, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+};
+
+/** Thrown when the TXID already backs a payment under review or confirmed. */
+export const TRANSACTION_ALREADY_SUBMITTED = 'TRANSACTION_ALREADY_SUBMITTED';
+export const TRANSACTION_HASH_INVALID = 'TRANSACTION_HASH_INVALID';
 
 export interface IncomingReceipt {
   originalName: string;
   declaredMimeType: string;
   declaredSize: number;
   stream: Readable;
+}
+
+interface EvidenceFileData {
+  id: string;
+  orderId: string;
+  originalName: string;
+  detectedMimeType: string;
+  sizeBytes: bigint;
+  sha256: string;
+  storageKey: string;
+  status: typeof OrderFileStatus.READY;
+  isCurrent: false;
 }
 
 interface SubmittedAmountInput {
@@ -105,6 +135,194 @@ export class PaymentsService {
     submitted: SubmittedAmountInput = {},
     submittedAt = new Date(),
   ) {
+    this.assertUploadsConfigured();
+    if (extname(receipt.originalName).toLowerCase() !== '.pdf') {
+      throw new BadRequestException('Only PDF receipts are supported');
+    }
+    if (!ALLOWED_RECEIPT_MIME_TYPES.has(receipt.declaredMimeType)) {
+      throw new BadRequestException('Unsupported receipt MIME type');
+    }
+    this.assertDeclaredSize(receipt.declaredSize);
+    const amount = parseSubmittedAmount(submitted);
+    const invoice = await this.findOwnedActiveInvoice(
+      user,
+      invoicePublicId,
+      PaymentMethod.BANK_CARD,
+      submittedAt,
+    );
+    return this.storeEvidence(
+      invoice,
+      receipt,
+      'receipt',
+      async (path) => {
+        await this.validator.validateFile(path, this.maximumReceiptSize);
+        return PDF_MIME;
+      },
+      async (transaction, file) => {
+        const current = await transaction.invoice.findUnique({
+          where: { id: invoice.id },
+          include: { order: true },
+        });
+        this.assertInvoicePayable(
+          current,
+          user.id,
+          PaymentMethod.BANK_CARD,
+          submittedAt,
+        );
+        await transaction.orderFile.create({
+          data: {
+            ...file,
+            originalName: 'receipt.pdf',
+            type: OrderFileType.PAYMENT_RECEIPT,
+            declaredMimeType: receipt.declaredMimeType,
+            deleteAfter: this.retentionDeadline(submittedAt),
+          },
+        });
+        const attempt = await transaction.paymentAttempt.create({
+          data: {
+            invoiceId: invoice.id,
+            method: PaymentMethod.BANK_CARD,
+            status: PaymentAttemptStatus.UNDER_REVIEW,
+            receiptFileId: file.id,
+            submittedAt,
+            ...amount,
+          },
+        });
+        await this.enqueueReview(transaction, attempt.id, invoice.id);
+        return attempt;
+      },
+    );
+  }
+
+  /** Normalizes a TXID and rejects one already used by a live attempt. */
+  async assertTransactionHashAvailable(
+    transactionHash: string,
+  ): Promise<string> {
+    const normalized = normalizeTransactionHash(transactionHash);
+    if (!normalized.ok) {
+      throw new BadRequestException(TRANSACTION_HASH_INVALID);
+    }
+    const used = await this.prisma.paymentAttempt.findFirst({
+      where: {
+        transactionHash: normalized.value,
+        status: {
+          in: [
+            PaymentAttemptStatus.UNDER_REVIEW,
+            PaymentAttemptStatus.CONFIRMED,
+          ],
+        },
+      },
+      select: { id: true },
+    });
+    if (used !== null) {
+      throw new ConflictException(TRANSACTION_ALREADY_SUBMITTED);
+    }
+    return normalized.value;
+  }
+
+  /**
+   * USDT TRC20 evidence: the transaction hash and a transfer screenshot are
+   * both required (owner decision 15.11.2026). Without either no attempt is
+   * created; the administrator then reviews it manually.
+   */
+  async submitUsdtPayment(
+    user: User,
+    invoicePublicId: string,
+    transactionHash: string,
+    screenshot: IncomingReceipt,
+    submitted: SubmittedAmountInput = {},
+    submittedAt = new Date(),
+  ) {
+    if (this.usdtPolicy === null) {
+      throw new ServiceUnavailableException(
+        'USDT evidence policy is not approved',
+      );
+    }
+    this.assertUploadsConfigured();
+    const normalizedHash =
+      await this.assertTransactionHashAvailable(transactionHash);
+    if (!ALLOWED_SCREENSHOT_MIME_TYPES.has(screenshot.declaredMimeType)) {
+      throw new BadRequestException('Unsupported screenshot MIME type');
+    }
+    this.assertDeclaredSize(screenshot.declaredSize);
+    const amount = parseSubmittedAmount(submitted);
+    const invoice = await this.findOwnedActiveInvoice(
+      user,
+      invoicePublicId,
+      PaymentMethod.USDT_TRC20,
+      submittedAt,
+    );
+    try {
+      return await this.storeEvidence(
+        invoice,
+        screenshot,
+        'screenshot',
+        (path) => this.validator.validateImage(path, this.maximumReceiptSize),
+        async (transaction, file) => {
+          const current = await transaction.invoice.findUnique({
+            where: { id: invoice.id },
+            include: { order: true },
+          });
+          this.assertInvoicePayable(
+            current,
+            user.id,
+            PaymentMethod.USDT_TRC20,
+            submittedAt,
+          );
+          const duplicate = await transaction.paymentAttempt.findFirst({
+            where: {
+              transactionHash: normalizedHash,
+              status: {
+                in: [
+                  PaymentAttemptStatus.UNDER_REVIEW,
+                  PaymentAttemptStatus.CONFIRMED,
+                ],
+              },
+            },
+            select: { id: true },
+          });
+          if (duplicate !== null) {
+            throw new ConflictException(TRANSACTION_ALREADY_SUBMITTED);
+          }
+          await transaction.orderFile.create({
+            data: {
+              ...file,
+              type: OrderFileType.PAYMENT_SCREENSHOT,
+              declaredMimeType: screenshot.declaredMimeType,
+              deleteAfter: this.retentionDeadline(submittedAt),
+            },
+          });
+          const attempt = await transaction.paymentAttempt.create({
+            data: {
+              invoiceId: invoice.id,
+              method: PaymentMethod.USDT_TRC20,
+              status: PaymentAttemptStatus.UNDER_REVIEW,
+              transactionHash: normalizedHash,
+              receiptFileId: file.id,
+              submittedAt,
+              ...amount,
+            },
+          });
+          await this.enqueueReview(transaction, attempt.id, invoice.id);
+          return attempt;
+        },
+      );
+    } catch (error) {
+      // The partial unique index on live transaction hashes is the last guard
+      // against two parallel submissions of the same TXID.
+      if (
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException(TRANSACTION_ALREADY_SUBMITTED);
+      }
+      throw error;
+    }
+  }
+
+  private assertUploadsConfigured(): void {
     if (
       this.maximumReceiptSize === 0 ||
       this.receiptRetentionDays === undefined
@@ -113,40 +331,52 @@ export class PaymentsService {
         'Receipt uploads are not configured',
       );
     }
-    if (extname(receipt.originalName).toLowerCase() !== '.pdf') {
-      throw new BadRequestException('Only PDF receipts are supported');
-    }
-    if (!ALLOWED_RECEIPT_MIME_TYPES.has(receipt.declaredMimeType)) {
-      throw new BadRequestException('Unsupported receipt MIME type');
-    }
+  }
+
+  private assertDeclaredSize(size: number): void {
     if (
-      !Number.isSafeInteger(receipt.declaredSize) ||
-      receipt.declaredSize <= 0 ||
-      receipt.declaredSize > this.maximumReceiptSize
+      !Number.isSafeInteger(size) ||
+      size <= 0 ||
+      size > this.maximumReceiptSize
     ) {
       throw new BadRequestException('Receipt size is not allowed');
     }
-    const amount = parseSubmittedAmount(submitted);
-    const invoice = await this.findOwnedActiveInvoice(
-      user,
-      invoicePublicId,
-      PaymentMethod.BANK_CARD,
-      submittedAt,
-    );
+  }
 
-    const directory = await mkdtemp(join(tmpdir(), 'handwrite-receipt-'));
-    const path = join(directory, 'receipt.pdf');
+  private retentionDeadline(submittedAt: Date): Date {
+    return new Date(
+      submittedAt.getTime() +
+        (this.receiptRetentionDays ?? 0) * 24 * 60 * 60 * 1000,
+    );
+  }
+
+  /**
+   * Streams an evidence file to a temp file with a hard size limit, validates
+   * it by content, uploads it to storage and runs `persist` in a transaction.
+   * The stored object is removed when the transaction fails.
+   */
+  private async storeEvidence<T>(
+    invoice: { orderId: string },
+    incoming: IncomingReceipt,
+    kind: 'receipt' | 'screenshot',
+    validate: (path: string) => Promise<string>,
+    persist: (
+      transaction: Prisma.TransactionClient,
+      file: EvidenceFileData,
+    ) => Promise<T>,
+  ): Promise<T> {
+    const directory = await mkdtemp(join(tmpdir(), `handwrite-${kind}-`));
+    const path = join(directory, kind);
     const hash = createHash('sha256');
     let receivedSize = 0;
     const fileId = randomUUID();
-    const storageKey = `orders/${invoice.orderId}/payments/${fileId}.pdf`;
     try {
       const limiter = new Transform({
         transform: (chunk: Buffer, _encoding, callback) => {
           receivedSize += chunk.length;
           if (
             receivedSize > this.maximumReceiptSize ||
-            receivedSize > receipt.declaredSize
+            receivedSize > incoming.declaredSize
           ) {
             callback(new BadRequestException('Receipt exceeds the size limit'));
             return;
@@ -156,65 +386,40 @@ export class PaymentsService {
         },
       });
       await pipeline(
-        receipt.stream,
+        incoming.stream,
         limiter,
         createWriteStream(path, { flags: 'wx' }),
       );
-      if (receivedSize !== receipt.declaredSize || receivedSize === 0) {
+      if (receivedSize !== incoming.declaredSize || receivedSize === 0) {
         throw new BadRequestException('Receipt size does not match metadata');
       }
-      await this.validator.validateFile(path, this.maximumReceiptSize);
+      const detectedMimeType = await validate(path);
+      const extension =
+        kind === 'receipt'
+          ? 'pdf'
+          : SCREENSHOT_EXTENSIONS[detectedMimeType as ScreenshotMimeType];
+      const storageKey = `orders/${invoice.orderId}/payments/${fileId}.${extension}`;
       await this.storage.put(
         createReadStream(path),
         storageKey,
-        PDF_MIME,
+        detectedMimeType,
         receivedSize,
       );
+      const sha256 = hash.digest('hex');
       try {
-        return await this.prisma.$transaction(async (transaction) => {
-          const current = await transaction.invoice.findUnique({
-            where: { id: invoice.id },
-            include: { order: true },
-          });
-          this.assertInvoicePayable(
-            current,
-            user.id,
-            PaymentMethod.BANK_CARD,
-            submittedAt,
-          );
-          const deleteAfter = new Date(
-            submittedAt.getTime() +
-              this.receiptRetentionDays! * 24 * 60 * 60 * 1000,
-          );
-          await transaction.orderFile.create({
-            data: {
-              id: fileId,
-              orderId: invoice.orderId,
-              type: OrderFileType.PAYMENT_RECEIPT,
-              originalName: 'receipt.pdf',
-              declaredMimeType: receipt.declaredMimeType,
-              detectedMimeType: PDF_MIME,
-              sizeBytes: BigInt(receivedSize),
-              sha256: hash.digest('hex'),
-              storageKey,
-              status: OrderFileStatus.READY,
-              isCurrent: false,
-              deleteAfter,
-            },
-          });
-          const attempt = await transaction.paymentAttempt.create({
-            data: {
-              invoiceId: invoice.id,
-              method: PaymentMethod.BANK_CARD,
-              status: PaymentAttemptStatus.UNDER_REVIEW,
-              receiptFileId: fileId,
-              submittedAt,
-              ...amount,
-            },
-          });
-          await this.enqueueReview(transaction, attempt.id, invoice.id);
-          return attempt;
-        });
+        return await this.prisma.$transaction((transaction) =>
+          persist(transaction, {
+            id: fileId,
+            orderId: invoice.orderId,
+            originalName: `${kind}.${extension}`,
+            detectedMimeType,
+            sizeBytes: BigInt(receivedSize),
+            sha256,
+            storageKey,
+            status: OrderFileStatus.READY,
+            isCurrent: false,
+          }),
+        );
       } catch (error) {
         await this.storage.delete(storageKey).catch(() => undefined);
         throw error;
@@ -222,52 +427,6 @@ export class PaymentsService {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
-  }
-
-  async submitUsdtTransaction(
-    user: User,
-    invoicePublicId: string,
-    transactionHash: string,
-    submitted: SubmittedAmountInput = {},
-    submittedAt = new Date(),
-  ) {
-    if (this.usdtPolicy === null) {
-      throw new ServiceUnavailableException(
-        'USDT evidence policy is not approved',
-      );
-    }
-    const normalizedHash = normalizeTronTransactionHash(transactionHash);
-    const amount = parseSubmittedAmount(submitted);
-    const invoice = await this.findOwnedActiveInvoice(
-      user,
-      invoicePublicId,
-      PaymentMethod.USDT_TRC20,
-      submittedAt,
-    );
-    return this.prisma.$transaction(async (transaction) => {
-      const current = await transaction.invoice.findUnique({
-        where: { id: invoice.id },
-        include: { order: true },
-      });
-      this.assertInvoicePayable(
-        current,
-        user.id,
-        PaymentMethod.USDT_TRC20,
-        submittedAt,
-      );
-      const attempt = await transaction.paymentAttempt.create({
-        data: {
-          invoiceId: invoice.id,
-          method: PaymentMethod.USDT_TRC20,
-          status: PaymentAttemptStatus.UNDER_REVIEW,
-          transactionHash: normalizedHash,
-          submittedAt,
-          ...amount,
-        },
-      });
-      await this.enqueueReview(transaction, attempt.id, invoice.id);
-      return attempt;
-    });
   }
 
   async openReceiptForAdmin(admin: User, attemptPublicId: string) {

@@ -12,7 +12,8 @@ import {
   type StoragePort,
 } from '../modules/storage/storage.port.js';
 
-export const REQUIRED_MIGRATION = '20261115200000_bot_session_screen_revision';
+export const REQUIRED_MIGRATION =
+  '20261116090000_admin_payment_methods_settings';
 
 interface ReadinessResponse {
   status: 'ok' | 'error';

@@ -43,9 +43,9 @@ Status means repository readiness, not that a Railway value already exists: `REA
 | `STORAGE_SECRET_ACCESS_KEY`                | static S3 credentials      |      yes | storage provider                    | MISSING  |
 | `LIBREOFFICE_PATH`                         | document analysis          |       no | Railway runtime image               | MISSING  |
 | `LIBREOFFICE_TIMEOUT_MS`                   | document analysis          |       no | owner after load test               | MISSING  |
-| `PAYMENT_CARD_NUMBER`                      | bank payment               |      yes | owner                               | MISSING  |
-| `PAYMENT_CARD_RECIPIENT`                   | bank payment               | personal | owner-approved display name         | MISSING  |
-| `USDT_TRC20_WALLET`                        | future USDT flow           |   public | owner                               | NOT_USED |
+| `PAYMENT_CARD_NUMBER`                      | bootstrap only (v1 card)   |      yes | owner; then ⚙️ Способы оплаты       | OPTIONAL |
+| `PAYMENT_CARD_RECIPIENT`                   | bootstrap only (v1 card)   | personal | owner; then ⚙️ Способы оплаты       | OPTIONAL |
+| `USDT_TRC20_WALLET`                        | bootstrap only (v1 USDT)   |   public | owner; then ⚙️ Способы оплаты       | OPTIONAL |
 | `INVOICE_PAYMENT_WINDOW_SECONDS`           | invoices                   |       no | owner policy                        | MISSING  |
 | `PAYMENT_RECEIPT_MAX_SIZE_BYTES`           | bank receipt               |       no | owner policy; `0` disables          | MISSING  |
 | `PAYMENT_RECEIPT_RETENTION_DAYS`           | bank receipt               |       no | owner policy                        | MISSING  |
@@ -105,3 +105,7 @@ Static S3 keys are optional when the provider credential chain is available, but
 | `GRBL_STREAMING_MODE`              | always        |            no | only `send-response` accepted                  | READY   |
 
 Serial/TCP variables are not listed because no hardware adapter reads them. Production agent installation is therefore blocked, not silently configured with guessed port/baud values.
+
+## Payment details
+
+`PAYMENT_CARD_NUMBER`, `PAYMENT_CARD_RECIPIENT` and `USDT_TRC20_WALLET` are **only for the first initialization**. On a database without `payment_method_configs` rows they become version 1 (`PAYMENT_METHOD_CONFIG_BOOTSTRAPPED` audit). After that, the card, the TRC20 wallet, enable/disable and the daily USDT rate are managed in the bot under `⚙️ Способы оплаты`; changing these env values has no effect and only logs `PAYMENT_METHOD_CONFIG_ENV_IGNORED` (without values). Invalid values still fail the startup validation.

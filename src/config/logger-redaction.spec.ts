@@ -27,7 +27,18 @@ describe('logger redaction', () => {
       credential: 'secret-agent-credential',
       PAYMENT_CARD_NUMBER: '4111111111111111',
       invoice: {
-        paymentDetailsSnapshot: { cardNumber: '5555555555554444' },
+        paymentDetailsSnapshot: {
+          cardNumber: '5555555555554444',
+          walletAddress: 'TWalletInSnapshot000000000000000000',
+        },
+      },
+      cardNumber: '4000056655665556',
+      walletAddress: 'TTopLevelWallet0000000000000000000',
+      card_number: '2223003122003222',
+      wallet_address: 'TSnakeCaseWallet000000000000000000',
+      patch: {
+        cardNumber: '6011111111111117',
+        walletAddress: 'TPatchWallet000000000000000000000',
       },
       req: {
         headers: {
@@ -55,5 +66,16 @@ describe('logger redaction', () => {
     expect(output).not.toContain('secret-agent-credential');
     expect(output).not.toContain('4111111111111111');
     expect(output).not.toContain('5555555555554444');
+    for (const secret of [
+      'TWalletInSnapshot',
+      '4000056655665556',
+      'TTopLevelWallet',
+      '2223003122003222',
+      'TSnakeCaseWallet',
+      '6011111111111117',
+      'TPatchWallet',
+    ]) {
+      expect(output).not.toContain(secret);
+    }
   });
 });

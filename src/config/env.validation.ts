@@ -1,5 +1,8 @@
-import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
+import {
+  validateCardNumber,
+  validateTrc20Address,
+} from '../modules/payments/payment-details.validation.js';
 import {
   LOG_LEVEL_VALUES,
   NODE_ENV_VALUES,
@@ -318,58 +321,18 @@ function readWebhookSecret(value: unknown): string | undefined {
 function readPaymentCardNumber(value: unknown): string | undefined {
   const cardNumber = readOptionalString(value);
   if (cardNumber === undefined) return undefined;
-  const normalized = cardNumber.replace(/[ -]/g, '');
-  const digits = [...normalized].map(Number);
-  const checksum = digits
-    .reverse()
-    .reduce(
-      (sum, digit, index) =>
-        sum +
-        (index % 2 === 0
-          ? digit
-          : Math.floor((digit * 2) / 10) + ((digit * 2) % 10)),
-      0,
-    );
-  if (!/^\d{12,19}$/.test(normalized) || checksum % 10 !== 0) {
+  const result = validateCardNumber(cardNumber);
+  if (!result.ok) {
     throw new Error('PAYMENT_CARD_NUMBER has an invalid format');
   }
-  return normalized;
-}
-
-function decodeBase58(value: string): Buffer | null {
-  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-  let number = 0n;
-  for (const character of value) {
-    const index = alphabet.indexOf(character);
-    if (index < 0) return null;
-    number = number * 58n + BigInt(index);
-  }
-  let hex = number.toString(16);
-  if (hex.length % 2 !== 0) hex = `0${hex}`;
-  const decoded = hex === '00' ? Buffer.alloc(0) : Buffer.from(hex, 'hex');
-  const leadingZeroes = value.match(/^1*/)?.[0].length ?? 0;
-  return Buffer.concat([Buffer.alloc(leadingZeroes), decoded]);
-}
-
-function hasValidTronChecksum(wallet: string): boolean {
-  const decoded = decodeBase58(wallet);
-  if (decoded === null || decoded.length !== 25 || decoded[0] !== 0x41) {
-    return false;
-  }
-  const payload = decoded.subarray(0, 21);
-  const expected = decoded.subarray(21);
-  const first = createHash('sha256').update(payload).digest();
-  const actual = createHash('sha256').update(first).digest().subarray(0, 4);
-  return actual.equals(expected);
+  return result.value;
 }
 
 function readTrc20Wallet(value: unknown): string | undefined {
   const wallet = readOptionalString(value);
   if (wallet === undefined) return undefined;
-  if (
-    !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(wallet) ||
-    !hasValidTronChecksum(wallet)
-  ) {
+  const result = validateTrc20Address(wallet);
+  if (!result.ok || result.value !== wallet) {
     throw new Error('USDT_TRC20_WALLET has an invalid format');
   }
   return wallet;

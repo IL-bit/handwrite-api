@@ -13,13 +13,16 @@ import {
   PaymentAttemptStatus,
   PaymentJobStatus,
   PaymentJobType,
+  PaymentRejectionReason,
   TelegramNotificationStatus,
 } from '../../generated/prisma/enums.js';
+import { bishkekDateKey } from '../payments/settings/bishkek-time.js';
+import { formatRate } from './payment-settings.view.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { BOT_MESSAGES } from './bot.constants.js';
 import { formatDeliveryInterval } from '../delivery/delivery-time.js';
 import { BotService, type BotResponse } from './bot.service.js';
-import { escapeHtml } from './telegram-ui.js';
+import { escapeHtml, formatBishkekDate } from './telegram-ui.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -359,6 +362,27 @@ export class TelegramTransport
                 response.document.filename,
               ),
         );
+      }
+      if (response?.photo !== undefined) {
+        await this.bot.telegram.sendPhoto(
+          response.chatId,
+          Buffer.isBuffer(response.photo.body)
+            ? Input.fromBuffer(response.photo.body, response.photo.filename)
+            : Input.fromReadableStream(
+                response.photo.body,
+                response.photo.filename,
+              ),
+        );
+      }
+      if (
+        response?.deleteSourceMessage === true &&
+        responseSourceMessageId !== null &&
+        callbackId === null
+      ) {
+        // Removing a message with payment details is best-effort.
+        await this.bot.telegram
+          .deleteMessage(response.chatId, responseSourceMessageId)
+          .catch(() => undefined);
       }
       if (
         response?.deactivateSource === true &&
@@ -965,6 +989,64 @@ export class TelegramTransport
             },
           ],
         ];
+      } else if (notification.type === 'PAYMENT_METHOD_CONFIG_CHANGED') {
+        const method =
+          payload.method === 'USDT_TRC20' ? 'USDT TRC20' : 'банковская карта';
+        const version =
+          typeof payload.version === 'number' ? payload.version : '—';
+        const changedAt =
+          typeof payload.changedAt === 'string'
+            ? formatBishkekDate(new Date(payload.changedAt))
+            : '';
+        text = `🔐 Изменены реквизиты: ${escapeHtml(method)}, версия ${version}, ${escapeHtml(changedAt)}\n\nЕсли это были не вы, откройте историю и сохраните предыдущее значение новой версией.`;
+        inlineKeyboard = [
+          [{ text: '🕘 История', callback_data: 'admin:paycfg:history' }],
+          [{ text: '⚙️ Способы оплаты', callback_data: 'admin:paycfg' }],
+        ];
+      } else if (notification.type === 'USDT_RATE_REMINDER') {
+        const rate = typeof payload.rate === 'string' ? payload.rate : null;
+        const date = typeof payload.date === 'string' ? payload.date : '';
+        const relative = (value: unknown): string => {
+          if (typeof value !== 'string') return '—';
+          const at = new Date(value);
+          const day = bishkekDateKey(at);
+          const time = formatBishkekDate(at).slice(-5);
+          if (day === date) return `сегодня в ${time}`;
+          if (bishkekDateKey(new Date(at.getTime() + 86_400_000)) === date) {
+            return `вчера в ${time}`;
+          }
+          return formatBishkekDate(at);
+        };
+        const shownRate = rate === null ? null : formatRate(rate);
+        text =
+          shownRate === null
+            ? '<b>💱 Курс USDT на сегодня</b>\n\nКурс не задан — клиенты сейчас не видят USDT\n\nВведите курс по вашим P2P-мерчантам.'
+            : [
+                '<b>💱 Курс USDT на сегодня</b>',
+                '',
+                `Текущий курс: 1 USDT = ${shownRate} KGS (введён ${relative(payload.rateCreatedAt)})`,
+                `Действует до: ${relative(payload.validUntil).replace(' в ', ' ')}`,
+                '',
+                'Введите курс по вашим P2P-мерчантам.',
+              ].join('\n');
+        inlineKeyboard = [
+          [
+            {
+              text: '💱 Ввести новый курс',
+              callback_data: 'admin:paycfg:rate',
+            },
+          ],
+          ...(shownRate === null
+            ? []
+            : [
+                [
+                  {
+                    text: `✅ Оставить ${shownRate}`,
+                    callback_data: 'admin:paycfg:rate:keep',
+                  },
+                ],
+              ]),
+        ];
       } else {
         throw new Error('UNSUPPORTED_BOT_NOTIFICATION');
       }
@@ -1072,6 +1154,33 @@ export class TelegramTransport
                   {
                     text: '💳 Проверить оплату',
                     callback_data: `admin:pay:view:${attempt.id}`,
+                  },
+                ],
+              ],
+            },
+          },
+        );
+      } else if (
+        attempt.status === PaymentAttemptStatus.REJECTED &&
+        attempt.rejectionReasonCode === PaymentRejectionReason.AMOUNT_MISMATCH
+      ) {
+        await this.bot.telegram.sendMessage(
+          attempt.invoice.order.user.telegramId.toString(),
+          `❌ ${BOT_MESSAGES.PAYMENT_AMOUNT_MISMATCH}.\n\n${BOT_MESSAGES.PAYMENT_TERMS}`,
+          {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  {
+                    text: '💳 Новый счёт',
+                    callback_data: `event:reinvoice:${attempt.invoice.orderId}`,
+                  },
+                ],
+                [
+                  {
+                    text: '📦 Открыть заказ',
+                    callback_data: `event:order:${attempt.invoice.orderId}`,
                   },
                 ],
               ],

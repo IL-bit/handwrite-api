@@ -11,17 +11,30 @@ export interface ExchangeRateQuote {
   observedAt: Date;
   fetchedAt: Date;
   providerRequestId: string | null;
+  /**
+   * End of validity declared by the source. A manual admin rate is valid
+   * until this moment instead of `maxRateAgeSeconds` after `observedAt`.
+   */
+  validUntil?: Date;
 }
 
 export interface ExchangeRatePort {
-  getKgsPerUsdt(): Promise<ExchangeRateQuote>;
+  getKgsPerUsdt(now?: Date): Promise<ExchangeRateQuote>;
 }
 
 export interface UsdtSettlementPolicy {
   scale: 6;
   rounding: 'UP';
+  /** Used only for sources that do not declare `validUntil`. */
   maxRateAgeSeconds: number;
 }
+
+/** Approved policy (15.11.2026): manual daily rate, round up to 6 decimals. */
+export const MANUAL_USDT_SETTLEMENT_POLICY: UsdtSettlementPolicy = {
+  scale: 6,
+  rounding: 'UP',
+  maxRateAgeSeconds: 48 * 60 * 60,
+};
 
 export function calculateUsdtAmount(
   amountKgs: Prisma.Decimal,
@@ -44,6 +57,10 @@ export function assertFreshRate(
   now: Date,
   maxAgeSeconds: number,
 ): void {
+  const expired =
+    rate.validUntil === undefined
+      ? now.getTime() - rate.observedAt.getTime() > maxAgeSeconds * 1000
+      : now.getTime() >= rate.validUntil.getTime();
   if (
     rate.base !== 'KGS' ||
     rate.quote !== 'USDT' ||
@@ -51,7 +68,7 @@ export function assertFreshRate(
     !Number.isSafeInteger(maxAgeSeconds) ||
     maxAgeSeconds <= 0 ||
     rate.observedAt > now ||
-    now.getTime() - rate.observedAt.getTime() > maxAgeSeconds * 1000
+    expired
   ) {
     throw new Error('EXCHANGE_RATE_INVALID_OR_STALE');
   }

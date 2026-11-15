@@ -234,7 +234,14 @@ export class InvoicesService {
       throw new ConflictException('Invoice amount must be positive');
     }
 
-    const prepared = await this.prepareIssuance(existing, method, issuedAt);
+    // Fail fast for an unknown method / unapproved policy; the payment
+    // details themselves are read inside the issuing transaction below.
+    if (
+      method !== PaymentMethod.BANK_CARD &&
+      method !== PaymentMethod.USDT_TRC20
+    ) {
+      throw new ConflictException('Payment method is not supported');
+    }
     const reservation = await this.prisma.capacityReservation.findFirst({
       where: {
         orderId: existing.orderId,
@@ -295,6 +302,14 @@ export class InvoicesService {
           if (conflicting !== null) {
             throw new ConflictException('Invoice obligation is already active');
           }
+          // The ACTIVE payment details are read inside this transaction: an
+          // invoice can never be issued with details an admin just disabled.
+          const prepared = await this.prepareIssuance(
+            transaction,
+            invoice,
+            method,
+            issuedAt,
+          );
           const updated = await transaction.invoice.updateMany({
             where: {
               id: invoice.id,
@@ -641,6 +656,7 @@ export class InvoicesService {
   }
 
   private async prepareIssuance(
+    transaction: Prisma.TransactionClient,
     invoice: {
       publicId: string;
       amountKgs: Prisma.Decimal;
@@ -650,8 +666,9 @@ export class InvoicesService {
   ): Promise<PreparedIssuance> {
     if (method === PaymentMethod.BANK_CARD) {
       return {
-        paymentDetailsSnapshot:
-          this.details.getBankCard() as unknown as Prisma.InputJsonValue,
+        paymentDetailsSnapshot: (await this.details.getBankCard(
+          transaction,
+        )) as unknown as Prisma.InputJsonValue,
       };
     }
     if (method !== PaymentMethod.USDT_TRC20) {
@@ -662,10 +679,15 @@ export class InvoicesService {
         'USDT settlement policy is not approved',
       );
     }
-    const [details, rate] = await Promise.all([
-      Promise.resolve(this.details.getUsdt()),
-      this.exchangeRates.getKgsPerUsdt(),
-    ]);
+    const details = await this.details.getUsdt(transaction);
+    let rate: ExchangeRateQuote;
+    try {
+      rate = await this.exchangeRates.getKgsPerUsdt(now);
+    } catch {
+      throw new ServiceUnavailableException(
+        'USDT exchange rate is unavailable',
+      );
+    }
     try {
       assertFreshRate(rate, now, this.usdtPolicy.maxRateAgeSeconds);
     } catch {

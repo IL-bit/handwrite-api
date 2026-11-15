@@ -20,7 +20,22 @@ SUBMITTED -> UNDER_REVIEW -> CONFIRMED
 CONFIRMED -> REFUNDED (только отдельной админ-операцией)
 ```
 
-Для банковской оплаты обязателен валидный PDF receipt. Для USDT сохраняются сеть TRC20, адрес snapshot, KGS/USDT, rate source/time/method и необязательный TXID. Уникальность TXID можно применять только после нормализации и с учётом отсутствующего значения.
+Для банковской оплаты обязателен валидный PDF receipt. Для USDT обязательны TXID (64 hex, нормализован в нижний регистр) и скриншот перевода (JPEG/PNG/WebP, тип определяется по сигнатуре). В счёте сохраняются сеть TRC20, адрес из snapshot, курс `KGS_PER_USDT`, источник `ADMIN_MANUAL` и время фиксации. TXID уникален среди попыток `UNDER_REVIEW` и `CONFIRMED` (частичный уникальный индекс).
+
+## Источник реквизитов
+
+Реквизиты хранятся в БД: версионируемая таблица `payment_method_configs`. Записи неизменяемы, на метод допускается одна версия `ACTIVE`. Любое изменение, включая вкл/выкл, создаёт новую версию в одной транзакции с проверкой `expectedVersion`. Env-переменные `PAYMENT_CARD_NUMBER`, `PAYMENT_CARD_RECIPIENT` и `USDT_TRC20_WALLET` используются только для однократного bootstrap версии 1 при пустой таблице.
+
+Snapshot счёта читается внутри транзакции `DRAFT → ISSUED`. Формат `instructionVersion: 2`:
+
+```ts
+{ method: 'BANK_CARD', cardNumber, recipient?, bankName?, clientNote?, configId, configVersion, instructionVersion: 2 }
+{ method: 'USDT_TRC20', network: 'TRC20', walletAddress, clientNote?, configId, configVersion, instructionVersion: 2, …поля курса }
+```
+
+Экраны клиента и администратора читают и `instructionVersion: 1` (счета до версионирования), и `2` (`readPaymentDetailsSnapshot`).
+
+Клиент видит способ, только если он доступен сейчас (`getAvailableMethods()`): карта — включена, есть номер и настроены лимит и срок хранения чеков; USDT — включён, есть кошелёк и действующий ручной курс.
 
 ## Подтверждение
 
@@ -45,7 +60,7 @@ CONFIRMED -> REFUNDED (только отдельной админ-операци
 ## Фактическая реализация этапа 5
 
 - Безопасная временная review policy: валидный `UNDER_REVIEW`, созданный до `expiresAt`, приостанавливает expiry; после rejection просроченный job ставится повторно. Владелец должен явно подтвердить policy до production.
-- Bank flow включается только при серверных реквизитах, размере и retention receipt.
-- USDT issuance/evidence выключены: provider, max age, rounding, under/overpayment и достаточность TXID не утверждены. Реализованы typed port, freshness validation и Decimal `KGS_PER_USDT` calculation для fake tests, production adapter не выбран.
+- Bank flow включается только при реквизитах в админке, размере и retention receipt.
+- USDT включён решением владельца от 15.11.2026: ручной ежедневный курс (`ManualExchangeRateAdapter`), округление вверх до 6 знаков, обязательные TXID и скриншот (см. `approved-payment-rules.md`).
 - Автоматическая очистка source после initial expiry, refund и blockchain verification выключены. Финансовая история и rejected attempts не удаляются.
 - Confirmation атомарно оплачивает один obligation, снимает surcharge hold после оплаты всех obligations и не создаёт production jobs.

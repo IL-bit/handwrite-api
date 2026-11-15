@@ -360,6 +360,35 @@ model Job {
 }
 ```
 
+## Способы оплаты и ручной курс USDT (миграция `20261116090000_admin_payment_methods_settings`)
+
+```prisma
+enum PaymentMethodConfigStatus { ACTIVE SUPERSEDED }
+
+model PaymentMethodConfig {         // payment_method_configs
+  id, method PaymentMethod, version Int, status, enabled Boolean,
+  cardNumber VarChar(19)?, cardRecipient VarChar(100)?, cardBankName VarChar(100)?,
+  walletAddress VarChar(34)?, network VarChar(16)?, clientNote VarChar(500)?,
+  createdByUserId → User (Restrict), createdAt
+  @@unique([method, version]) @@index([method, status])
+}
+
+model ManualExchangeRate {          // manual_exchange_rates
+  id, convention ExchangeRateConvention, rate Decimal(24,8),
+  validFrom, validUntil, note VarChar(200)?,
+  createdByUserId → User, revokedAt?, revokedByUserId? → User, createdAt
+  @@index([validUntil]) @@index([createdAt])
+}
+```
+
+- Записи обеих таблиц неизменяемы. Изменение реквизитов создаёт новую версию `ACTIVE`, предыдущая становится `SUPERSEDED`.
+- Частичный уникальный индекс `payment_method_configs_one_active_per_method` (`WHERE status = 'ACTIVE'`).
+- CHECK: включённая карта требует `card_number` (12–19 цифр), включённый USDT требует `wallet_address` и `network = 'TRC20'`, поля другого метода пустые. Курс в диапазоне 1–1000, `valid_until > valid_from`, `revoked_at` и `revoked_by_user_id` заполняются вместе.
+- `payment_attempts_live_transaction_hash_key`: частичный уникальный индекс по `transaction_hash` для `UNDER_REVIEW`/`CONFIRMED`.
+- `User.paymentTermsVersion` / `paymentTermsAcceptedAt` — принятая версия правил оплаты.
+- `OrderFileType.PAYMENT_SCREENSHOT` — скриншот USDT-перевода, хранится в `PaymentAttempt.receiptFileId` с тем же retention, что PDF-чеки.
+- Новые `BotSessionState`: `ADMIN_AWAITING_PAYMENT_CARD_NUMBER`, `…_CARD_RECIPIENT`, `…_CARD_BANK`, `…_USDT_WALLET`, `…_NOTE`, `ADMIN_AWAITING_USDT_RATE`, `ADMIN_AWAITING_USDT_RATE_NOTE`, `ADMIN_PAYMENT_CONFIG_CONFIRMATION`.
+
 ## До миграции обязательно уточнить
 
 - FK для reviewer/actor/accepted proposal и политика удаления;

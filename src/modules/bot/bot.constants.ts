@@ -57,7 +57,41 @@ export const BOT_CALLBACKS = {
   ORDER_BACK_MEDIA: 'order:back:media',
   HANDWRITING_CREATE: 'handwriting:create',
   HANDWRITING_TEMPLATE: 'handwriting:template',
+  PAYMENT_RULES: 'menu:payment_rules',
+  ORDER_PAYMENT_DONE: 'order:payment:done',
+  ORDER_PAYMENT_TERMS_ACCEPT: 'order:payment:terms',
+  // Payment settings (TelegramAdminGuard, private chat only). Values such as
+  // card numbers or wallets never travel in callback_data: they wait for
+  // confirmation in BotSession.flowData.
+  ADMIN_PAYCFG: 'admin:paycfg',
+  ADMIN_PAYCFG_CARD: 'admin:paycfg:card',
+  ADMIN_PAYCFG_CARD_NUMBER: 'admin:paycfg:card:number',
+  ADMIN_PAYCFG_CARD_RECIPIENT: 'admin:paycfg:card:recipient',
+  ADMIN_PAYCFG_CARD_BANK: 'admin:paycfg:card:bank',
+  ADMIN_PAYCFG_CARD_TOGGLE: 'admin:paycfg:card:toggle',
+  ADMIN_PAYCFG_USDT: 'admin:paycfg:usdt',
+  ADMIN_PAYCFG_USDT_WALLET: 'admin:paycfg:usdt:wallet',
+  ADMIN_PAYCFG_USDT_TOGGLE: 'admin:paycfg:usdt:toggle',
+  ADMIN_PAYCFG_NOTE_CARD: 'admin:paycfg:note:BANK_CARD',
+  ADMIN_PAYCFG_NOTE_USDT: 'admin:paycfg:note:USDT_TRC20',
+  ADMIN_PAYCFG_CONFIRM: 'admin:paycfg:confirm',
+  ADMIN_PAYCFG_CANCEL: 'admin:paycfg:cancel',
+  ADMIN_PAYCFG_RETRY: 'admin:paycfg:retry',
+  ADMIN_PAYCFG_CLEAR: 'admin:paycfg:clear',
+  ADMIN_PAYCFG_HISTORY: 'admin:paycfg:history',
+  ADMIN_PAYCFG_RATE: 'admin:paycfg:rate',
+  ADMIN_PAYCFG_RATE_SKIP_NOTE: 'admin:paycfg:rate:skip',
+  ADMIN_PAYCFG_RATE_KEEP: 'admin:paycfg:rate:keep',
+  ADMIN_PAYCFG_RATE_REVOKE: 'admin:paycfg:rate:revoke',
+  ADMIN_PAYCFG_RATE_HISTORY: 'admin:paycfg:rate:history',
 } as const;
+
+/**
+ * Version of the client payment and refund terms below. Increase it whenever
+ * PAYMENT_TERMS / PAYMENT_EXACT_AMOUNT_* / PAYMENT_NO_REFUND change: every
+ * client is asked to agree again before the next payment.
+ */
+export const PAYMENT_TERMS_VERSION = 1;
 
 export const BOT_MESSAGES = {
   START:
@@ -91,4 +125,28 @@ export const BOT_MESSAGES = {
   RATE_LIMITED: 'Слишком много запросов. Попробуйте позже.',
   TEMPORARY_ERROR: 'Временная ошибка. Попробуйте позже.',
   STALE_SCREEN: 'Этот экран устарел. Откройте актуальное меню.',
+  // Owner payment rules (approved-payment-rules.md, 15.11.2026). The texts
+  // are shown verbatim on the details screen, the consent screen, the
+  // rejection message and the rules section.
+  PAYMENT_EXACT_AMOUNT_KGS: '⚠️ Переведите ровно {amount}.',
+  PAYMENT_EXACT_AMOUNT_USDT:
+    '⚠️ Переведите ровно {amountKgs} (для USDT — ровно {amountUsdt}).',
+  PAYMENT_NO_REFUND:
+    'При недоплате или переплате деньги не возвращаются.\nВозврат возможен только если мы не выполнили заказ или выполнили его не так, как вы заказывали.',
+  PAYMENT_TERMS:
+    '<b>📜 Правила оплаты и возвратов</b>\n\n1. Оплачивать нужно точную сумму из счёта. Недоплата и переплата не допускаются.\n2. При недоплате или переплате деньги не возвращаются. При недоплате платёж отклоняется, заказ остаётся неоплаченным — чтобы продолжить, нужно оплатить новый счёт на полную сумму.\n3. Возврат возможен только по вине сервиса: заказ не выполнен или выполнен не так, как было заказано. Решение о возврате принимает администратор после обращения в поддержку.\n4. Оплата подтверждается вручную: после перевода нажмите «✅ Я оплатил» и отправьте подтверждение (PDF-чек для карты; хеш транзакции и скриншот для USDT).',
+  PAYMENT_TERMS_CONSENT:
+    'Перед первой оплатой подтвердите, что ознакомились с правилами.',
+  PAYMENT_AMOUNT_MISMATCH:
+    'Сумма перевода не совпадает со счётом. По правилам оплаты недоплата и переплата не возвращаются. Чтобы продолжить, оплатите новый счёт на полную сумму',
+  PAYMENT_METHOD_UNAVAILABLE: 'Этот способ оплаты сейчас недоступен',
+  PAYMENT_NO_METHODS:
+    'Сейчас оплатить заказ в боте нельзя. Напишите в поддержку — мы поможем завершить оплату.',
+  PAYMENT_TRANSACTION_DUPLICATE: 'Эта транзакция уже отправлена на проверку',
+  PAYMENT_TXID_INVALID:
+    'Хеш транзакции должен состоять из 64 символов 0–9 и a–f (можно с префиксом 0x). Проверьте и отправьте ещё раз.',
+  PRIVATE_CHAT_ONLY: 'Доступно только в личном чате',
+  ADMIN_INPUT_EXPIRED:
+    'Время ввода истекло (10 минут). Значение не сохранено — откройте «⚙️ Способы оплаты» заново.',
+  PAYMENT_CONFIG_CHANGED: 'Настройки уже изменены, откройте экран заново',
 } as const;

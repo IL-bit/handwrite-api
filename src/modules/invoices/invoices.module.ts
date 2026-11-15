@@ -4,22 +4,26 @@ import { InvoicesService } from './invoices.service.js';
 import { PaymentDetailsProvider } from './payment-details.provider.js';
 import {
   EXCHANGE_RATE_PORT,
+  MANUAL_USDT_SETTLEMENT_POLICY,
   USDT_SETTLEMENT_POLICY,
 } from '../payments/exchange-rate/exchange-rate.port.js';
-import { DisabledExchangeRateAdapter } from '../payments/exchange-rate/disabled-exchange-rate.adapter.js';
+import { ManualExchangeRateAdapter } from '../payments/exchange-rate/manual-exchange-rate.adapter.js';
+import { PaymentSettingsModule } from '../payments/settings/payment-settings.module.js';
 
 @Module({
-  imports: [DatabaseModule],
+  imports: [DatabaseModule, PaymentSettingsModule],
   providers: [
     InvoicesService,
     PaymentDetailsProvider,
-    DisabledExchangeRateAdapter,
     {
       provide: EXCHANGE_RATE_PORT,
-      useExisting: DisabledExchangeRateAdapter,
+      useExisting: ManualExchangeRateAdapter,
     },
-    { provide: USDT_SETTLEMENT_POLICY, useValue: null },
+    {
+      provide: USDT_SETTLEMENT_POLICY,
+      useValue: MANUAL_USDT_SETTLEMENT_POLICY,
+    },
   ],
-  exports: [InvoicesService],
+  exports: [InvoicesService, PaymentDetailsProvider],
 })
 export class InvoicesModule {}

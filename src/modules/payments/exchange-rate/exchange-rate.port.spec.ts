@@ -47,3 +47,43 @@ describe('USDT settlement calculation', () => {
     ).toThrow('EXCHANGE_RATE_INVALID_OR_STALE');
   });
 });
+
+describe('manual rate freshness and calculation', () => {
+  const policy = { scale: 6, rounding: 'UP' } as const;
+  const manual = {
+    base: 'KGS' as const,
+    quote: 'USDT' as const,
+    rate: new Prisma.Decimal('89.5'),
+    source: 'ADMIN_MANUAL',
+    observedAt: new Date('2026-11-15T06:04:00Z'),
+    fetchedAt: new Date('2026-11-15T06:04:00Z'),
+    providerRequestId: 'rate-1',
+    validUntil: new Date('2026-11-16T08:00:00Z'),
+  };
+
+  it('is fresh until validUntil regardless of maxRateAgeSeconds', () => {
+    expect(() =>
+      assertFreshRate(manual, new Date('2026-11-16T07:59:59Z'), 60),
+    ).not.toThrow();
+    expect(() =>
+      assertFreshRate(manual, new Date('2026-11-16T08:00:00Z'), 999_999),
+    ).toThrow('EXCHANGE_RATE_INVALID_OR_STALE');
+  });
+
+  it('rounds the manual-rate amount up to six decimals', () => {
+    expect(
+      calculateUsdtAmount(
+        new Prisma.Decimal('1000'),
+        manual.rate,
+        policy,
+      ).toFixed(6),
+    ).toBe('11.173185');
+    expect(
+      calculateUsdtAmount(
+        new Prisma.Decimal('1500'),
+        manual.rate,
+        policy,
+      ).toFixed(6),
+    ).toBe('16.759777');
+  });
+});

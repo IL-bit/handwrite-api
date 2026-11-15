@@ -7,6 +7,12 @@ export function createAdminMenu(): BotInlineKeyboard {
       [{ text: '💳 Оплаты', callback_data: BOT_CALLBACKS.ADMIN_PAYMENTS }],
       [
         {
+          text: '⚙️ Способы оплаты',
+          callback_data: BOT_CALLBACKS.ADMIN_PAYCFG,
+        },
+      ],
+      [
+        {
           text: '💳 Тарифы и прайс',
           callback_data: BOT_CALLBACKS.ADMIN_PRICING,
         },

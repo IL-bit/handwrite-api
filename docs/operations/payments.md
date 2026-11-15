@@ -1,12 +1,39 @@
 # Payment operations
 
-Payments remain disabled until owner policy, details, retention and PostgreSQL concurrency evidence exist.
+Payment details, the manual USDT rate and the client payment rules are managed in the bot. See `docs/business/approved-payment-rules.md` for the owner decisions of 15.11.2026.
 
-- Review only server-stored invoice/payment snapshots and bounded validated PDF receipts.
-- A timely `UNDER_REVIEW` attempt pauses expiry under the current safe policy; the owner must formally approve it.
-- Confirmation/rejection is server-side, authorized and idempotent. Never edit totals, expiry, evidence or `PAID` rows directly.
-- Simultaneous confirmation/expiry and two confirmations must be tested on PostgreSQL before enablement.
-- Refund is not implemented. Record an external refund through an approved future workflow; do not mutate history.
-- USDT issuance is disabled: no production rate provider, rounding, evidence/TXID uniqueness or under/overpayment policy exists.
+## Как сменить реквизиты
 
-For a stuck review, identify invoice and attempt by safe public ID, verify expiry/evidence once, perform one admin action and confirm the audit/outbox result. If outcome is unknown, stop and reconcile; do not repeat confirmation.
+1. Администратор (`TELEGRAM_ADMIN_ID`) в **личном чате** с ботом: `⚙️ Администрирование → ⚙️ Способы оплаты`.
+2. `💳 Карта` или `₮ USDT TRC20` → нужное поле (`✏️ Номер карты`, `👤 Получатель`, `🏦 Банк`, `✏️ Адрес TRC20`, `💬 Подсказка клиенту`).
+3. Отправьте значение сообщением. Номер карты проходит проверку Luhn (12–19 цифр, пробелы и дефисы допустимы), адрес TRC20 проходит Base58Check с префиксом `0x41`. Сообщение с номером или адресом бот удаляет из чата.
+4. Проверьте экран подтверждения: «Было → Станет», превью реквизитов для клиента, число уже выставленных счетов. Адрес TRC20 показывается полностью, начало и конец выделены отдельно — сверьте их с кошельком.
+5. `✅ Сохранить` создаёт новую версию. Изменения действуют для **новых** счетов сразу, без редеплоя. Уже выставленные счета остаются со своим snapshot.
+6. Ожидание ввода длится 10 минут. Потом значение не сохраняется, и экран нужно открыть заново.
+
+Включение и выключение способа — тоже новая версия. Перед выключением бот показывает подтверждение и предупреждает, если это последний доступный способ.
+
+После каждого сохранения все администраторы получают отдельное сообщение `🔐 Изменены реквизиты: <метод>, версия N, <время>`.
+
+## Курс USDT
+
+- Каждый день в 12:00 (Бишкек) приходит одно напоминание с текущим курсом и кнопками `💱 Ввести новый курс` / `✅ Оставить <курс>`.
+- `✅ Оставить` показывает действующий **сейчас** курс и создаёт новую запись до 14:00 следующего дня. Кнопка из вчерашнего уведомления не применяет старое значение.
+- Если курс введён с ошибкой, введите новый: он сразу заменяет старый. `⛔ Отозвать курс` сразу скрывает USDT у клиентов.
+- Подтверждение предупреждает, если курс изменился больше чем на 5%.
+
+## Подозрение на подмену реквизитов
+
+1. Откройте `⚙️ Способы оплаты → 🕘 История`: дата, метод, кто изменил, какие поля (в маске), вкл/выкл.
+2. Сверьте с `AdminAuditEvent` (`PAYMENT_METHOD_CONFIG_CHANGED`, `PAYMENT_METHOD_CONFIG_BOOTSTRAPPED`, `EXCHANGE_RATE_SET`, `EXCHANGE_RATE_REVOKED`). Полных номеров и адресов там нет, только `•••• 1234` и `TXyZ…9aBc`.
+3. **Откат** — сохранить предыдущее значение новой версией (версии неизменяемы). При необходимости сразу выключите способ.
+4. Проверьте выставленные за это время счета: на экране `admin:pay:view:*` видно, по какой версии реквизитов выставлен счёт («реквизиты счёта: версия 2 (сейчас действует версия 3)»).
+
+## Проверка платежа
+
+- Используйте только snapshot счёта и сохранённые доказательства. Для USDT экран показывает ожидаемую сумму USDT и KGS, курс счёта, кошелёк из snapshot, TXID со ссылкой на Tronscan и кнопку `🖼 Открыть скриншот`.
+- Сумму сверяет администратор. При несовпадении отклоняйте с причиной «❌ Неверная сумма» (`AMOUNT_MISMATCH`): клиент получит текст правил и кнопку `💳 Новый счёт`.
+- Подтверждение и отклонение выполняются на сервере, с проверкой прав и идемпотентно. Не меняйте суммы, сроки, доказательства или строки `PAID` напрямую в БД.
+- Refund не реализован. Возврат по вине сервиса выполняется вручную вне бота, история не меняется.
+
+Если платёж завис на проверке, найдите счёт и попытку по безопасному public ID, один раз проверьте срок и доказательства, выполните одно действие администратора и проверьте результат в audit/outbox. Если результат неизвестен, остановитесь и сверьте состояние. Не повторяйте подтверждение.

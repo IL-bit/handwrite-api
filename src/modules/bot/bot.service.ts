@@ -10,7 +10,11 @@ import {
 import { ConfigService } from '@nestjs/config';
 import type { Readable } from 'node:stream';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
-import { Prisma, type User } from '../../generated/prisma/client.js';
+import {
+  Prisma,
+  type PaymentMethodConfig,
+  type User,
+} from '../../generated/prisma/client.js';
 import {
   BotSessionState,
   ContentCategory,
@@ -65,9 +69,52 @@ import { DrawingAssessmentService } from '../pricing/drawing-assessment.service.
 import { InvoicesService } from '../invoices/invoices.service.js';
 import { PaymentsService } from '../payments/payments.service.js';
 import { PaymentReviewService } from '../payments/payment-review.service.js';
+import {
+  TRANSACTION_ALREADY_SUBMITTED,
+  TRANSACTION_HASH_INVALID,
+} from '../payments/payments.service.js';
+import {
+  CARD_TEXT_MAX_LENGTH,
+  CLIENT_NOTE_MAX_LENGTH,
+  PaymentMethodConfigService,
+  hasRequiredDetails,
+  type PaymentMethodConfigPatch,
+} from '../payments/settings/payment-method-config.service.js';
+import {
+  MANUAL_RATE_NOTE_MAX_LENGTH,
+  MANUAL_RATE_WARNING_PERCENT,
+  ManualExchangeRateService,
+  rateChangePercent,
+} from '../payments/settings/manual-exchange-rate.service.js';
+import { manualRateValidUntil } from '../payments/settings/bishkek-time.js';
+import {
+  MANUAL_USDT_SETTLEMENT_POLICY,
+  calculateUsdtAmount,
+} from '../payments/exchange-rate/exchange-rate.port.js';
+import {
+  CARD_NUMBER_ERROR_MESSAGES,
+  MANUAL_RATE_ERROR_MESSAGES,
+  TRC20_ADDRESS_ERROR_MESSAGES,
+  formatCardNumber,
+  maskCardNumber,
+  maskCardNumberLong,
+  normalizeFreeText,
+  parseManualRate,
+  validateCardNumber,
+  validateTrc20Address,
+} from '../payments/payment-details.validation.js';
+import {
+  readPaymentDetailsSnapshot,
+  type PaymentDetailsView,
+} from '../invoices/payment-details.provider.js';
+import * as paymentViews from './payment-settings.view.js';
 import type { EnvironmentVariables } from '../../config/app.config.js';
 import type { TelegramProfileInput } from '../users/users.types.js';
-import { BOT_CALLBACKS, BOT_MESSAGES } from './bot.constants.js';
+import {
+  BOT_CALLBACKS,
+  BOT_MESSAGES,
+  PAYMENT_TERMS_VERSION,
+} from './bot.constants.js';
 import { TelegramAdminGuard } from './guards/telegram-admin.guard.js';
 import { createAdminMenu } from './keyboards/admin-menu.keyboard.js';
 import { TelegramFileClient } from './telegram-file.client.js';
@@ -101,11 +148,14 @@ type IncomingBotAction =
       mimeType: string;
       fileSize: number;
     }
+  | { kind: 'photo'; fileId: string; fileSize: number }
   | { kind: 'callback'; data: string };
 
 interface ParsedBotUpdate {
   updateId: bigint;
   chatId: string;
+  /** Telegram chat type (`private`, `group`, …) when the update carries it. */
+  chatType?: string;
   sourceMessageId?: number;
   profile: TelegramProfileInput;
   action: IncomingBotAction;
@@ -120,7 +170,91 @@ export interface BotResponse {
   parseMode?: 'HTML';
   presentation?: 'screen' | 'new-screen' | 'event';
   deactivateSource?: boolean;
+  /** Delete the incoming message (e.g. an admin message with a card number). */
+  deleteSourceMessage?: boolean;
+  photo?: { body: Buffer | Readable; filename: string };
 }
+
+type PaymentInputField =
+  | 'cardNumber'
+  | 'cardRecipient'
+  | 'cardBankName'
+  | 'walletAddress'
+  | 'clientNote';
+
+/** Unconfirmed admin input expires after 10 minutes (section 6.1). */
+const PAYMENT_CONFIG_INPUT_TTL_MS = 10 * 60 * 1000;
+
+const PAYMENT_INPUT_STATES: Record<PaymentInputField, BotSessionState> = {
+  cardNumber: BotSessionState.ADMIN_AWAITING_PAYMENT_CARD_NUMBER,
+  cardRecipient: BotSessionState.ADMIN_AWAITING_PAYMENT_CARD_RECIPIENT,
+  cardBankName: BotSessionState.ADMIN_AWAITING_PAYMENT_CARD_BANK,
+  walletAddress: BotSessionState.ADMIN_AWAITING_PAYMENT_USDT_WALLET,
+  clientNote: BotSessionState.ADMIN_AWAITING_PAYMENT_NOTE,
+};
+
+const PAYMENT_CONFIG_STATES = new Set<BotSessionState>([
+  ...Object.values(PAYMENT_INPUT_STATES),
+  BotSessionState.ADMIN_AWAITING_USDT_RATE,
+  BotSessionState.ADMIN_AWAITING_USDT_RATE_NOTE,
+  BotSessionState.ADMIN_PAYMENT_CONFIG_CONFIRMATION,
+]);
+
+const PAYMENT_INPUT_PROMPTS: Record<
+  PaymentInputField,
+  { title: string; text: string }
+> = {
+  cardNumber: {
+    title: 'Номер карты',
+    text: 'Отправьте номер карты сообщением. Пробелы и дефисы допустимы. Сообщение с номером бот удалит из чата.',
+  },
+  cardRecipient: {
+    title: 'Получатель',
+    text: 'Отправьте имя получателя так, как его увидит клиент (1–100 символов), например «Иван И.».',
+  },
+  cardBankName: {
+    title: 'Банк',
+    text: 'Отправьте название банка (1–100 символов), например «MBank».',
+  },
+  walletAddress: {
+    title: 'Адрес TRC20',
+    text: 'Отправьте адрес кошелька USDT в сети TRC20 (34 символа, начинается с T). Принимается только адрес TRON с верной контрольной суммой. Сообщение с адресом бот удалит из чата.',
+  },
+  clientNote: {
+    title: 'Подсказка клиенту',
+    text: 'Отправьте необязательную подсказку для экрана оплаты (до 500 символов).',
+  },
+};
+
+const PAYMENT_INPUT_CALLBACKS: Record<
+  string,
+  { field: PaymentInputField; method: PaymentMethod }
+> = {
+  [BOT_CALLBACKS.ADMIN_PAYCFG_CARD_NUMBER]: {
+    field: 'cardNumber',
+    method: PaymentMethod.BANK_CARD,
+  },
+  [BOT_CALLBACKS.ADMIN_PAYCFG_CARD_RECIPIENT]: {
+    field: 'cardRecipient',
+    method: PaymentMethod.BANK_CARD,
+  },
+  [BOT_CALLBACKS.ADMIN_PAYCFG_CARD_BANK]: {
+    field: 'cardBankName',
+    method: PaymentMethod.BANK_CARD,
+  },
+  [BOT_CALLBACKS.ADMIN_PAYCFG_NOTE_CARD]: {
+    field: 'clientNote',
+    method: PaymentMethod.BANK_CARD,
+  },
+  [BOT_CALLBACKS.ADMIN_PAYCFG_USDT_WALLET]: {
+    field: 'walletAddress',
+    method: PaymentMethod.USDT_TRC20,
+  },
+  [BOT_CALLBACKS.ADMIN_PAYCFG_NOTE_USDT]: {
+    field: 'clientNote',
+    method: PaymentMethod.USDT_TRC20,
+  },
+};
 
 interface TariffWizardData {
   step:
@@ -370,6 +504,21 @@ function parseUpdate(update: unknown): ParsedBotUpdate {
         mimeType: document.mime_type,
         fileSize: readSafeInteger(document.file_size, 'document size'),
       };
+    } else if (Array.isArray(message.photo) && message.photo.length > 0) {
+      // Telegram sends several sizes; the last one is the largest.
+      const largest: unknown = message.photo[message.photo.length - 1];
+      if (!isRecord(largest) || typeof largest.file_id !== 'string') {
+        throw new InvalidTelegramUpdateError('Invalid photo metadata');
+      }
+      action = {
+        kind: 'photo',
+        fileId: largest.file_id,
+        fileSize:
+          typeof largest.file_size === 'number' &&
+          Number.isSafeInteger(largest.file_size)
+            ? largest.file_size
+            : 0,
+      };
     } else if (text.trim().startsWith('/')) {
       action = {
         kind: 'command',
@@ -384,6 +533,9 @@ function parseUpdate(update: unknown): ParsedBotUpdate {
     return {
       updateId,
       chatId: String(chatId),
+      ...(typeof message.chat.type === 'string'
+        ? { chatType: message.chat.type }
+        : {}),
       ...(typeof sourceMessageId === 'number' &&
       Number.isSafeInteger(sourceMessageId)
         ? { sourceMessageId }
@@ -418,6 +570,9 @@ function parseUpdate(update: unknown): ParsedBotUpdate {
         Number.isSafeInteger(callbackChatId)
           ? String(callbackChatId)
           : profile.telegramId.toString(),
+      ...(typeof callbackChat?.type === 'string'
+        ? { chatType: callbackChat.type }
+        : {}),
       ...(callbackMessage === null
         ? {}
         : {
@@ -481,19 +636,16 @@ export class BotService {
     @Optional()
     private readonly catalogPricingAdmin?: CatalogPricingAdminService,
     @Optional() private readonly support?: SupportService,
+    @Optional()
+    private readonly paymentConfigs?: PaymentMethodConfigService,
+    @Optional()
+    private readonly exchangeRates?: ManualExchangeRateService,
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
-    this.bankPaymentConfigured =
-      config?.get('PAYMENT_CARD_NUMBER', { infer: true }) !== undefined;
-    // Wallet presence alone is not a settlement capability. The registered
-    // rate and evidence policies are intentionally disabled until approved.
-    this.usdtPaymentConfigured = false;
   }
 
   private readonly documentMaxSize: number;
-  private readonly bankPaymentConfigured: boolean;
-  private readonly usdtPaymentConfigured: boolean;
 
   async process(update: unknown): Promise<BotResponse | null> {
     const updateId = readUpdateId(update);
@@ -669,6 +821,10 @@ export class BotService {
 
     if (update.action.kind === 'document') {
       return this.handleDocument(update, user);
+    }
+
+    if (update.action.kind === 'photo') {
+      return this.handlePhoto(update, user);
     }
 
     switch (update.action.command) {
@@ -848,6 +1004,26 @@ export class BotService {
   ): Promise<BotResponse> {
     const callback =
       update.action.kind === 'callback' ? update.action.data : '';
+
+    if (
+      callback === BOT_CALLBACKS.ADMIN_PAYCFG ||
+      callback.startsWith(`${BOT_CALLBACKS.ADMIN_PAYCFG}:`)
+    ) {
+      return this.handlePaymentConfigCallback(update, user, callback);
+    }
+    const reinvoice = /^event:reinvoice:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (reinvoice !== null) {
+      return this.reissueAfterRejection(update, user, reinvoice[1] ?? '');
+    }
+    if (callback === BOT_CALLBACKS.ORDER_PAYMENT_DONE) {
+      return this.startPaymentEvidence(update, user);
+    }
+    if (callback === BOT_CALLBACKS.ORDER_PAYMENT_TERMS_ACCEPT) {
+      return this.acceptPaymentTerms(update, user);
+    }
+    if (callback === BOT_CALLBACKS.PAYMENT_RULES) {
+      return this.showPaymentRules(update);
+    }
 
     const ordersPage = /^orders:p:(\d{1,4})$/u.exec(callback);
     if (ordersPage !== null) {
@@ -1371,7 +1547,8 @@ export class BotService {
           const session = await this.getSession(user.id);
           if (
             session?.state === BotSessionState.AWAITING_SUPPORT_MESSAGE ||
-            session?.state === BotSessionState.AWAITING_SUPPORT_REPLY
+            session?.state === BotSessionState.AWAITING_SUPPORT_REPLY ||
+            (session !== null && PAYMENT_CONFIG_STATES.has(session.state))
           ) {
             await this.clearSession(user.id);
           }
@@ -1579,6 +1756,11 @@ export class BotService {
       callback === BOT_CALLBACKS.ORDER_MEDIA_NOTEBOOK ||
       callback === BOT_CALLBACKS.ORDER_PAYMENT_BANK ||
       callback === BOT_CALLBACKS.ORDER_PAYMENT_USDT ||
+      callback === BOT_CALLBACKS.ORDER_PAYMENT_DONE ||
+      callback === BOT_CALLBACKS.ORDER_PAYMENT_TERMS_ACCEPT ||
+      callback === BOT_CALLBACKS.ADMIN_PAYCFG_CARD_TOGGLE ||
+      callback === BOT_CALLBACKS.ADMIN_PAYCFG_USDT_TOGGLE ||
+      callback === BOT_CALLBACKS.ADMIN_PAYCFG_CLEAR ||
       callback === BOT_CALLBACKS.ORDER_A3_ACCEPT ||
       callback === BOT_CALLBACKS.ORDER_REPLACE_DOCUMENT
     );
@@ -1605,6 +1787,12 @@ export class BotService {
           {
             text: '💳 Посмотреть тарифы',
             callback_data: BOT_CALLBACKS.PRICING,
+          },
+        ],
+        [
+          {
+            text: '📜 Правила оплаты',
+            callback_data: BOT_CALLBACKS.PAYMENT_RULES,
           },
         ],
         ...(user.role === UserRole.ADMIN
@@ -4731,36 +4919,72 @@ export class BotService {
       if (this.payments === undefined || attempt.receiptFile === null) {
         return this.acknowledge(
           update,
-          'PDF-чек для этого платежа отсутствует.',
+          'Файл подтверждения для этого платежа отсутствует.',
         );
       }
       const body = await this.payments.openReceiptForAdmin(
         user,
         attempt.publicId,
       );
+      const orderRef = attempt.invoice.order.publicId.slice(0, 8);
+      if (attempt.receiptFile.type === 'PAYMENT_SCREENSHOT') {
+        const extension =
+          attempt.receiptFile.detectedMimeType === 'image/png'
+            ? 'png'
+            : attempt.receiptFile.detectedMimeType === 'image/webp'
+              ? 'webp'
+              : 'jpg';
+        return {
+          ...this.reply(update, `Скриншот перевода USDT, заказ ${orderRef}.`),
+          photo: {
+            body,
+            filename: `screenshot-${attempt.publicId}.${extension}`,
+          },
+        };
+      }
       return {
-        ...this.reply(
-          update,
-          `PDF-чек заказа ${attempt.invoice.order.publicId.slice(0, 8)}.`,
-        ),
+        ...this.reply(update, `PDF-чек заказа ${orderRef}.`),
         document: { body, filename: `receipt-${attempt.publicId}.pdf` },
       };
     }
     const client = attempt.invoice.order.user;
     const tariff = attempt.invoice.order.tariffVersion;
-    const evidence =
-      attempt.method === PaymentMethod.BANK_CARD
-        ? attempt.receiptFile === null
+    const snapshot = readPaymentDetailsSnapshot(
+      attempt.invoice.paymentDetailsSnapshot,
+    );
+    // ISSUED invoices never re-read the configuration: the admin sees the
+    // snapshot the client paid by and which version it came from.
+    const versionLine = await this.invoiceDetailsVersionLine(snapshot);
+    const evidence: string[] = [];
+    if (attempt.method === PaymentMethod.BANK_CARD) {
+      evidence.push(
+        `Карта счёта: ${maskCardNumber(snapshot.cardNumber)}${snapshot.recipient === null ? '' : ` · ${escapeHtml(snapshot.recipient)}`}`,
+        attempt.receiptFile === null
           ? 'PDF-чек отсутствует'
-          : 'PDF-чек прикреплён'
-        : attempt.transactionHash === null
+          : 'PDF-чек прикреплён',
+      );
+    } else {
+      const invoice = attempt.invoice;
+      evidence.push(
+        `Ожидается: <b>${invoice.amountUsdt === null ? '—' : paymentViews.formatUsdt(invoice.amountUsdt)}</b> (= ${paymentViews.formatKgsCode(invoice.amountKgs)})`,
+        `Курс счёта: 1 USDT = ${invoice.exchangeRate === null ? '—' : paymentViews.formatRate(invoice.exchangeRate)} KGS${invoice.exchangeRateSource === null ? '' : ` (${escapeHtml(invoice.exchangeRateSource)})`}`,
+        `Кошелёк счёта: <code>${escapeHtml(snapshot.walletAddress ?? '—')}</code>`,
+        attempt.transactionHash === null
           ? 'TXID отсутствует'
-          : `TXID: <code>${escapeHtml(attempt.transactionHash)}</code>`;
+          : `TXID: <code>${escapeHtml(attempt.transactionHash)}</code>\n<a href="https://tronscan.org/#/transaction/${escapeHtml(attempt.transactionHash)}">Открыть в Tronscan</a>`,
+        attempt.receiptFile === null
+          ? 'Скриншот отсутствует'
+          : 'Скриншот прикреплён',
+      );
+    }
     const rows: BotInlineKeyboard['inline_keyboard'] = [];
     if (attempt.receiptFile !== null) {
       rows.push([
         {
-          text: '📄 Открыть PDF-чек',
+          text:
+            attempt.receiptFile.type === 'PAYMENT_SCREENSHOT'
+              ? '🖼 Открыть скриншот'
+              : '📄 Открыть PDF-чек',
           callback_data: `admin:pay:receipt:${attempt.id}`,
         },
       ]);
@@ -4815,7 +5039,8 @@ export class BotService {
         `Сумма счёта: ${formatKgs(attempt.invoice.amountKgs)}`,
         `Метод: ${attempt.method === PaymentMethod.BANK_CARD ? 'банковская карта' : 'USDT TRC20'}`,
         `Отправлено: ${formatBishkekDate(attempt.submittedAt)}`,
-        evidence,
+        versionLine,
+        ...evidence,
         '',
         '<b>Подтверждай только после ручной сверки суммы и получателя.</b>',
       ].join('\n'),
@@ -8795,6 +9020,9 @@ export class BotService {
     user: User,
   ): Promise<BotResponse> {
     const session = await this.getSession(user.id);
+    if (session !== null && PAYMENT_CONFIG_STATES.has(session.state)) {
+      return this.handlePaymentConfigText(update, user, session);
+    }
     if (
       session?.state === BotSessionState.AWAITING_SUPPORT_MESSAGE &&
       update.action.kind === 'text'
@@ -8874,29 +9102,7 @@ export class BotService {
       session.orderId !== null &&
       update.action.kind === 'text'
     ) {
-      const invoice = await this.prisma.invoice.findFirst({
-        where: {
-          orderId: session.orderId,
-          order: { userId: user.id },
-          status: 'ISSUED',
-          paymentMethod: PaymentMethod.USDT_TRC20,
-        },
-        orderBy: { createdAt: 'desc' },
-      });
-      if (invoice === null || this.payments === undefined) {
-        return this.reply(update, 'Отправь PDF-чек документом.');
-      }
-      await this.payments.submitUsdtTransaction(
-        user,
-        invoice.publicId,
-        update.action.text,
-      );
-      await this.clearSession(user.id);
-      return this.screen(
-        update,
-        '<b>✅ Транзакция получена</b>\n\nОплата ожидает проверки администратора. Мы сообщим результат отдельно.',
-        navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS),
-      );
+      return this.handlePaymentEvidenceText(update, user, session);
     }
     if (
       session?.state !== BotSessionState.AWAITING_DEADLINE ||
@@ -9884,208 +10090,6 @@ export class BotService {
     return this.paymentMethodResponse(update, invoice);
   }
 
-  private paymentMethodResponse(
-    update: ParsedBotUpdate,
-    invoice: { amountKgs: Prisma.Decimal; publicId: string },
-  ): BotResponse {
-    return this.screen(
-      update,
-      `<b>💳 Оплата заказа</b>\n\nСумма: <b>${formatKgs(invoice.amountKgs)}</b>\nНомер счёта: <code>${escapeHtml(invoice.publicId)}</code>\n\nВыбери способ оплаты. Бот покажет только метод, который настроен владельцем сервиса.`,
-      navigationKeyboard([
-        ...(this.bankPaymentConfigured
-          ? [
-              [
-                {
-                  text: '💳 Банковская карта',
-                  callback_data: BOT_CALLBACKS.ORDER_PAYMENT_BANK,
-                },
-              ],
-            ]
-          : []),
-        ...(this.usdtPaymentConfigured
-          ? [
-              [
-                {
-                  text: '₮ USDT TRC20',
-                  callback_data: BOT_CALLBACKS.ORDER_PAYMENT_USDT,
-                },
-              ],
-            ]
-          : []),
-        ...(!this.bankPaymentConfigured && !this.usdtPaymentConfigured
-          ? [
-              [
-                {
-                  text: '📞 Поддержка',
-                  callback_data: BOT_CALLBACKS.SUPPORT,
-                },
-              ],
-            ]
-          : []),
-      ]),
-    );
-  }
-
-  private async choosePaymentMethod(
-    update: ParsedBotUpdate,
-    user: User,
-    method: PaymentMethod,
-  ): Promise<BotResponse> {
-    if (
-      (method === PaymentMethod.BANK_CARD && !this.bankPaymentConfigured) ||
-      (method === PaymentMethod.USDT_TRC20 && !this.usdtPaymentConfigured)
-    ) {
-      return this.acknowledge(
-        update,
-        'Этот способ оплаты сейчас недоступен. Выберите доступный метод.',
-      );
-    }
-    const session = await this.getSession(user.id);
-    if (
-      session?.state !== BotSessionState.AWAITING_PAYMENT_METHOD ||
-      session.orderId === null ||
-      this.invoices === undefined
-    ) {
-      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
-    }
-    const pendingInvoice = await this.prisma.invoice.findFirst({
-      where: {
-        orderId: session.orderId,
-        order: { userId: user.id },
-        status: { in: ['DRAFT', 'ISSUED'] },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (pendingInvoice === null) {
-      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
-    }
-    const invoice = await this.invoices.issueInvoice(
-      user,
-      pendingInvoice.publicId,
-      method,
-    );
-    const details = this.record(invoice.paymentDetailsSnapshot);
-    const order = await this.prisma.order.findFirst({
-      where: { id: session.orderId, userId: user.id },
-      select: { publicId: true },
-    });
-    if (order === null) throw new ForbiddenException();
-    await this.setSession(
-      user.id,
-      BotSessionState.AWAITING_PAYMENT_EVIDENCE,
-      session.orderId,
-      undefined,
-      this.orderFlowData(session.flowData),
-    );
-    if (method === PaymentMethod.BANK_CARD) {
-      const cardNumber =
-        typeof details?.cardNumber === 'string' ? details.cardNumber : '';
-      const recipient =
-        typeof details?.recipient === 'string' ? details.recipient : null;
-      return this.screen(
-        update,
-        [
-          '<b>💳 Оплата по карте</b>',
-          '',
-          `Сумма: <b>${formatKgs(invoice.amountKgs)}</b>`,
-          `Карта: <code>${escapeHtml(cardNumber)}</code>`,
-          ...(recipient === null
-            ? []
-            : [`Получатель: ${escapeHtml(recipient)}`]),
-          `Заказ: <code>${escapeHtml(order.publicId)}</code>`,
-          `Счёт: <code>${escapeHtml(invoice.publicId)}</code>`,
-          '',
-          `В комментарии к переводу укажи сумму, номер заказа и Telegram username: ${user.username === null ? 'username не указан — используй номер заказа' : `@${escapeHtml(user.username)}`}.`,
-          '',
-          `Оплати до ${invoice.expiresAt === null ? 'истечения счёта' : formatBishkekDate(invoice.expiresAt)} и отправь сюда PDF-чек. Отправка чека не означает подтверждение оплаты — его проверит администратор.`,
-        ].join('\n'),
-        {
-          inline_keyboard: [
-            ...(cardNumber === ''
-              ? []
-              : [[copyButton('📋 Скопировать номер карты', cardNumber)]]),
-            ...navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS).inline_keyboard,
-          ],
-        },
-      );
-    }
-    const wallet =
-      typeof details?.walletAddress === 'string' ? details.walletAddress : '';
-    return this.screen(
-      update,
-      [
-        '<b>₮ Оплата USDT</b>',
-        '',
-        `Сумма: <b>${invoice.amountUsdt?.toFixed(6) ?? '—'} USDT</b>`,
-        `Эквивалент: ${formatKgs(invoice.amountKgs)}`,
-        `Курс: ${invoice.exchangeRate?.toFixed(8) ?? '—'} KGS/USDT`,
-        'Сеть: <b>TRC20</b>',
-        `Кошелёк: <code>${escapeHtml(wallet)}</code>`,
-        '',
-        `Отправь хеш транзакции одним сообщением до ${invoice.expiresAt === null ? 'истечения счёта' : formatBishkekDate(invoice.expiresAt)}.`,
-      ].join('\n'),
-      {
-        inline_keyboard: [
-          ...(wallet === ''
-            ? []
-            : [[copyButton('📋 Скопировать кошелёк', wallet)]]),
-          ...navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS).inline_keyboard,
-        ],
-      },
-    );
-  }
-
-  private async submitPaymentReceipt(
-    update: ParsedBotUpdate,
-    user: User,
-    session: NonNullable<Awaited<ReturnType<BotService['getSession']>>>,
-  ): Promise<BotResponse> {
-    const invoice = await this.prisma.invoice.findFirst({
-      where: {
-        orderId: session.orderId ?? undefined,
-        order: { userId: user.id },
-        status: 'ISSUED',
-        paymentMethod: PaymentMethod.BANK_CARD,
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (
-      invoice === null ||
-      this.payments === undefined ||
-      this.telegramFiles === undefined ||
-      update.action.kind !== 'document'
-    ) {
-      return this.reply(
-        update,
-        (await this.prisma.invoice.count({
-          where: {
-            orderId: session.orderId ?? undefined,
-            status: 'ISSUED',
-            paymentMethod: PaymentMethod.USDT_TRC20,
-          },
-        })) > 0
-          ? 'Для USDT отправь хеш транзакции текстом.'
-          : BOT_MESSAGES.UNKNOWN,
-      );
-    }
-    if (!update.action.fileName.toLowerCase().endsWith('.pdf')) {
-      return this.reply(update, 'Чек принимается только в формате PDF.');
-    }
-    const stream = await this.telegramFiles.download(update.action.fileId);
-    await this.payments.submitBankReceipt(user, invoice.publicId, {
-      originalName: update.action.fileName,
-      declaredMimeType: update.action.mimeType,
-      declaredSize: update.action.fileSize,
-      stream,
-    });
-    await this.clearSession(user.id);
-    return this.screen(
-      update,
-      '<b>✅ Чек получен</b>\n\nОплата ожидает ручной проверки администратора. Мы сообщим результат отдельно. Повторно отправлять чек не нужно.',
-      navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS),
-    );
-  }
-
   private async handleDocument(
     update: ParsedBotUpdate,
     user: User,
@@ -10192,7 +10196,13 @@ export class BotService {
       session.orderId !== null &&
       update.action.kind === 'document'
     ) {
-      return this.submitPaymentReceipt(update, user, session);
+      return this.handlePaymentEvidenceFile(update, user, session);
+    }
+    if (session !== null && PAYMENT_CONFIG_STATES.has(session.state)) {
+      return this.reply(
+        update,
+        'Сейчас ожидается текстовое сообщение. Отправьте значение текстом или нажмите «Отмена».',
+      );
     }
     if (
       session?.state !== BotSessionState.AWAITING_DOCUMENT ||
@@ -10824,6 +10834,1792 @@ export class BotService {
       return null;
     }
     return date;
+  }
+
+  // ─── Client payment flow ────────────────────────────────────────────────
+
+  private hasAcceptedPaymentTerms(user: User): boolean {
+    return user.paymentTermsVersion === PAYMENT_TERMS_VERSION;
+  }
+
+  /** Read on every screen: an admin change is visible without a restart. */
+  private async availablePaymentMethods(): Promise<PaymentMethod[]> {
+    if (this.paymentConfigs === undefined) return [];
+    return this.paymentConfigs.getAvailableMethods();
+  }
+
+  private async paymentMethodResponse(
+    update: ParsedBotUpdate,
+    invoice: { amountKgs: Prisma.Decimal; publicId: string },
+    notice?: string,
+  ): Promise<BotResponse> {
+    const methods = await this.availablePaymentMethods();
+    const lines = ['<b>💳 Оплата заказа</b>', ''];
+    if (notice !== undefined) lines.push(`⚠️ ${notice}`, '');
+    lines.push(
+      `Сумма: <b>${formatKgs(invoice.amountKgs)}</b>`,
+      `Номер счёта: <code>${escapeHtml(invoice.publicId)}</code>`,
+      '',
+      methods.length === 0
+        ? BOT_MESSAGES.PAYMENT_NO_METHODS
+        : 'Выбери способ оплаты.',
+    );
+    const rows: BotInlineKeyboard['inline_keyboard'] = [];
+    if (methods.includes(PaymentMethod.BANK_CARD)) {
+      rows.push([
+        {
+          text: '💳 Банковская карта',
+          callback_data: BOT_CALLBACKS.ORDER_PAYMENT_BANK,
+        },
+      ]);
+    }
+    if (methods.includes(PaymentMethod.USDT_TRC20)) {
+      rows.push([
+        {
+          text: '₮ USDT TRC20',
+          callback_data: BOT_CALLBACKS.ORDER_PAYMENT_USDT,
+        },
+      ]);
+    }
+    if (methods.length === 0) {
+      rows.push([
+        { text: '📞 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT },
+      ]);
+    }
+    rows.push([
+      { text: '📜 Правила оплаты', callback_data: BOT_CALLBACKS.PAYMENT_RULES },
+    ]);
+    return this.screen(update, lines.join('\n'), navigationKeyboard(rows));
+  }
+
+  private async choosePaymentMethod(
+    update: ParsedBotUpdate,
+    user: User,
+    method: PaymentMethod,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_PAYMENT_METHOD ||
+      session.orderId === null ||
+      this.invoices === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const pendingInvoice = await this.prisma.invoice.findFirst({
+      where: {
+        orderId: session.orderId,
+        order: { userId: user.id },
+        status: { in: ['DRAFT', 'ISSUED'] },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (pendingInvoice === null) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    // An issued invoice keeps its snapshot: it stays payable even if the
+    // method was disabled afterwards. Only new issuances check availability.
+    const alreadyIssued =
+      pendingInvoice.status === 'ISSUED' &&
+      pendingInvoice.paymentMethod === method;
+    if (
+      !alreadyIssued &&
+      !(await this.availablePaymentMethods()).includes(method)
+    ) {
+      return {
+        ...(await this.paymentMethodResponse(
+          update,
+          pendingInvoice,
+          BOT_MESSAGES.PAYMENT_METHOD_UNAVAILABLE,
+        )),
+        callbackAnswer: BOT_MESSAGES.PAYMENT_METHOD_UNAVAILABLE,
+      };
+    }
+    if (!this.hasAcceptedPaymentTerms(user)) {
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_PAYMENT_METHOD,
+        session.orderId,
+        undefined,
+        {
+          ...this.orderFlowData(session.flowData),
+          pendingPaymentMethod: method,
+        },
+      );
+      return this.paymentTermsConsentScreen(update);
+    }
+    let invoice: Awaited<ReturnType<InvoicesService['issueInvoice']>>;
+    try {
+      invoice = await this.invoices.issueInvoice(
+        user,
+        pendingInvoice.publicId,
+        method,
+      );
+    } catch (error) {
+      // Disabled between the screen and the click: redraw, never silence.
+      if (error instanceof ServiceUnavailableException) {
+        return {
+          ...(await this.paymentMethodResponse(
+            update,
+            pendingInvoice,
+            BOT_MESSAGES.PAYMENT_METHOD_UNAVAILABLE,
+          )),
+          callbackAnswer: BOT_MESSAGES.PAYMENT_METHOD_UNAVAILABLE,
+        };
+      }
+      throw error;
+    }
+    const order = await this.prisma.order.findFirst({
+      where: { id: session.orderId, userId: user.id },
+      select: { publicId: true },
+    });
+    if (order === null) throw new ForbiddenException();
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_PAYMENT_EVIDENCE,
+      session.orderId,
+      undefined,
+      { ...this.orderFlowData(session.flowData), paymentStep: 'details' },
+    );
+    return this.paymentDetailsScreen(update, user, invoice, order.publicId);
+  }
+
+  private paymentDetailsScreen(
+    update: ParsedBotUpdate,
+    user: User,
+    invoice: {
+      amountKgs: Prisma.Decimal;
+      amountUsdt: Prisma.Decimal | null;
+      exchangeRate: Prisma.Decimal | null;
+      publicId: string;
+      expiresAt: Date | null;
+      paymentDetailsSnapshot: unknown;
+    },
+    orderPublicId: string,
+  ): BotResponse {
+    const details = readPaymentDetailsSnapshot(invoice.paymentDetailsSnapshot);
+    const deadline =
+      invoice.expiresAt === null
+        ? 'истечения счёта'
+        : formatBishkekDate(invoice.expiresAt);
+    const rows: BotInlineKeyboard['inline_keyboard'] = [];
+    if (this.hasAcceptedPaymentTerms(user)) {
+      rows.push([
+        {
+          text: '✅ Я оплатил',
+          callback_data: BOT_CALLBACKS.ORDER_PAYMENT_DONE,
+        },
+      ]);
+    }
+    if (details.method !== PaymentMethod.USDT_TRC20) {
+      const cardNumber = details.cardNumber ?? '';
+      if (cardNumber !== '') {
+        rows.push([copyButton('📋 Скопировать номер карты', cardNumber)]);
+      }
+      return this.screen(
+        update,
+        [
+          '<b>💳 Оплата по карте</b>',
+          '',
+          `Сумма: <b>${formatKgs(invoice.amountKgs)}</b>`,
+          ...paymentViews.clientDetailsBlock({
+            method: PaymentMethod.BANK_CARD,
+            cardNumber,
+            recipient: details.recipient,
+            bankName: details.bankName,
+            clientNote: details.clientNote,
+          }),
+          `Заказ: <code>${escapeHtml(orderPublicId)}</code>`,
+          `Счёт: <code>${escapeHtml(invoice.publicId)}</code>`,
+          '',
+          `В комментарии к переводу укажи сумму, номер заказа и Telegram username: ${user.username === null ? 'username не указан — используй номер заказа' : `@${escapeHtml(user.username)}`}.`,
+          '',
+          paymentViews.exactAmountWarning(invoice.amountKgs),
+          '',
+          `Оплати до ${deadline}, затем нажми «✅ Я оплатил» и отправь PDF-чек. Отправка чека не означает подтверждение оплаты — его проверит администратор.`,
+        ].join('\n'),
+        navigationKeyboard(rows, BOT_CALLBACKS.MY_ORDERS),
+      );
+    }
+    const wallet = details.walletAddress ?? '';
+    if (wallet !== '')
+      rows.push([copyButton('📋 Скопировать кошелёк', wallet)]);
+    if (invoice.amountUsdt !== null) {
+      rows.push([
+        copyButton('📋 Скопировать сумму', invoice.amountUsdt.toFixed(6)),
+      ]);
+    }
+    return this.screen(
+      update,
+      [
+        '<b>₮ Оплата USDT</b>',
+        '',
+        `Сумма: <b>${invoice.amountUsdt?.toFixed(6) ?? '—'} USDT</b> — переведите ровно эту сумму`,
+        `Эквивалент: ${formatKgs(invoice.amountKgs)}`,
+        `Курс: 1 USDT = ${invoice.exchangeRate === null ? '—' : paymentViews.formatRate(invoice.exchangeRate)} KGS`,
+        ...paymentViews.clientDetailsBlock({
+          method: PaymentMethod.USDT_TRC20,
+          walletAddress: wallet,
+          clientNote: details.clientNote,
+        }),
+        `Заказ: <code>${escapeHtml(orderPublicId)}</code>`,
+        '',
+        paymentViews.exactAmountWarning(invoice.amountKgs, invoice.amountUsdt),
+        '',
+        `Оплати до ${deadline}, затем нажми «✅ Я оплатил»: бот попросит хеш транзакции (TXID) и скриншот перевода.`,
+      ].join('\n'),
+      navigationKeyboard(rows, BOT_CALLBACKS.MY_ORDERS),
+    );
+  }
+
+  private paymentTermsConsentScreen(update: ParsedBotUpdate): BotResponse {
+    return this.screen(
+      update,
+      `${BOT_MESSAGES.PAYMENT_TERMS}\n\n${BOT_MESSAGES.PAYMENT_TERMS_CONSENT}`,
+      navigationKeyboard([
+        [
+          {
+            text: '✅ Понятно, согласен',
+            callback_data: BOT_CALLBACKS.ORDER_PAYMENT_TERMS_ACCEPT,
+          },
+        ],
+        [{ text: '📞 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT }],
+      ]),
+    );
+  }
+
+  private showPaymentRules(update: ParsedBotUpdate): BotResponse {
+    return this.screen(
+      update,
+      BOT_MESSAGES.PAYMENT_TERMS,
+      navigationKeyboard([], BOT_CALLBACKS.HELP),
+    );
+  }
+
+  private async acceptPaymentTerms(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const acceptedAt = new Date();
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: {
+        paymentTermsVersion: PAYMENT_TERMS_VERSION,
+        paymentTermsAcceptedAt: acceptedAt,
+      },
+    });
+    const accepted: User = {
+      ...user,
+      paymentTermsVersion: PAYMENT_TERMS_VERSION,
+      paymentTermsAcceptedAt: acceptedAt,
+    };
+    const session = await this.getSession(user.id);
+    const pending = this.record(session?.flowData)?.pendingPaymentMethod;
+    if (
+      session?.state === BotSessionState.AWAITING_PAYMENT_METHOD &&
+      (pending === PaymentMethod.BANK_CARD ||
+        pending === PaymentMethod.USDT_TRC20)
+    ) {
+      return this.choosePaymentMethod(update, accepted, pending);
+    }
+    if (
+      session?.state === BotSessionState.AWAITING_PAYMENT_EVIDENCE &&
+      session.orderId !== null
+    ) {
+      return this.resumePayment(update, accepted, session.orderId);
+    }
+    return this.screen(
+      update,
+      '<b>✅ Правила оплаты приняты</b>\n\nВернитесь к заказу, чтобы продолжить оплату.',
+      navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS),
+    );
+  }
+
+  private findIssuedInvoice(userId: string, orderId: string) {
+    return this.prisma.invoice.findFirst({
+      where: { orderId, order: { userId }, status: 'ISSUED' },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  /** «✅ Я оплатил»: asks for the evidence of the invoice method. */
+  private async startPaymentEvidence(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_PAYMENT_EVIDENCE ||
+      session.orderId === null
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    if (!this.hasAcceptedPaymentTerms(user)) {
+      return this.paymentTermsConsentScreen(update);
+    }
+    const invoice = await this.findIssuedInvoice(user.id, session.orderId);
+    if (invoice === null) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const usdt = invoice.paymentMethod === PaymentMethod.USDT_TRC20;
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_PAYMENT_EVIDENCE,
+      session.orderId,
+      undefined,
+      {
+        ...this.orderFlowData(session.flowData),
+        paymentStep: usdt ? 'txid' : 'receipt',
+      },
+    );
+    const back = navigationKeyboard([
+      [
+        {
+          text: '⬅️ К реквизитам',
+          callback_data: `order:pay:${session.orderId}`,
+        },
+      ],
+    ]);
+    return usdt
+      ? this.screen(
+          update,
+          '<b>🔗 Шаг 1 из 2 — хеш транзакции</b>\n\nОтправь хеш транзакции (TXID) одним сообщением: 64 символа 0–9 и a–f. Его можно скопировать в кошельке или на tronscan.org.\n\nПосле хеша бот попросит скриншот перевода — без обоих подтверждений платёж не принимается на проверку.',
+          back,
+        )
+      : this.screen(
+          update,
+          '<b>📄 Отправь PDF-чек</b>\n\nОтправь чек перевода документом в формате PDF. Чек проверит администратор и сверит сумму со счётом.',
+          back,
+        );
+  }
+
+  private async handlePaymentEvidenceText(
+    update: ParsedBotUpdate,
+    user: User,
+    session: NonNullable<Awaited<ReturnType<BotService['getSession']>>>,
+  ): Promise<BotResponse> {
+    if (update.action.kind !== 'text' || session.orderId === null) {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    const invoice = await this.findIssuedInvoice(user.id, session.orderId);
+    if (
+      invoice === null ||
+      this.payments === undefined ||
+      invoice.paymentMethod !== PaymentMethod.USDT_TRC20
+    ) {
+      return this.reply(update, 'Отправь PDF-чек документом.');
+    }
+    if (!this.hasAcceptedPaymentTerms(user)) {
+      return this.paymentTermsConsentScreen(update);
+    }
+    const flow = this.record(session.flowData);
+    if (flow?.paymentStep === 'screenshot') {
+      return this.reply(
+        update,
+        'Хеш уже получен. Теперь отправь скриншот перевода: фото или файл JPG, PNG, WebP.',
+      );
+    }
+    let transactionHash: string;
+    try {
+      transactionHash = await this.payments.assertTransactionHashAvailable(
+        update.action.text,
+      );
+    } catch (error) {
+      if (
+        error instanceof BadRequestException &&
+        error.message === TRANSACTION_HASH_INVALID
+      ) {
+        return this.reply(update, BOT_MESSAGES.PAYMENT_TXID_INVALID);
+      }
+      if (
+        error instanceof ConflictException &&
+        error.message === TRANSACTION_ALREADY_SUBMITTED
+      ) {
+        return this.reply(update, BOT_MESSAGES.PAYMENT_TRANSACTION_DUPLICATE);
+      }
+      throw error;
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_PAYMENT_EVIDENCE,
+      session.orderId,
+      undefined,
+      {
+        ...this.orderFlowData(session.flowData),
+        paymentStep: 'screenshot',
+        transactionHash,
+      },
+    );
+    return this.screen(
+      update,
+      `<b>🖼 Шаг 2 из 2 — скриншот перевода</b>\n\nХеш принят: <code>${escapeHtml(transactionHash)}</code>\n\nТеперь отправь скриншот перевода из кошелька: фото или файл JPG, PNG, WebP.`,
+      navigationKeyboard([
+        [
+          {
+            text: '⬅️ К реквизитам',
+            callback_data: `order:pay:${session.orderId}`,
+          },
+        ],
+      ]),
+    );
+  }
+
+  /** PDF receipt (card) or transfer screenshot (USDT, after the TXID). */
+  private async handlePaymentEvidenceFile(
+    update: ParsedBotUpdate,
+    user: User,
+    session: NonNullable<Awaited<ReturnType<BotService['getSession']>>>,
+  ): Promise<BotResponse> {
+    if (session.orderId === null) {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    const invoice = await this.findIssuedInvoice(user.id, session.orderId);
+    if (
+      invoice === null ||
+      this.payments === undefined ||
+      this.telegramFiles === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    if (!this.hasAcceptedPaymentTerms(user)) {
+      return this.paymentTermsConsentScreen(update);
+    }
+    if (invoice.paymentMethod !== PaymentMethod.USDT_TRC20) {
+      if (
+        update.action.kind !== 'document' ||
+        !update.action.fileName.toLowerCase().endsWith('.pdf')
+      ) {
+        return this.reply(update, 'Чек принимается только в формате PDF.');
+      }
+      const stream = await this.telegramFiles.download(update.action.fileId);
+      await this.payments.submitBankReceipt(user, invoice.publicId, {
+        originalName: update.action.fileName,
+        declaredMimeType: update.action.mimeType,
+        declaredSize: update.action.fileSize,
+        stream,
+      });
+      await this.clearSession(user.id);
+      return this.screen(
+        update,
+        '<b>✅ Чек получен</b>\n\nОплата ожидает ручной проверки администратора. Мы сообщим результат отдельно. Повторно отправлять чек не нужно.',
+        navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS),
+      );
+    }
+    const flow = this.record(session.flowData);
+    if (
+      flow?.paymentStep !== 'screenshot' ||
+      typeof flow.transactionHash !== 'string'
+    ) {
+      return this.reply(
+        update,
+        'Сначала отправь хеш транзакции (TXID) текстом, затем скриншот перевода.',
+      );
+    }
+    let file: {
+      fileId: string;
+      originalName: string;
+      mimeType: string;
+      size: number;
+    };
+    if (update.action.kind === 'photo') {
+      file = {
+        fileId: update.action.fileId,
+        originalName: 'screenshot.jpg',
+        mimeType: 'image/jpeg',
+        size: update.action.fileSize,
+      };
+    } else if (
+      update.action.kind === 'document' &&
+      /^image\/(jpeg|png|webp)$/u.test(update.action.mimeType)
+    ) {
+      file = {
+        fileId: update.action.fileId,
+        originalName: update.action.fileName,
+        mimeType: update.action.mimeType,
+        size: update.action.fileSize,
+      };
+    } else {
+      return this.reply(
+        update,
+        'Скриншот принимается как фото или файл JPG, PNG, WebP.',
+      );
+    }
+    const stream = await this.telegramFiles.download(file.fileId);
+    try {
+      await this.payments.submitUsdtPayment(
+        user,
+        invoice.publicId,
+        flow.transactionHash,
+        {
+          originalName: file.originalName,
+          declaredMimeType: file.mimeType,
+          declaredSize: file.size,
+          stream,
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof ConflictException &&
+        error.message === TRANSACTION_ALREADY_SUBMITTED
+      ) {
+        await this.setSession(
+          user.id,
+          BotSessionState.AWAITING_PAYMENT_EVIDENCE,
+          session.orderId,
+          undefined,
+          { ...this.orderFlowData(session.flowData), paymentStep: 'txid' },
+        );
+        return this.reply(update, BOT_MESSAGES.PAYMENT_TRANSACTION_DUPLICATE);
+      }
+      if (error instanceof BadRequestException) {
+        return this.reply(
+          update,
+          'Файл не похож на изображение JPG, PNG или WebP допустимого размера. Отправь скриншот ещё раз.',
+        );
+      }
+      throw error;
+    }
+    await this.clearSession(user.id);
+    return this.screen(
+      update,
+      '<b>✅ Оплата отправлена на проверку</b>\n\nХеш транзакции и скриншот получены. Администратор сверит перевод вручную, мы сообщим результат отдельно.',
+      navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS),
+    );
+  }
+
+  /** «💳 Новый счёт» after a rejection: replaces the issued invoice. */
+  private async reissueAfterRejection(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    const issued = await this.findIssuedInvoice(user.id, orderId);
+    if (issued !== null && this.invoices !== undefined) {
+      try {
+        await this.invoices.createReplacementDraft(user, issued.publicId);
+      } catch (error) {
+        if (!(error instanceof ConflictException)) throw error;
+      }
+    }
+    const response = await this.resumePayment(update, user, orderId);
+    return { ...response, presentation: 'new-screen' };
+  }
+
+  // ─── Admin: payment method settings ─────────────────────────────────────
+
+  private async setPaymentConfigSession(
+    userId: string,
+    state: BotSessionState,
+    flowData: Record<string, unknown>,
+  ): Promise<void> {
+    await this.prisma.botSession.upsert({
+      where: { userId },
+      create: {
+        userId,
+        state,
+        flowData: flowData as Prisma.InputJsonValue,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      },
+      update: {
+        state,
+        orderId: null,
+        returnState: null,
+        flowData: flowData as Prisma.InputJsonValue,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        version: { increment: 1 },
+      },
+    });
+  }
+
+  /** Drops unconfirmed values from the session (confirm / cancel / expiry). */
+  private async clearPaymentConfigFlow(userId: string): Promise<void> {
+    const session = await this.getSession(userId);
+    if (session !== null && PAYMENT_CONFIG_STATES.has(session.state)) {
+      await this.clearFlow(userId);
+    }
+  }
+
+  private paymentInputDeadline(): string {
+    return new Date(Date.now() + PAYMENT_CONFIG_INPUT_TTL_MS).toISOString();
+  }
+
+  private paymentFlowExpired(flow: Record<string, unknown> | null): boolean {
+    if (typeof flow?.expiresAt !== 'string') return true;
+    const deadline = Date.parse(flow.expiresAt);
+    return !Number.isFinite(deadline) || deadline <= Date.now();
+  }
+
+  private async handlePaymentConfigCallback(
+    update: ParsedBotUpdate,
+    user: User,
+    callback: string,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.paymentConfigs === undefined ||
+      this.exchangeRates === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    if (update.chatType !== undefined && update.chatType !== 'private') {
+      return this.acknowledge(update, BOT_MESSAGES.PRIVATE_CHAT_ONLY);
+    }
+    const input = PAYMENT_INPUT_CALLBACKS[callback];
+    if (input !== undefined) {
+      return this.startPaymentConfigInput(
+        update,
+        user,
+        input.field,
+        input.method,
+      );
+    }
+    switch (callback) {
+      case BOT_CALLBACKS.ADMIN_PAYCFG:
+        await this.clearPaymentConfigFlow(user.id);
+        return this.showPaymentConfigOverview(update);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_CARD:
+        await this.clearPaymentConfigFlow(user.id);
+        return this.showPaymentMethodConfig(update, PaymentMethod.BANK_CARD);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_USDT:
+        await this.clearPaymentConfigFlow(user.id);
+        return this.showPaymentMethodConfig(update, PaymentMethod.USDT_TRC20);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_CARD_TOGGLE:
+        return this.togglePaymentMethod(update, user, PaymentMethod.BANK_CARD);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_USDT_TOGGLE:
+        return this.togglePaymentMethod(update, user, PaymentMethod.USDT_TRC20);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_CONFIRM:
+        return this.confirmPaymentConfigChange(update, user);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_CANCEL:
+        return this.cancelPaymentConfigChange(update, user);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_RETRY:
+        return this.retryPaymentConfigInput(update, user);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_CLEAR:
+        return this.clearOptionalPaymentField(update, user);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_HISTORY:
+        await this.clearPaymentConfigFlow(user.id);
+        return this.showPaymentConfigHistory(update);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_RATE:
+        return this.startRateInput(update, user);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_RATE_SKIP_NOTE:
+        return this.skipRateNote(update, user);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_RATE_KEEP:
+        return this.startRateKeep(update, user);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_RATE_REVOKE:
+        return this.startRateRevoke(update, user);
+      case BOT_CALLBACKS.ADMIN_PAYCFG_RATE_HISTORY:
+        await this.clearPaymentConfigFlow(user.id);
+        return this.showRateHistory(update);
+      default:
+        return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+  }
+
+  private async showPaymentConfigOverview(
+    update: ParsedBotUpdate,
+    notice?: string,
+  ): Promise<BotResponse> {
+    const configs = this.paymentConfigs!;
+    const now = new Date();
+    const [card, usdt, rate, available] = await Promise.all([
+      configs.getActive(PaymentMethod.BANK_CARD),
+      configs.getActive(PaymentMethod.USDT_TRC20),
+      this.exchangeRates!.getEffective(now),
+      configs.getAvailableMethods(now),
+    ]);
+    const text = paymentViews.overviewText({
+      card,
+      usdt,
+      rate,
+      available,
+      bankFlowAllowed: configs.isBankFlowTechnicallyAllowed(),
+    });
+    return this.screen(
+      update,
+      notice === undefined ? text : `${notice}\n\n${text}`,
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '💳 Карта',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CARD,
+            },
+            {
+              text: '₮ USDT TRC20',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_USDT,
+            },
+          ],
+          [
+            {
+              text: '🕘 История',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_HISTORY,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
+    );
+  }
+
+  private async showPaymentMethodConfig(
+    update: ParsedBotUpdate,
+    method: PaymentMethod,
+    notice?: string,
+  ): Promise<BotResponse> {
+    const configs = this.paymentConfigs!;
+    const now = new Date();
+    const [config, available] = await Promise.all([
+      configs.getActive(method),
+      configs.getAvailableMethods(now),
+    ]);
+    const visible = available.includes(method);
+    const toggle = {
+      text: config?.enabled === true ? '⏸ Выключить' : '▶️ Включить',
+      callback_data:
+        method === PaymentMethod.BANK_CARD
+          ? BOT_CALLBACKS.ADMIN_PAYCFG_CARD_TOGGLE
+          : BOT_CALLBACKS.ADMIN_PAYCFG_USDT_TOGGLE,
+    };
+    if (method === PaymentMethod.BANK_CARD) {
+      return this.screen(
+        update,
+        paymentViews.cardScreenText(config, visible, notice),
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '✏️ Номер карты',
+                callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CARD_NUMBER,
+              },
+            ],
+            [
+              {
+                text: '👤 Получатель',
+                callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CARD_RECIPIENT,
+              },
+              {
+                text: '🏦 Банк',
+                callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CARD_BANK,
+              },
+            ],
+            [
+              {
+                text: '💬 Подсказка клиенту',
+                callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_NOTE_CARD,
+              },
+            ],
+            [toggle],
+          ],
+          BOT_CALLBACKS.ADMIN_PAYCFG,
+        ),
+      );
+    }
+    const rate = await this.exchangeRates!.getEffective(now);
+    return this.screen(
+      update,
+      paymentViews.usdtScreenText(config, rate, visible, now, notice),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '✏️ Адрес TRC20',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_USDT_WALLET,
+            },
+          ],
+          [
+            {
+              text: '💬 Подсказка клиенту',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_NOTE_USDT,
+            },
+          ],
+          [toggle],
+          [
+            {
+              text: '💱 Ввести курс',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_RATE,
+            },
+            ...(rate === null
+              ? []
+              : [
+                  {
+                    text: '⛔ Отозвать курс',
+                    callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_RATE_REVOKE,
+                  },
+                ]),
+          ],
+          [
+            {
+              text: '🕘 История курсов',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_RATE_HISTORY,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_PAYCFG,
+      ),
+    );
+  }
+
+  private async startPaymentConfigInput(
+    update: ParsedBotUpdate,
+    user: User,
+    field: PaymentInputField,
+    method: PaymentMethod,
+  ): Promise<BotResponse> {
+    const current = await this.paymentConfigs!.getActive(method);
+    await this.setPaymentConfigSession(user.id, PAYMENT_INPUT_STATES[field], {
+      kind: 'input',
+      field,
+      method,
+      expectedVersion: current?.version ?? 0,
+      expiresAt: this.paymentInputDeadline(),
+    });
+    return this.paymentConfigInputScreen(update, field, method, current);
+  }
+
+  private paymentConfigInputScreen(
+    update: ParsedBotUpdate,
+    field: PaymentInputField,
+    method: PaymentMethod,
+    current: PaymentMethodConfig | null,
+    error?: string,
+  ): BotResponse {
+    const prompt = PAYMENT_INPUT_PROMPTS[field];
+    const optional =
+      field === 'cardRecipient' ||
+      field === 'cardBankName' ||
+      field === 'clientNote';
+    const currentValue = current?.[field] ?? null;
+    const rows: BotInlineKeyboard['inline_keyboard'] = [];
+    if (optional && currentValue !== null) {
+      rows.push([
+        { text: '🗑 Очистить', callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CLEAR },
+      ]);
+    }
+    rows.push([
+      { text: 'Отмена', callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CANCEL },
+    ]);
+    return this.screen(
+      update,
+      [
+        `<b>${paymentViews.METHOD_LABELS[method]} · ${prompt.title}</b>`,
+        '',
+        ...(error === undefined ? [] : [`❌ ${escapeHtml(error)}`, '']),
+        prompt.text,
+        '',
+        'Ожидание ввода — 10 минут.',
+      ].join('\n'),
+      { inline_keyboard: rows },
+    );
+  }
+
+  private async handlePaymentConfigText(
+    update: ParsedBotUpdate,
+    user: User,
+    session: NonNullable<Awaited<ReturnType<BotService['getSession']>>>,
+  ): Promise<BotResponse> {
+    if (
+      update.action.kind !== 'text' ||
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.paymentConfigs === undefined ||
+      this.exchangeRates === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    if (update.chatType !== undefined && update.chatType !== 'private') {
+      return this.reply(update, BOT_MESSAGES.PRIVATE_CHAT_ONLY);
+    }
+    const flow = this.record(session.flowData);
+    const sensitive =
+      session.state === BotSessionState.ADMIN_AWAITING_PAYMENT_CARD_NUMBER ||
+      session.state === BotSessionState.ADMIN_AWAITING_PAYMENT_USDT_WALLET;
+    if (this.paymentFlowExpired(flow)) {
+      // A late message is never treated as a new card number or wallet.
+      await this.clearFlow(user.id);
+      return {
+        ...this.reply(update, BOT_MESSAGES.ADMIN_INPUT_EXPIRED),
+        ...(sensitive ? { deleteSourceMessage: true } : {}),
+      };
+    }
+    if (session.state === BotSessionState.ADMIN_PAYMENT_CONFIG_CONFIRMATION) {
+      return this.reply(
+        update,
+        'Подтвердите или отмените изменение кнопками на экране.',
+      );
+    }
+    if (session.state === BotSessionState.ADMIN_AWAITING_USDT_RATE) {
+      return this.handleRateText(update, user);
+    }
+    if (session.state === BotSessionState.ADMIN_AWAITING_USDT_RATE_NOTE) {
+      return this.handleRateNoteText(update, user, flow!);
+    }
+    const field = flow?.field as PaymentInputField | undefined;
+    const method = flow?.method as PaymentMethod | undefined;
+    const expectedVersion = flow?.expectedVersion;
+    if (
+      field === undefined ||
+      !(field in PAYMENT_INPUT_STATES) ||
+      (method !== PaymentMethod.BANK_CARD &&
+        method !== PaymentMethod.USDT_TRC20) ||
+      typeof expectedVersion !== 'number'
+    ) {
+      await this.clearFlow(user.id);
+      return this.reply(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const current = await this.paymentConfigs.getActive(method);
+    const text = update.action.text;
+    let value: string;
+    if (field === 'cardNumber') {
+      const result = validateCardNumber(text);
+      if (!result.ok) {
+        return {
+          ...this.paymentConfigInputScreen(
+            update,
+            field,
+            method,
+            current,
+            CARD_NUMBER_ERROR_MESSAGES[result.error],
+          ),
+          deleteSourceMessage: true,
+        };
+      }
+      value = result.value;
+    } else if (field === 'walletAddress') {
+      const result = validateTrc20Address(text);
+      if (!result.ok) {
+        return {
+          ...this.paymentConfigInputScreen(
+            update,
+            field,
+            method,
+            current,
+            TRC20_ADDRESS_ERROR_MESSAGES[result.error],
+          ),
+          deleteSourceMessage: true,
+        };
+      }
+      value = result.value;
+    } else {
+      const limit =
+        field === 'clientNote' ? CLIENT_NOTE_MAX_LENGTH : CARD_TEXT_MAX_LENGTH;
+      const result = normalizeFreeText(text, limit, field === 'clientNote');
+      if (!result.ok) {
+        return this.paymentConfigInputScreen(
+          update,
+          field,
+          method,
+          current,
+          result.error === 'TEXT_EMPTY'
+            ? 'Значение не может быть пустым'
+            : `Не больше ${limit} символов`,
+        );
+      }
+      value = result.value;
+    }
+    if (current !== null && current[field] === value) {
+      await this.clearFlow(user.id);
+      return {
+        ...(await this.showPaymentMethodConfig(
+          update,
+          method,
+          field === 'walletAddress'
+            ? 'ℹ️ Адрес не изменился — новая версия не создана.'
+            : field === 'cardNumber'
+              ? 'ℹ️ Номер не изменился — новая версия не создана.'
+              : 'ℹ️ Значение не изменилось — новая версия не создана.',
+        )),
+        ...(sensitive ? { deleteSourceMessage: true } : {}),
+      };
+    }
+    const response = await this.paymentConfigConfirmation(
+      update,
+      user,
+      method,
+      field,
+      { [field]: value },
+      expectedVersion,
+      current,
+    );
+    // The message with the full number / address is removed from the chat.
+    return sensitive ? { ...response, deleteSourceMessage: true } : response;
+  }
+
+  private async paymentConfigConfirmation(
+    update: ParsedBotUpdate,
+    user: User,
+    method: PaymentMethod,
+    field: PaymentInputField,
+    patch: PaymentMethodConfigPatch,
+    expectedVersion: number,
+    current: PaymentMethodConfig | null,
+  ): Promise<BotResponse> {
+    await this.setPaymentConfigSession(
+      user.id,
+      BotSessionState.ADMIN_PAYMENT_CONFIG_CONFIRMATION,
+      {
+        kind: 'config',
+        field,
+        method,
+        patch,
+        expectedVersion,
+        expiresAt: this.paymentInputDeadline(),
+      },
+    );
+    const issued = await this.paymentConfigs!.countIssuedInvoices(method);
+    const next = {
+      ...(current ?? {}),
+      ...patch,
+    } as Partial<PaymentMethodConfig>;
+    const newValue = patch[field as keyof PaymentMethodConfigPatch];
+    let before: string;
+    let after: string;
+    let title: string;
+    if (field === 'cardNumber') {
+      title = 'Проверьте новый номер карты';
+      before = maskCardNumberLong(current?.cardNumber);
+      after = formatCardNumber(String(newValue));
+    } else if (field === 'walletAddress') {
+      title = 'Проверьте новый адрес TRC20';
+      before = current?.walletAddress
+        ? `<code>${escapeHtml(current.walletAddress)}</code>`
+        : '—';
+      after = `\n${paymentViews.walletWithHighlight(String(newValue))}`;
+    } else {
+      title = `Проверьте: ${PAYMENT_INPUT_PROMPTS[field].title.toLowerCase()}`;
+      const old = current?.[field] ?? null;
+      before = old === null ? '—' : escapeHtml(old);
+      after = newValue === null ? '— (очищено)' : escapeHtml(String(newValue));
+    }
+    const preview = paymentViews.clientDetailsBlock({
+      method,
+      cardNumber: next.cardNumber ?? null,
+      recipient: next.cardRecipient ?? null,
+      bankName: next.cardBankName ?? null,
+      walletAddress: next.walletAddress ?? null,
+      clientNote: next.clientNote ?? null,
+    });
+    const hasDetails =
+      method === PaymentMethod.BANK_CARD
+        ? Boolean(next.cardNumber)
+        : Boolean(next.walletAddress);
+    return this.screen(
+      update,
+      [
+        `<b>${title}</b>`,
+        '',
+        `Было: ${before}`,
+        `Станет: ${after}`,
+        ...(hasDetails ? ['', 'Так клиент увидит реквизиты:', ...preview] : []),
+        '',
+        ...(current?.enabled === true
+          ? []
+          : [
+              '⚠️ Способ сейчас выключен — клиенты увидят реквизиты после включения.',
+              '',
+            ]),
+        'Новые счета будут выставляться с этими реквизитами.',
+        `Уже выставленные счета (${issued} шт.) останутся со старыми.`,
+      ].join('\n'),
+      {
+        inline_keyboard: [
+          [
+            {
+              text: '✅ Сохранить',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CONFIRM,
+            },
+          ],
+          [
+            {
+              text: '✏️ Ввести заново',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_RETRY,
+            },
+          ],
+          [
+            {
+              text: 'Отмена',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CANCEL,
+            },
+          ],
+        ],
+      },
+    );
+  }
+
+  private async clearOptionalPaymentField(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    const flow = this.record(session?.flowData);
+    const field = flow?.field as PaymentInputField | undefined;
+    const method = flow?.method as PaymentMethod | undefined;
+    if (
+      session === null ||
+      !PAYMENT_CONFIG_STATES.has(session.state) ||
+      flow?.kind !== 'input' ||
+      (field !== 'cardRecipient' &&
+        field !== 'cardBankName' &&
+        field !== 'clientNote') ||
+      (method !== PaymentMethod.BANK_CARD &&
+        method !== PaymentMethod.USDT_TRC20) ||
+      typeof flow.expectedVersion !== 'number'
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    if (this.paymentFlowExpired(flow)) {
+      await this.clearFlow(user.id);
+      return this.reply(update, BOT_MESSAGES.ADMIN_INPUT_EXPIRED);
+    }
+    const current = await this.paymentConfigs!.getActive(method);
+    if (current?.[field] === null || current === null) {
+      await this.clearFlow(user.id);
+      return this.showPaymentMethodConfig(
+        update,
+        method,
+        'ℹ️ Поле уже пустое.',
+      );
+    }
+    return this.paymentConfigConfirmation(
+      update,
+      user,
+      method,
+      field,
+      { [field]: null },
+      flow.expectedVersion,
+      current,
+    );
+  }
+
+  private async togglePaymentMethod(
+    update: ParsedBotUpdate,
+    user: User,
+    method: PaymentMethod,
+  ): Promise<BotResponse> {
+    const configs = this.paymentConfigs!;
+    await this.clearPaymentConfigFlow(user.id);
+    const current = await configs.getActive(method);
+    if (current?.enabled === true) {
+      const [issued, available] = await Promise.all([
+        configs.countIssuedInvoices(method),
+        configs.getAvailableMethods(),
+      ]);
+      const lastAvailable = available.length === 1 && available[0] === method;
+      await this.setPaymentConfigSession(
+        user.id,
+        BotSessionState.ADMIN_PAYMENT_CONFIG_CONFIRMATION,
+        {
+          kind: 'config',
+          field: 'enabled',
+          method,
+          patch: { enabled: false },
+          expectedVersion: current.version,
+          expiresAt: this.paymentInputDeadline(),
+        },
+      );
+      return this.screen(
+        update,
+        [
+          `<b>Выключить: ${paymentViews.METHOD_SHORT_LABELS[method]}?</b>`,
+          '',
+          `Клиенты не смогут выбрать этот способ. Уже выставленные счета (${issued}) остаются действительными до истечения. Выключить?`,
+          ...(lastAvailable
+            ? ['', '⚠️ После этого клиенты не смогут оплатить ни один заказ']
+            : []),
+        ].join('\n'),
+        {
+          inline_keyboard: [
+            [
+              {
+                text: '⏸ Выключить',
+                callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CONFIRM,
+              },
+            ],
+            [
+              {
+                text: 'Отмена',
+                callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CANCEL,
+              },
+            ],
+          ],
+        },
+      );
+    }
+    if (current === null || !hasRequiredDetails(current)) {
+      const message =
+        method === PaymentMethod.BANK_CARD
+          ? 'Сначала укажите номер карты'
+          : 'Сначала укажите адрес кошелька TRC20';
+      return {
+        ...(await this.showPaymentMethodConfig(
+          update,
+          method,
+          `⚠️ ${message}`,
+        )),
+        callbackAnswer: message,
+      };
+    }
+    const saved = await this.applyPaymentConfigUpdate(
+      update,
+      user,
+      method,
+      { enabled: true },
+      current.version,
+    );
+    if ('response' in saved) return saved.response;
+    const rateMissing =
+      method === PaymentMethod.USDT_TRC20 &&
+      (await this.exchangeRates!.getEffective()) === null;
+    return this.showPaymentMethodConfig(
+      update,
+      method,
+      `✅ Способ включён, версия ${saved.version}.${rateMissing ? '\n⚠️ Клиенты увидят USDT после ввода курса.' : ''}`,
+    );
+  }
+
+  /** Runs `update()` and maps conflicts / validation to a visible screen. */
+  private async applyPaymentConfigUpdate(
+    update: ParsedBotUpdate,
+    user: User,
+    method: PaymentMethod,
+    patch: PaymentMethodConfigPatch,
+    expectedVersion: number,
+  ): Promise<
+    { version: number; changed: boolean } | { response: BotResponse }
+  > {
+    try {
+      const result = await this.paymentConfigs!.update(
+        user,
+        method,
+        patch,
+        expectedVersion,
+      );
+      return { version: result.config.version, changed: result.changed };
+    } catch (error) {
+      if (
+        error instanceof ConflictException &&
+        error.message === 'PAYMENT_CONFIG_CHANGED'
+      ) {
+        await this.clearPaymentConfigFlow(user.id);
+        return {
+          response: {
+            ...(await this.showPaymentMethodConfig(
+              update,
+              method,
+              `⚠️ ${BOT_MESSAGES.PAYMENT_CONFIG_CHANGED}`,
+            )),
+            callbackAnswer: BOT_MESSAGES.PAYMENT_CONFIG_CHANGED,
+          },
+        };
+      }
+      if (error instanceof BadRequestException) {
+        await this.clearPaymentConfigFlow(user.id);
+        return {
+          response: await this.showPaymentMethodConfig(
+            update,
+            method,
+            `⚠️ ${error.message}`,
+          ),
+        };
+      }
+      throw error;
+    }
+  }
+
+  private async confirmPaymentConfigChange(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    const flow = this.record(session?.flowData);
+    if (
+      session?.state !== BotSessionState.ADMIN_PAYMENT_CONFIG_CONFIRMATION ||
+      flow === null
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    if (this.paymentFlowExpired(flow)) {
+      await this.clearFlow(user.id);
+      return this.reply(update, BOT_MESSAGES.ADMIN_INPUT_EXPIRED);
+    }
+    const rates = this.exchangeRates!;
+    if (flow.kind === 'config') {
+      const method = flow.method as PaymentMethod;
+      const patch = this.record(flow.patch) as PaymentMethodConfigPatch | null;
+      if (
+        (method !== PaymentMethod.BANK_CARD &&
+          method !== PaymentMethod.USDT_TRC20) ||
+        patch === null ||
+        typeof flow.expectedVersion !== 'number'
+      ) {
+        await this.clearFlow(user.id);
+        return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+      }
+      const saved = await this.applyPaymentConfigUpdate(
+        update,
+        user,
+        method,
+        patch,
+        flow.expectedVersion,
+      );
+      if ('response' in saved) return saved.response;
+      await this.clearFlow(user.id);
+      return this.showPaymentMethodConfig(
+        update,
+        method,
+        saved.changed
+          ? `✅ Сохранено, версия ${saved.version}`
+          : 'ℹ️ Изменений нет — новая версия не создана.',
+      );
+    }
+    try {
+      if (flow.kind === 'rate' && typeof flow.rate === 'string') {
+        const created = await rates.setRate(
+          user,
+          flow.rate,
+          typeof flow.note === 'string' ? flow.note : null,
+        );
+        await this.clearFlow(user.id);
+        return this.showPaymentMethodConfig(
+          update,
+          PaymentMethod.USDT_TRC20,
+          `✅ Курс сохранён: 1 USDT = ${paymentViews.formatRate(created.rate)} KGS до ${formatBishkekDate(created.validUntil)}`,
+        );
+      }
+      if (flow.kind === 'rate-keep' && typeof flow.rateId === 'string') {
+        const created = await rates.keepCurrent(user, flow.rateId);
+        await this.clearFlow(user.id);
+        return this.showPaymentMethodConfig(
+          update,
+          PaymentMethod.USDT_TRC20,
+          `✅ Курс ${paymentViews.formatRate(created.rate)} KGS оставлен до ${formatBishkekDate(created.validUntil)}`,
+        );
+      }
+      if (flow.kind === 'rate-revoke' && typeof flow.rateId === 'string') {
+        await rates.revoke(user, flow.rateId);
+        await this.clearFlow(user.id);
+        return this.showPaymentMethodConfig(
+          update,
+          PaymentMethod.USDT_TRC20,
+          '⛔ Курс отозван — клиенты больше не видят USDT. Уже выставленные счета сохраняют свой курс.',
+        );
+      }
+    } catch (error) {
+      if (
+        error instanceof ConflictException &&
+        error.message === 'EXCHANGE_RATE_CHANGED'
+      ) {
+        await this.clearFlow(user.id);
+        return this.showPaymentMethodConfig(
+          update,
+          PaymentMethod.USDT_TRC20,
+          '⚠️ Курс уже изменился — проверьте актуальное значение.',
+        );
+      }
+      throw error;
+    }
+    await this.clearFlow(user.id);
+    return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+  }
+
+  private async cancelPaymentConfigChange(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    const flow = this.record(session?.flowData);
+    await this.clearPaymentConfigFlow(user.id);
+    const method =
+      flow?.method === PaymentMethod.BANK_CARD ||
+      flow?.method === PaymentMethod.USDT_TRC20
+        ? flow.method
+        : typeof flow?.kind === 'string' && flow.kind.startsWith('rate')
+          ? PaymentMethod.USDT_TRC20
+          : null;
+    return method === null
+      ? this.showPaymentConfigOverview(update, 'Изменение отменено.')
+      : this.showPaymentMethodConfig(update, method, 'Изменение отменено.');
+  }
+
+  private async retryPaymentConfigInput(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    const flow = this.record(session?.flowData);
+    if (
+      session?.state !== BotSessionState.ADMIN_PAYMENT_CONFIG_CONFIRMATION ||
+      flow === null
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    if (flow.kind === 'rate') return this.startRateInput(update, user);
+    const field = flow.field as PaymentInputField;
+    const method = flow.method as PaymentMethod;
+    if (
+      !(field in PAYMENT_INPUT_STATES) ||
+      (method !== PaymentMethod.BANK_CARD &&
+        method !== PaymentMethod.USDT_TRC20)
+    ) {
+      await this.clearFlow(user.id);
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    return this.startPaymentConfigInput(update, user, field, method);
+  }
+
+  private async showPaymentConfigHistory(
+    update: ParsedBotUpdate,
+  ): Promise<BotResponse> {
+    const configs = this.paymentConfigs!;
+    const rows = await configs.history(10);
+    const previous = await Promise.all(
+      rows.map((row) =>
+        row.version <= 1 ? Promise.resolve(null) : configs.previousVersion(row),
+      ),
+    );
+    return this.screen(
+      update,
+      paymentViews.historyText(
+        rows.map((config, index) => ({
+          config,
+          previous: previous[index] ?? null,
+        })),
+      ),
+      navigationKeyboard([], BOT_CALLBACKS.ADMIN_PAYCFG),
+    );
+  }
+
+  private async showRateHistory(update: ParsedBotUpdate): Promise<BotResponse> {
+    const rates = await this.exchangeRates!.history(14);
+    return this.screen(
+      update,
+      paymentViews.rateHistoryText(rates, new Date()),
+      navigationKeyboard([], BOT_CALLBACKS.ADMIN_PAYCFG_USDT),
+    );
+  }
+
+  private async startRateInput(
+    update: ParsedBotUpdate,
+    user: User,
+    error?: string,
+  ): Promise<BotResponse> {
+    await this.setPaymentConfigSession(
+      user.id,
+      BotSessionState.ADMIN_AWAITING_USDT_RATE,
+      { kind: 'rate-input', expiresAt: this.paymentInputDeadline() },
+    );
+    const now = new Date();
+    const current = await this.exchangeRates!.getEffective(now);
+    return this.screen(
+      update,
+      [
+        '<b>💱 Курс USDT</b>',
+        '',
+        ...(error === undefined ? [] : [`❌ ${escapeHtml(error)}`, '']),
+        'Отправьте курс: сколько сомов за 1 USDT, например <code>89.5</code>',
+        '',
+        ...paymentViews.rateBlock(current, now),
+        '',
+        `Новый курс будет действовать до ${formatBishkekDate(manualRateValidUntil(now))}.`,
+      ].join('\n'),
+      {
+        inline_keyboard: [
+          [
+            {
+              text: 'Отмена',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CANCEL,
+            },
+          ],
+        ],
+      },
+    );
+  }
+
+  private async handleRateText(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (update.action.kind !== 'text') {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    const parsed = parseManualRate(update.action.text);
+    if (!parsed.ok) {
+      return this.startRateInput(
+        update,
+        user,
+        MANUAL_RATE_ERROR_MESSAGES[parsed.error],
+      );
+    }
+    await this.setPaymentConfigSession(
+      user.id,
+      BotSessionState.ADMIN_AWAITING_USDT_RATE_NOTE,
+      {
+        kind: 'rate-note',
+        rate: parsed.value,
+        expiresAt: this.paymentInputDeadline(),
+      },
+    );
+    return this.screen(
+      update,
+      `<b>💱 Курс ${paymentViews.formatRate(parsed.value)} KGS принят</b>\n\nДобавьте комментарий (до ${MANUAL_RATE_NOTE_MAX_LENGTH} символов), например «по мерчантам A, B», или нажмите «Пропустить».`,
+      {
+        inline_keyboard: [
+          [
+            {
+              text: 'Пропустить',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_RATE_SKIP_NOTE,
+            },
+          ],
+          [
+            {
+              text: 'Отмена',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CANCEL,
+            },
+          ],
+        ],
+      },
+    );
+  }
+
+  private async handleRateNoteText(
+    update: ParsedBotUpdate,
+    user: User,
+    flow: Record<string, unknown>,
+  ): Promise<BotResponse> {
+    if (update.action.kind !== 'text' || typeof flow.rate !== 'string') {
+      await this.clearFlow(user.id);
+      return this.reply(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const note = normalizeFreeText(
+      update.action.text,
+      MANUAL_RATE_NOTE_MAX_LENGTH,
+    );
+    if (!note.ok) {
+      return this.reply(
+        update,
+        `Комментарий — до ${MANUAL_RATE_NOTE_MAX_LENGTH} символов. Отправьте короче или нажмите «Пропустить».`,
+      );
+    }
+    return this.rateConfirmation(update, user, flow.rate, note.value);
+  }
+
+  private async skipRateNote(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    const flow = this.record(session?.flowData);
+    if (
+      session?.state !== BotSessionState.ADMIN_AWAITING_USDT_RATE_NOTE ||
+      typeof flow?.rate !== 'string'
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    if (this.paymentFlowExpired(flow)) {
+      await this.clearFlow(user.id);
+      return this.reply(update, BOT_MESSAGES.ADMIN_INPUT_EXPIRED);
+    }
+    return this.rateConfirmation(update, user, flow.rate, null);
+  }
+
+  private async rateConfirmation(
+    update: ParsedBotUpdate,
+    user: User,
+    rate: string,
+    note: string | null,
+  ): Promise<BotResponse> {
+    await this.setPaymentConfigSession(
+      user.id,
+      BotSessionState.ADMIN_PAYMENT_CONFIG_CONFIRMATION,
+      { kind: 'rate', rate, note, expiresAt: this.paymentInputDeadline() },
+    );
+    const now = new Date();
+    const previous = await this.exchangeRates!.getLatest();
+    const change =
+      previous === null ? null : rateChangePercent(previous.rate, rate);
+    const example = calculateUsdtAmount(
+      new Prisma.Decimal('1000'),
+      new Prisma.Decimal(rate),
+      MANUAL_USDT_SETTLEMENT_POLICY,
+    );
+    return this.screen(
+      update,
+      [
+        '<b>Проверьте новый курс USDT</b>',
+        '',
+        `Новый курс: 1 USDT = ${paymentViews.formatRate(rate)} KGS`,
+        previous === null
+          ? 'Предыдущий: курса ещё не было'
+          : `Предыдущий: 1 USDT = ${paymentViews.formatRate(previous.rate)} KGS (введён ${formatBishkekDate(previous.createdAt)})`,
+        ...(change === null
+          ? []
+          : [`Изменение: ${change.gt(0) ? '+' : ''}${change.toFixed(2)}%`]),
+        `Пример: заказ 1 000 KGS = ${example.toFixed(6)} USDT`,
+        `Действует до: ${formatBishkekDate(manualRateValidUntil(now))}`,
+        ...(note === null ? [] : [`Комментарий: «${escapeHtml(note)}»`]),
+        ...(change !== null && change.abs().gt(MANUAL_RATE_WARNING_PERCENT)
+          ? [
+              '',
+              `⚠️ Курс изменился на ${change.abs().toFixed(1)}% — проверьте, нет ли опечатки`,
+            ]
+          : []),
+        '',
+        'Уже выставленные счета сохранят свой курс.',
+      ].join('\n'),
+      {
+        inline_keyboard: [
+          [
+            {
+              text: '✅ Сохранить',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CONFIRM,
+            },
+          ],
+          [
+            {
+              text: '✏️ Ввести заново',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_RETRY,
+            },
+          ],
+          [
+            {
+              text: 'Отмена',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CANCEL,
+            },
+          ],
+        ],
+      },
+    );
+  }
+
+  /**
+   * «✅ Оставить <курс>»: always shows the rate that is effective now, so a
+   * button from yesterday's reminder never applies an old value.
+   */
+  private async startRateKeep(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const now = new Date();
+    const current = await this.exchangeRates!.getEffective(now);
+    if (current === null) {
+      await this.clearPaymentConfigFlow(user.id);
+      return this.showPaymentMethodConfig(
+        update,
+        PaymentMethod.USDT_TRC20,
+        '⚠️ Действующего курса нет — введите новый курс.',
+      );
+    }
+    await this.setPaymentConfigSession(
+      user.id,
+      BotSessionState.ADMIN_PAYMENT_CONFIG_CONFIRMATION,
+      {
+        kind: 'rate-keep',
+        rateId: current.id,
+        expiresAt: this.paymentInputDeadline(),
+      },
+    );
+    const rate = paymentViews.formatRate(current.rate);
+    return this.screen(
+      update,
+      [
+        '<b>Оставить текущий курс?</b>',
+        '',
+        `Курс: 1 USDT = ${rate} KGS (введён ${formatBishkekDate(current.createdAt)})`,
+        `Новая запись будет действовать до ${formatBishkekDate(manualRateValidUntil(now))}.`,
+      ].join('\n'),
+      {
+        inline_keyboard: [
+          [
+            {
+              text: `✅ Оставить ${rate}`,
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CONFIRM,
+            },
+          ],
+          [
+            {
+              text: '💱 Ввести новый курс',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_RATE,
+            },
+          ],
+          [
+            {
+              text: 'Отмена',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CANCEL,
+            },
+          ],
+        ],
+      },
+    );
+  }
+
+  private async startRateRevoke(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const current = await this.exchangeRates!.getEffective();
+    if (current === null) {
+      await this.clearPaymentConfigFlow(user.id);
+      return this.showPaymentMethodConfig(
+        update,
+        PaymentMethod.USDT_TRC20,
+        'ℹ️ Действующего курса нет.',
+      );
+    }
+    await this.setPaymentConfigSession(
+      user.id,
+      BotSessionState.ADMIN_PAYMENT_CONFIG_CONFIRMATION,
+      {
+        kind: 'rate-revoke',
+        rateId: current.id,
+        expiresAt: this.paymentInputDeadline(),
+      },
+    );
+    return this.screen(
+      update,
+      `<b>Отозвать курс ${paymentViews.formatRate(current.rate)} KGS?</b>\n\nUSDT сразу пропадёт у клиентов. Уже выставленные счета сохранят свой курс до истечения.`,
+      {
+        inline_keyboard: [
+          [
+            {
+              text: '⛔ Отозвать',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CONFIRM,
+            },
+          ],
+          [
+            {
+              text: 'Отмена',
+              callback_data: BOT_CALLBACKS.ADMIN_PAYCFG_CANCEL,
+            },
+          ],
+        ],
+      },
+    );
+  }
+
+  /** «реквизиты счёта: версия 2 (сейчас действует версия 3)». */
+  private async invoiceDetailsVersionLine(
+    snapshot: PaymentDetailsView,
+  ): Promise<string> {
+    if (snapshot.configVersion === null || snapshot.method === null) {
+      return 'Реквизиты счёта: из настроек окружения (до версионирования)';
+    }
+    const active = await this.paymentConfigs?.getActive(snapshot.method);
+    if (active === null || active === undefined) {
+      return `Реквизиты счёта: версия ${snapshot.configVersion}`;
+    }
+    return active.version === snapshot.configVersion
+      ? `Реквизиты счёта: версия ${snapshot.configVersion} (действующая)`
+      : `Реквизиты счёта: версия ${snapshot.configVersion} (сейчас действует версия ${active.version})`;
+  }
+
+  private async handlePhoto(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state === BotSessionState.AWAITING_PAYMENT_EVIDENCE &&
+      session.orderId !== null
+    ) {
+      return this.handlePaymentEvidenceFile(update, user, session);
+    }
+    return this.reply(update, BOT_MESSAGES.UNKNOWN);
   }
 
   private getSession(userId: string) {
