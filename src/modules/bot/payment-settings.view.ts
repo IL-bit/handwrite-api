@@ -144,30 +144,129 @@ export function rateBlock(
   ];
 }
 
+/** Default env variables a bank card needs before it can accept receipts. */
+export const RECEIPT_UPLOAD_VARIABLES = [
+  'PAYMENT_RECEIPT_MAX_SIZE_BYTES',
+  'PAYMENT_RECEIPT_RETENTION_DAYS',
+] as const;
+
+/** `Задайте A и B в env и перезапустите бота` (names only, no values). */
+export function receiptEnvHint(
+  missing: readonly string[] = RECEIPT_UPLOAD_VARIABLES,
+): string {
+  const names: readonly string[] =
+    missing.length === 0 ? RECEIPT_UPLOAD_VARIABLES : missing;
+  const joined =
+    names.length === 1
+      ? names.join('')
+      : `${names.slice(0, -1).join(', ')} и ${names.slice(-1).join('')}`;
+  return `Задайте ${joined} в env и перезапустите бота`;
+}
+
+export interface CardVisibilityInput {
+  bankFlowAllowed: boolean;
+  missingReceiptVariables?: readonly string[];
+}
+
+/** Concrete reason why clients do not see the card, or `null` if they can. */
+export function cardHiddenReason(
+  card: PaymentMethodConfig | null,
+  input: CardVisibilityInput,
+): string | null {
+  if (card === null) return 'способ не настроен';
+  if (!card.enabled) return 'карта выключена';
+  if (card.cardNumber === null || card.cardNumber === '') {
+    return 'не задан номер карты';
+  }
+  if (!input.bankFlowAllowed) {
+    return `не настроен приём PDF-чеков. ${receiptEnvHint(input.missingReceiptVariables)}`;
+  }
+  return null;
+}
+
+export interface UsdtVisibilityInput {
+  rate: ManualExchangeRate | null;
+  latestRate?: ManualExchangeRate | null;
+  usdtPolicyApproved?: boolean;
+  now: Date;
+}
+
+/** Concrete reason why clients do not see USDT, or `null` if they can. */
+export function usdtHiddenReason(
+  usdt: PaymentMethodConfig | null,
+  input: UsdtVisibilityInput,
+): string | null {
+  if (usdt === null) return 'способ не настроен';
+  if (!usdt.enabled) return 'USDT выключен';
+  if (
+    usdt.walletAddress === null ||
+    usdt.walletAddress === '' ||
+    usdt.network !== 'TRC20'
+  ) {
+    return 'не задан кошелёк TRC20';
+  }
+  if (input.usdtPolicyApproved === false) {
+    return 'политика расчёта USDT не утверждена';
+  }
+  if (input.rate === null) {
+    const latest = input.latestRate ?? null;
+    if (latest === null) return 'курс USDT ещё не вводился';
+    if (latest.revokedAt !== null) {
+      return `нет действующего курса (отозван ${formatBishkekDate(latest.revokedAt)})`;
+    }
+    if (latest.validUntil.getTime() <= input.now.getTime()) {
+      return `нет действующего курса (истёк ${formatBishkekDate(latest.validUntil)})`;
+    }
+    return 'нет действующего курса';
+  }
+  return null;
+}
+
 export interface OverviewInput {
   card: PaymentMethodConfig | null;
   usdt: PaymentMethodConfig | null;
   rate: ManualExchangeRate | null;
   available: PaymentMethod[];
   bankFlowAllowed: boolean;
+  /** Missing `PAYMENT_RECEIPT_*` variables (names only). */
+  missingReceiptVariables?: readonly string[];
+  /** Latest rate regardless of validity: explains "expired at …". */
+  latestRate?: ManualExchangeRate | null;
+  usdtPolicyApproved?: boolean;
+  now?: Date;
 }
 
 function methodStatus(
   config: PaymentMethodConfig | null,
   method: PaymentMethod,
+  visible?: boolean,
 ): string {
   if (config === null) return '— не настроен';
   const female = method === PaymentMethod.BANK_CARD;
+  if (config.enabled && visible === false) {
+    return female
+      ? '⚠️ включена, но клиенты её НЕ видят'
+      : '⚠️ включён, но клиенты его НЕ видят';
+  }
   return config.enabled
     ? `✅ ${female ? 'включена' : 'включён'}`
     : `⏸ ${female ? 'выключена' : 'выключен'}`;
 }
 
+function visibilityLine(visible: boolean, reason: string | null): string {
+  return visible
+    ? 'Видят клиенты: ✅ да'
+    : `Видят клиенты: ❌ нет — ${reason ?? 'причина не определена'}`;
+}
+
 export function overviewText(input: OverviewInput): string {
   const lines = ['<b>⚙️ Способы оплаты</b>', ''];
   const { card, usdt } = input;
+  const now = input.now ?? new Date();
+  const cardVisible = input.available.includes(PaymentMethod.BANK_CARD);
+  const usdtVisible = input.available.includes(PaymentMethod.USDT_TRC20);
   lines.push(
-    `${METHOD_LABELS.BANK_CARD} — ${methodStatus(card, PaymentMethod.BANK_CARD)}`,
+    `${METHOD_LABELS.BANK_CARD} — ${methodStatus(card, PaymentMethod.BANK_CARD, cardVisible)}`,
   );
   if (card !== null) {
     const parts = [maskCardNumberLong(card.cardNumber)];
@@ -177,32 +276,27 @@ export function overviewText(input: OverviewInput): string {
     lines.push(
       `   версия ${card.version} · изменено ${formatBishkekDate(card.createdAt)}`,
     );
-    if (card.enabled && !input.bankFlowAllowed) {
-      lines.push(
-        '   ⚠️ Карта включена, но приём PDF-чеков не настроен (лимит размера или срок хранения).',
-      );
-    }
   }
+  lines.push(
+    `   ${visibilityLine(cardVisible, cardHiddenReason(card, input))}`,
+  );
   lines.push('');
   lines.push(
-    `${METHOD_LABELS.USDT_TRC20} — ${methodStatus(usdt, PaymentMethod.USDT_TRC20)}`,
+    `${METHOD_LABELS.USDT_TRC20} — ${methodStatus(usdt, PaymentMethod.USDT_TRC20, usdtVisible)}`,
   );
   if (usdt !== null) {
     lines.push(`   ${maskWalletAddress(usdt.walletAddress)}`);
     lines.push(
       `   версия ${usdt.version} · изменено ${formatBishkekDate(usdt.createdAt)}`,
     );
-    if (
-      usdt.walletAddress !== null &&
-      !input.available.includes(PaymentMethod.USDT_TRC20)
-    ) {
-      lines.push(
-        usdt.enabled
-          ? '   ⚠️ Кошелёк сохранён, но клиенты его не видят: курс USDT не задан или истёк.'
-          : '   ⚠️ Кошелёк сохранён, но клиенты его не видят: способ выключен.',
-      );
-    }
   }
+  const usdtReason = usdtHiddenReason(usdt, {
+    rate: input.rate,
+    latestRate: input.latestRate,
+    usdtPolicyApproved: input.usdtPolicyApproved,
+    now,
+  });
+  lines.push(`   ${visibilityLine(usdtVisible, usdtReason)}`);
   lines.push('');
   lines.push(
     input.available.length === 0
@@ -212,14 +306,23 @@ export function overviewText(input: OverviewInput): string {
   return lines.join('\n');
 }
 
+function hiddenLine(reason: string | null): string {
+  return reason === null
+    ? 'Клиенты сейчас не видят этот способ.'
+    : `Клиенты сейчас не видят этот способ: ${reason}.`;
+}
+
 export function cardScreenText(
   card: PaymentMethodConfig | null,
   available: boolean,
   notice?: string,
+  visibility: CardVisibilityInput = { bankFlowAllowed: true },
 ): string {
   const lines = ['<b>💳 Банковская карта</b>', ''];
   if (notice !== undefined) lines.push(notice, '');
-  lines.push(`Статус: ${methodStatus(card, PaymentMethod.BANK_CARD)}`);
+  lines.push(
+    `Статус: ${methodStatus(card, PaymentMethod.BANK_CARD, available)}`,
+  );
   lines.push(
     `Номер: ${card === null ? '—' : maskCardNumberLong(card.cardNumber)}`,
   );
@@ -241,7 +344,7 @@ export function cardScreenText(
   lines.push(
     available
       ? 'Клиенты видят этот способ при оплате.'
-      : 'Клиенты сейчас не видят этот способ.',
+      : hiddenLine(cardHiddenReason(card, visibility)),
   );
   return lines.join('\n');
 }
@@ -252,10 +355,16 @@ export function usdtScreenText(
   available: boolean,
   now: Date,
   notice?: string,
+  visibility: Pick<
+    UsdtVisibilityInput,
+    'latestRate' | 'usdtPolicyApproved'
+  > = {},
 ): string {
   const lines = ['<b>₮ USDT TRC20</b>', ''];
   if (notice !== undefined) lines.push(notice, '');
-  lines.push(`Статус: ${methodStatus(usdt, PaymentMethod.USDT_TRC20)}`);
+  lines.push(
+    `Статус: ${methodStatus(usdt, PaymentMethod.USDT_TRC20, available)}`,
+  );
   lines.push(
     `Кошелёк: ${usdt?.walletAddress ? `<code>${escapeHtml(usdt.walletAddress)}</code>` : '—'}`,
   );
@@ -272,7 +381,7 @@ export function usdtScreenText(
   lines.push(
     available
       ? 'Клиенты видят этот способ при оплате.'
-      : 'Клиенты сейчас не видят этот способ.',
+      : hiddenLine(usdtHiddenReason(usdt, { ...visibility, rate, now })),
   );
   return lines.join('\n');
 }

@@ -35,6 +35,10 @@ import {
   type UsdtSettlementPolicy,
 } from '../payments/exchange-rate/exchange-rate.port.js';
 import { PaymentDetailsProvider } from './payment-details.provider.js';
+import {
+  INVOICE_ISSUE_CONFLICT,
+  InvoiceIssueConflictException,
+} from './invoice-issue.errors.js';
 
 interface PreparedIssuance {
   paymentDetailsSnapshot: Prisma.InputJsonValue;
@@ -228,10 +232,12 @@ export class InvoicesService {
       return existing;
     }
     if (existing.status !== InvoiceStatus.DRAFT) {
-      throw new ConflictException('Invoice cannot be issued');
+      throw new InvoiceIssueConflictException(INVOICE_ISSUE_CONFLICT.NOT_DRAFT);
     }
     if (!existing.amountKgs.gt(0)) {
-      throw new ConflictException('Invoice amount must be positive');
+      throw new InvoiceIssueConflictException(
+        INVOICE_ISSUE_CONFLICT.AMOUNT_INVALID,
+      );
     }
 
     // Fail fast for an unknown method / unapproved policy; the payment
@@ -240,7 +246,9 @@ export class InvoicesService {
       method !== PaymentMethod.BANK_CARD &&
       method !== PaymentMethod.USDT_TRC20
     ) {
-      throw new ConflictException('Payment method is not supported');
+      throw new InvoiceIssueConflictException(
+        INVOICE_ISSUE_CONFLICT.METHOD_NOT_SUPPORTED,
+      );
     }
     const reservation = await this.prisma.capacityReservation.findFirst({
       where: {
@@ -251,7 +259,9 @@ export class InvoicesService {
       orderBy: { createdAt: 'desc' },
     });
     if (existing.kind === InvoiceKind.INITIAL && reservation === null) {
-      throw new ConflictException('Capacity reservation is stale or expired');
+      throw new InvoiceIssueConflictException(
+        INVOICE_ISSUE_CONFLICT.RESERVATION_EXPIRED,
+      );
     }
     const paymentExpiry = new Date(
       issuedAt.getTime() + this.paymentWindowSeconds * 1000,
@@ -276,14 +286,18 @@ export class InvoicesService {
             return invoice;
           }
           if (invoice.status !== InvoiceStatus.DRAFT) {
-            throw new ConflictException('Invoice cannot be issued');
+            throw new InvoiceIssueConflictException(
+              INVOICE_ISSUE_CONFLICT.NOT_DRAFT,
+            );
           }
           const expectedOrderStatus =
             invoice.kind === InvoiceKind.INITIAL
               ? OrderStatus.AWAITING_PAYMENT
               : OrderStatus.PAID;
           if (invoice.order.status !== expectedOrderStatus) {
-            throw new ConflictException('Order is not payable');
+            throw new InvoiceIssueConflictException(
+              INVOICE_ISSUE_CONFLICT.ORDER_NOT_PAYABLE,
+            );
           }
           const conflicting = await transaction.invoice.findFirst({
             where: {
@@ -300,7 +314,9 @@ export class InvoicesService {
             select: { id: true },
           });
           if (conflicting !== null) {
-            throw new ConflictException('Invoice obligation is already active');
+            throw new InvoiceIssueConflictException(
+              INVOICE_ISSUE_CONFLICT.OBLIGATION_ACTIVE,
+            );
           }
           // The ACTIVE payment details are read inside this transaction: an
           // invoice can never be issued with details an admin just disabled.
@@ -337,7 +353,9 @@ export class InvoicesService {
             },
           });
           if (updated.count !== 1) {
-            throw new ConflictException('Invoice was already changed');
+            throw new InvoiceIssueConflictException(
+              INVOICE_ISSUE_CONFLICT.VERSION_CONFLICT,
+            );
           }
           await Promise.all([
             transaction.paymentJob.create({

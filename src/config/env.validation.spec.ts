@@ -35,8 +35,8 @@ describe('validateEnvironment', () => {
       PAYMENT_CARD_RECIPIENT: undefined,
       USDT_TRC20_WALLET: undefined,
       INVOICE_PAYMENT_WINDOW_SECONDS: 600,
-      PAYMENT_RECEIPT_MAX_SIZE_BYTES: 0,
-      PAYMENT_RECEIPT_RETENTION_DAYS: undefined,
+      PAYMENT_RECEIPT_MAX_SIZE_BYTES: 10_000_000,
+      PAYMENT_RECEIPT_RETENTION_DAYS: 180,
       HANDWRITING_ENGINE_ENABLED: true,
       HANDWRITING_PYTHON_PATH: 'python',
       HANDWRITING_ENGINE_SCRIPT_PATH: 'handwriting-engine/worker.py',
@@ -218,6 +218,56 @@ describe('validateEnvironment', () => {
         USDT_TRC20_WALLET: 'invalid',
       }),
     ).toThrow('USDT_TRC20_WALLET has an invalid format');
+  });
+
+  it('defaults bank receipt limits so an enabled card is visible to clients', () => {
+    const empty = validateEnvironment({
+      ...VALID_ENVIRONMENT,
+      PAYMENT_RECEIPT_MAX_SIZE_BYTES: '',
+      PAYMENT_RECEIPT_RETENTION_DAYS: '',
+    });
+    expect(empty.PAYMENT_RECEIPT_MAX_SIZE_BYTES).toBe(10_000_000);
+    expect(empty.PAYMENT_RECEIPT_RETENTION_DAYS).toBe(180);
+
+    const explicit = validateEnvironment({
+      ...VALID_ENVIRONMENT,
+      PAYMENT_RECEIPT_MAX_SIZE_BYTES: '0',
+      PAYMENT_RECEIPT_RETENTION_DAYS: '3650',
+    });
+    expect(explicit.PAYMENT_RECEIPT_MAX_SIZE_BYTES).toBe(0);
+    expect(explicit.PAYMENT_RECEIPT_RETENTION_DAYS).toBe(3650);
+    expect(
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        PAYMENT_RECEIPT_MAX_SIZE_BYTES: '20000000',
+        PAYMENT_RECEIPT_RETENTION_DAYS: '1',
+      }).PAYMENT_RECEIPT_MAX_SIZE_BYTES,
+    ).toBe(20_000_000);
+
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        PAYMENT_RECEIPT_MAX_SIZE_BYTES: '20000001',
+      }),
+    ).toThrow(
+      'PAYMENT_RECEIPT_MAX_SIZE_BYTES must be an integer between 0 and 20000000',
+    );
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        PAYMENT_RECEIPT_RETENTION_DAYS: '0',
+      }),
+    ).toThrow(
+      'PAYMENT_RECEIPT_RETENTION_DAYS must be an integer between 1 and 3650',
+    );
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        PAYMENT_RECEIPT_RETENTION_DAYS: '3651',
+      }),
+    ).toThrow(
+      'PAYMENT_RECEIPT_RETENTION_DAYS must be an integer between 1 and 3650',
+    );
   });
 
   it('keeps archive confirmation and 48-hour retention fail-closed', () => {

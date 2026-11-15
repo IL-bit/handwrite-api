@@ -67,6 +67,11 @@ import { PricingApplicationService } from '../pricing/pricing-application.servic
 import { CapacityService } from '../pricing/capacity.service.js';
 import { DrawingAssessmentService } from '../pricing/drawing-assessment.service.js';
 import { InvoicesService } from '../invoices/invoices.service.js';
+import {
+  INVOICE_ISSUE_CONFLICT,
+  invoiceIssueConflictCode,
+  type InvoiceIssueConflictCode,
+} from '../invoices/invoice-issue.errors.js';
 import { PaymentsService } from '../payments/payments.service.js';
 import { PaymentReviewService } from '../payments/payment-review.service.js';
 import {
@@ -2893,7 +2898,7 @@ export class BotService {
     if (invoice.paymentMethod !== null) {
       return this.choosePaymentMethod(update, user, invoice.paymentMethod);
     }
-    return this.paymentMethodResponse(update, invoice);
+    return this.paymentMethodScreen(update, user, invoice);
   }
 
   private showCatalogMenu(update: ParsedBotUpdate): BotResponse {
@@ -10087,7 +10092,7 @@ export class BotService {
       undefined,
       this.orderFlowData(session.flowData),
     );
-    return this.paymentMethodResponse(update, invoice);
+    return this.paymentMethodScreen(update, user, invoice);
   }
 
   private async handleDocument(
@@ -10949,8 +10954,9 @@ export class BotService {
     }
     let invoice: Awaited<ReturnType<InvoicesService['issueInvoice']>>;
     try {
-      invoice = await this.invoices.issueInvoice(
+      invoice = await this.issueInvoiceWithRecovery(
         user,
+        session.orderId,
         pendingInvoice.publicId,
         method,
       );
@@ -10966,21 +10972,261 @@ export class BotService {
           callbackAnswer: BOT_MESSAGES.PAYMENT_METHOD_UNAVAILABLE,
         };
       }
+      // Every known issuance conflict gets its own screen and a way out;
+      // a client payment flow never ends on a generic "state changed".
+      if (error instanceof ConflictException) {
+        return this.invoiceIssueConflictResponse(
+          update,
+          user,
+          session.orderId,
+          method,
+          error,
+        );
+      }
       throw error;
     }
+    return this.showIssuedInvoice(update, user, session.orderId, invoice);
+  }
+
+  /** Shows the details of an issued invoice and waits for the evidence. */
+  private async showIssuedInvoice(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+    invoice: Parameters<BotService['paymentDetailsScreen']>[2],
+    options: { notice?: string; allowMethodChange?: boolean } = {},
+  ): Promise<BotResponse> {
     const order = await this.prisma.order.findFirst({
-      where: { id: session.orderId, userId: user.id },
+      where: { id: orderId, userId: user.id },
       select: { publicId: true },
     });
     if (order === null) throw new ForbiddenException();
+    const session = await this.getSession(user.id);
     await this.setSession(
       user.id,
       BotSessionState.AWAITING_PAYMENT_EVIDENCE,
-      session.orderId,
+      orderId,
       undefined,
-      { ...this.orderFlowData(session.flowData), paymentStep: 'details' },
+      {
+        ...this.orderFlowData(
+          session?.orderId === orderId ? session.flowData : null,
+        ),
+        paymentStep: 'details',
+      },
     );
-    return this.paymentDetailsScreen(update, user, invoice, order.publicId);
+    return this.paymentDetailsScreen(update, user, invoice, order.publicId, {
+      notice: options.notice,
+      extraRows:
+        options.allowMethodChange === true
+          ? [
+              [
+                {
+                  text: '🔁 Сменить способ оплаты',
+                  callback_data: `event:reinvoice:${orderId}`,
+                },
+              ],
+            ]
+          : [],
+    });
+  }
+
+  /**
+   * Issues the invoice and recovers from the two conflicts that a repeat can
+   * fix: an expired capacity hold (re-reserved with the same service as the
+   * quote confirmation) and a lost version race (one retry).
+   */
+  private async issueInvoiceWithRecovery(
+    user: User,
+    orderId: string,
+    invoicePublicId: string,
+    method: PaymentMethod,
+  ): Promise<Awaited<ReturnType<InvoicesService['issueInvoice']>>> {
+    const invoices = this.invoices!;
+    try {
+      return await invoices.issueInvoice(user, invoicePublicId, method);
+    } catch (error) {
+      const code = invoiceIssueConflictCode(error);
+      if (code === INVOICE_ISSUE_CONFLICT.RESERVATION_EXPIRED) {
+        if (!(await this.renewPaymentReservation(user, orderId))) throw error;
+        return invoices.issueInvoice(user, invoicePublicId, method);
+      }
+      if (code === INVOICE_ISSUE_CONFLICT.VERSION_CONFLICT) {
+        return invoices.issueInvoice(user, invoicePublicId, method);
+      }
+      throw error;
+    }
+  }
+
+  /** `true` when the order holds an unexpired capacity reservation again. */
+  private async renewPaymentReservation(
+    user: User,
+    orderId: string,
+  ): Promise<boolean> {
+    if (this.capacity === undefined) return false;
+    try {
+      const result = await this.capacity.reserve(user, orderId);
+      return result.reservation !== null;
+    } catch (error) {
+      if (
+        error instanceof ConflictException ||
+        error instanceof NotFoundException
+      ) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Payment method screen that never offers payment buttons for an invoice
+   * whose capacity hold has already expired: the hold is renewed first, and
+   * if that is impossible the client gets the "hold expired" step instead.
+   */
+  private async paymentMethodScreen(
+    update: ParsedBotUpdate,
+    user: User,
+    invoice: {
+      amountKgs: Prisma.Decimal;
+      publicId: string;
+      orderId?: string;
+      kind?: string;
+      status?: string;
+    },
+    notice?: string,
+  ): Promise<BotResponse> {
+    if (
+      this.capacity !== undefined &&
+      invoice.orderId !== undefined &&
+      invoice.kind === 'INITIAL' &&
+      invoice.status === 'DRAFT'
+    ) {
+      const held = await this.prisma.capacityReservation.findFirst({
+        where: {
+          orderId: invoice.orderId,
+          status: 'HELD',
+          expiresAt: { gt: new Date() },
+        },
+        select: { id: true },
+      });
+      if (
+        held === null &&
+        !(await this.renewPaymentReservation(user, invoice.orderId))
+      ) {
+        return this.reservationExpiredScreen(update, invoice.orderId);
+      }
+    }
+    return this.paymentMethodResponse(update, invoice, notice);
+  }
+
+  private reservationExpiredScreen(
+    update: ParsedBotUpdate,
+    orderId: string,
+    method?: PaymentMethod,
+  ): BotResponse {
+    const retry =
+      method === PaymentMethod.BANK_CARD
+        ? BOT_CALLBACKS.ORDER_PAYMENT_BANK
+        : method === PaymentMethod.USDT_TRC20
+          ? BOT_CALLBACKS.ORDER_PAYMENT_USDT
+          : `order:pay:${orderId}`;
+    return this.screen(
+      update,
+      [
+        '<b>⏳ Бронь срока истекла</b>',
+        '',
+        'Резерв времени в очереди для этого заказа истёк, а прежний срок сейчас занять не удалось. Пересчитаем срок и сумму: нажмите «🔄 Пересчитать срок» — бот заново проверит очередь. Заказ и параметры сохранены, деньги не списывались.',
+        '',
+        'Если срок по-прежнему недоступен, администратор проверит загрузку и предложит подтверждённый вариант — напишите в поддержку.',
+      ].join('\n'),
+      navigationKeyboard([
+        [{ text: '🔄 Пересчитать срок', callback_data: retry }],
+        [{ text: '📦 Открыть заказ', callback_data: `order:v:${orderId}` }],
+        [{ text: '📞 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT }],
+      ]),
+    );
+  }
+
+  private async invoiceIssueConflictResponse(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+    method: PaymentMethod,
+    error: ConflictException,
+  ): Promise<BotResponse> {
+    const code: InvoiceIssueConflictCode | 'UNKNOWN' =
+      invoiceIssueConflictCode(error) ?? 'UNKNOWN';
+    this.logger.warn(
+      {
+        updateId: update.updateId.toString(),
+        requestId: this.requestId(update.updateId),
+        errorCode: `PAYMENT_ISSUE_${code}`,
+        errorMessage: error.message,
+        paymentMethod: method,
+      },
+      'Invoice issuance conflict',
+    );
+    if (code === INVOICE_ISSUE_CONFLICT.RESERVATION_EXPIRED) {
+      return this.reservationExpiredScreen(update, orderId, method);
+    }
+    if (
+      code === INVOICE_ISSUE_CONFLICT.NOT_DRAFT ||
+      code === INVOICE_ISSUE_CONFLICT.VERSION_CONFLICT
+    ) {
+      const issued = await this.findIssuedInvoice(user.id, orderId);
+      if (issued !== null) {
+        const underReview = await this.prisma.paymentAttempt.count({
+          where: { invoiceId: issued.id, status: 'UNDER_REVIEW' },
+        });
+        const issuedMethod = issued.paymentMethod;
+        return this.showIssuedInvoice(update, user, orderId, issued, {
+          notice:
+            issuedMethod !== null && issuedMethod !== method
+              ? `ℹ️ По этому заказу уже выставлен счёт: ${paymentViews.METHOD_SHORT_LABELS[issuedMethod]}. Оплатите его по реквизитам ниже${underReview === 0 ? ' или смените способ оплаты' : ''}.`
+              : undefined,
+          allowMethodChange: underReview === 0,
+        });
+      }
+      return this.orderCardAfterPaymentConflict(update, user, orderId);
+    }
+    if (
+      code === INVOICE_ISSUE_CONFLICT.ORDER_NOT_PAYABLE ||
+      code === INVOICE_ISSUE_CONFLICT.OBLIGATION_ACTIVE
+    ) {
+      return this.orderCardAfterPaymentConflict(update, user, orderId);
+    }
+    return this.paymentIssueFailedScreen(update, user, orderId);
+  }
+
+  private async orderCardAfterPaymentConflict(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    const card = await this.showOrderCard(update, user, orderId);
+    const notice =
+      'ℹ️ Этот счёт уже нельзя оплатить: заказ или счёт изменился. Ниже — актуальное состояние заказа и следующий шаг.';
+    return card.text === undefined
+      ? card
+      : { ...card, text: `${notice}\n\n${card.text}` };
+  }
+
+  private paymentIssueFailedScreen(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): BotResponse {
+    const adminReference =
+      user.role === UserRole.ADMIN
+        ? `\n\nКод обращения: <code>${this.requestId(update.updateId)}</code>`
+        : '';
+    return this.screen(
+      update,
+      `<b>⚠️ Не удалось выдать реквизиты</b>\n\nСчёт не выставлен, деньги не списывались. Откройте заказ — бот покажет актуальный шаг, или напишите в поддержку.${adminReference}`,
+      navigationKeyboard([
+        [{ text: '📦 Открыть заказ', callback_data: `order:v:${orderId}` }],
+        [{ text: '📞 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT }],
+      ]),
+    );
   }
 
   private paymentDetailsScreen(
@@ -10995,8 +11241,14 @@ export class BotService {
       paymentDetailsSnapshot: unknown;
     },
     orderPublicId: string,
+    options: {
+      notice?: string;
+      extraRows?: BotInlineKeyboard['inline_keyboard'];
+    } = {},
   ): BotResponse {
     const details = readPaymentDetailsSnapshot(invoice.paymentDetailsSnapshot);
+    const noticeLines =
+      options.notice === undefined ? [] : [options.notice, ''];
     const deadline =
       invoice.expiresAt === null
         ? 'истечения счёта'
@@ -11015,11 +11267,13 @@ export class BotService {
       if (cardNumber !== '') {
         rows.push([copyButton('📋 Скопировать номер карты', cardNumber)]);
       }
+      rows.push(...(options.extraRows ?? []));
       return this.screen(
         update,
         [
           '<b>💳 Оплата по карте</b>',
           '',
+          ...noticeLines,
           `Сумма: <b>${formatKgs(invoice.amountKgs)}</b>`,
           ...paymentViews.clientDetailsBlock({
             method: PaymentMethod.BANK_CARD,
@@ -11048,11 +11302,13 @@ export class BotService {
         copyButton('📋 Скопировать сумму', invoice.amountUsdt.toFixed(6)),
       ]);
     }
+    rows.push(...(options.extraRows ?? []));
     return this.screen(
       update,
       [
         '<b>₮ Оплата USDT</b>',
         '',
+        ...noticeLines,
         `Сумма: <b>${invoice.amountUsdt?.toFixed(6) ?? '—'} USDT</b> — переведите ровно эту сумму`,
         `Эквивалент: ${formatKgs(invoice.amountKgs)}`,
         `Курс: 1 USDT = ${invoice.exchangeRate === null ? '—' : paymentViews.formatRate(invoice.exchangeRate)} KGS`,
@@ -11519,18 +11775,22 @@ export class BotService {
   ): Promise<BotResponse> {
     const configs = this.paymentConfigs!;
     const now = new Date();
-    const [card, usdt, rate, available] = await Promise.all([
+    const [card, usdt, rate, latestRate, available] = await Promise.all([
       configs.getActive(PaymentMethod.BANK_CARD),
       configs.getActive(PaymentMethod.USDT_TRC20),
       this.exchangeRates!.getEffective(now),
+      this.exchangeRates!.getLatest(),
       configs.getAvailableMethods(now),
     ]);
     const text = paymentViews.overviewText({
       card,
       usdt,
       rate,
+      latestRate,
       available,
       bankFlowAllowed: configs.isBankFlowTechnicallyAllowed(),
+      missingReceiptVariables: configs.missingReceiptUploadVariables(),
+      now,
     });
     return this.screen(
       update,
@@ -11581,7 +11841,10 @@ export class BotService {
     if (method === PaymentMethod.BANK_CARD) {
       return this.screen(
         update,
-        paymentViews.cardScreenText(config, visible, notice),
+        paymentViews.cardScreenText(config, visible, notice, {
+          bankFlowAllowed: configs.isBankFlowTechnicallyAllowed(),
+          missingReceiptVariables: configs.missingReceiptUploadVariables(),
+        }),
         navigationKeyboard(
           [
             [
@@ -11612,10 +11875,15 @@ export class BotService {
         ),
       );
     }
-    const rate = await this.exchangeRates!.getEffective(now);
+    const [rate, latestRate] = await Promise.all([
+      this.exchangeRates!.getEffective(now),
+      this.exchangeRates!.getLatest(),
+    ]);
     return this.screen(
       update,
-      paymentViews.usdtScreenText(config, rate, visible, now, notice),
+      paymentViews.usdtScreenText(config, rate, visible, now, notice, {
+        latestRate,
+      }),
       navigationKeyboard(
         [
           [
@@ -13126,7 +13394,16 @@ export class BotService {
     }
     const requestId = this.requestId(update.updateId);
     this.logger.warn(
-      { updateId: update.updateId.toString(), errorCode, requestId },
+      {
+        updateId: update.updateId.toString(),
+        errorCode,
+        requestId,
+        // Conflict messages are fixed service strings: the only way to tell
+        // which branch fired from a support reference like HW-74TPLC.
+        ...(error instanceof ConflictException
+          ? { errorMessage: error.message }
+          : {}),
+      },
       'Telegram action rejected',
     );
     const adminReference =

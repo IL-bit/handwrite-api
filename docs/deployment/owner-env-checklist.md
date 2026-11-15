@@ -47,8 +47,8 @@ Status means repository readiness, not that a Railway value already exists: `REA
 | `PAYMENT_CARD_RECIPIENT`                   | bootstrap only (v1 card)   | personal | owner; then ⚙️ Способы оплаты       | OPTIONAL |
 | `USDT_TRC20_WALLET`                        | bootstrap only (v1 USDT)   |   public | owner; then ⚙️ Способы оплаты       | OPTIONAL |
 | `INVOICE_PAYMENT_WINDOW_SECONDS`           | invoices                   |       no | owner policy                        | MISSING  |
-| `PAYMENT_RECEIPT_MAX_SIZE_BYTES`           | bank receipt               |       no | owner policy; `0` disables          | MISSING  |
-| `PAYMENT_RECEIPT_RETENTION_DAYS`           | bank receipt               |       no | owner policy                        | MISSING  |
+| `PAYMENT_RECEIPT_MAX_SIZE_BYTES`           | bank receipt               |       no | default `10000000`; `0` hides card  | DEFAULT  |
+| `PAYMENT_RECEIPT_RETENTION_DAYS`           | bank receipt               |       no | default `180` days                  | DEFAULT  |
 | `COMPILER_WORKER_ENABLED`                  | compiler                   |       no | owner feature flag                  | READY    |
 | `COMPILER_WORKER_CONCURRENCY`              | compiler                   |       no | load-test result                    | MISSING  |
 | `COMPILER_JOB_TIMEOUT_MS`                  | compiler                   |       no | load-test result                    | MISSING  |
@@ -109,3 +109,5 @@ Serial/TCP variables are not listed because no hardware adapter reads them. Prod
 ## Payment details
 
 `PAYMENT_CARD_NUMBER`, `PAYMENT_CARD_RECIPIENT` and `USDT_TRC20_WALLET` are **only for the first initialization**. On a database without `payment_method_configs` rows they become version 1 (`PAYMENT_METHOD_CONFIG_BOOTSTRAPPED` audit). After that, the card, the TRC20 wallet, enable/disable and the daily USDT rate are managed in the bot under `⚙️ Способы оплаты`; changing these env values has no effect and only logs `PAYMENT_METHOD_CONFIG_ENV_IGNORED` (without values). Invalid values still fail the startup validation.
+
+`PAYMENT_RECEIPT_MAX_SIZE_BYTES` (default `10000000`) and `PAYMENT_RECEIPT_RETENTION_DAYS` (default `180`) control bank receipts. **Without both values a bank card enabled in the bot is hidden from clients**: the admin overview shows `💳 Банковская карта — ⚠️ включена, но клиенты её НЕ видят` with the variable names, and startup logs `BANK_CARD_HIDDEN_RECEIPTS_NOT_CONFIGURED` (names only). An explicit `PAYMENT_RECEIPT_MAX_SIZE_BYTES=0` still disables receipt uploads and therefore the card. After changing them, restart the bot.

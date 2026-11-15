@@ -46,6 +46,14 @@ export const PAYMENT_CONFIG_SESSION_STATES: readonly BotSessionState[] = [
   BotSessionState.ADMIN_PAYMENT_CONFIG_CONFIRMATION,
 ];
 export const CARD_TEXT_MAX_LENGTH = 100;
+
+/** Env variables that must be set before a bank card can accept receipts. */
+export const RECEIPT_UPLOAD_ENV_VARIABLES = [
+  'PAYMENT_RECEIPT_MAX_SIZE_BYTES',
+  'PAYMENT_RECEIPT_RETENTION_DAYS',
+] as const;
+export type ReceiptUploadEnvVariable =
+  (typeof RECEIPT_UPLOAD_ENV_VARIABLES)[number];
 export const CLIENT_NOTE_MAX_LENGTH = 500;
 
 type Client = Prisma.TransactionClient | PrismaService;
@@ -148,6 +156,7 @@ export function hasRequiredDetails(
 export class PaymentMethodConfigService implements OnApplicationBootstrap {
   private readonly logger = new Logger(PaymentMethodConfigService.name);
   private readonly receiptUploadsConfigured: boolean;
+  private readonly missingReceiptVariables: ReceiptUploadEnvVariable[];
   private readonly adminTelegramId?: string;
 
   constructor(
@@ -161,8 +170,15 @@ export class PaymentMethodConfigService implements OnApplicationBootstrap {
     const retention = config.get('PAYMENT_RECEIPT_RETENTION_DAYS', {
       infer: true,
     });
-    this.receiptUploadsConfigured =
-      typeof maxSize === 'number' && maxSize > 0 && retention !== undefined;
+    this.missingReceiptVariables = [
+      ...(typeof maxSize === 'number' && maxSize > 0
+        ? []
+        : (['PAYMENT_RECEIPT_MAX_SIZE_BYTES'] as const)),
+      ...(typeof retention === 'number' && retention > 0
+        ? []
+        : (['PAYMENT_RECEIPT_RETENTION_DAYS'] as const)),
+    ];
+    this.receiptUploadsConfigured = this.missingReceiptVariables.length === 0;
     this.adminTelegramId = config.get('TELEGRAM_ADMIN_ID', { infer: true });
   }
 
@@ -175,6 +191,30 @@ export class PaymentMethodConfigService implements OnApplicationBootstrap {
         'PAYMENT_METHOD_CONFIG_BOOTSTRAP_FAILED: payment details were not migrated from the environment',
       );
     }
+    try {
+      await this.warnIfBankCardHidden();
+    } catch {
+      // Diagnostics only: never block the start.
+    }
+  }
+
+  /**
+   * Warns once at start when an enabled card is hidden from clients because
+   * receipt uploads are not configured. Only variable names are logged.
+   */
+  async warnIfBankCardHidden(): Promise<boolean> {
+    if (this.receiptUploadsConfigured) return false;
+    const card = await this.getActive(PaymentMethod.BANK_CARD);
+    if (card?.enabled !== true) return false;
+    this.logger.warn(
+      `BANK_CARD_HIDDEN_RECEIPTS_NOT_CONFIGURED: the bank card is enabled but hidden from clients; set ${this.missingReceiptVariables.join(', ')} and restart`,
+    );
+    return true;
+  }
+
+  /** Env variables still missing for bank receipts (names only). */
+  missingReceiptUploadVariables(): ReceiptUploadEnvVariable[] {
+    return [...this.missingReceiptVariables];
   }
 
   getActive(
