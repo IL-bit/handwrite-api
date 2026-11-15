@@ -25,6 +25,7 @@ import {
 import type { EnvironmentVariables } from '../../config/app.config.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { STORAGE_PORT, type StoragePort } from '../storage/storage.port.js';
+import { RETRYABLE_ANALYSIS_FAILURES } from './analysis-failure.js';
 import { DocxValidatorService } from './docx-validator.service.js';
 
 const DOCX_MIME =
@@ -33,6 +34,9 @@ const ALLOWED_DECLARED_MIME_TYPES = new Set([
   DOCX_MIME,
   'application/octet-stream',
 ]);
+
+/** Bumped with the paper size policy (Letter/no-pgSz normalization). */
+export const DOCX_ANALYZER_VERSION = 'docx-structure-v2';
 
 export interface IncomingDocument {
   originalName: string;
@@ -217,7 +221,12 @@ export class DocumentProcessingService {
           await transaction.priceQuote.updateMany({
             where: {
               orderId: order.id,
-              status: { in: ['CALCULATED', 'REQUIRES_REVIEW', 'OFFERED'] },
+              // ACCEPTED too: a quote accepted for the old file must never
+              // back an invoice for the new one (issued invoices are refused
+              // above, drafts are cancelled below).
+              status: {
+                in: ['CALCULATED', 'REQUIRES_REVIEW', 'OFFERED', 'ACCEPTED'],
+              },
             },
             data: { status: 'SUPERSEDED' },
           });
@@ -254,7 +263,7 @@ export class DocumentProcessingService {
               orderId: order.id,
               orderFileId: fileId,
               version: 1,
-              analyzerVersion: 'docx-structure-v1',
+              analyzerVersion: DOCX_ANALYZER_VERSION,
             },
           });
           await transaction.documentJob.create({
@@ -298,5 +307,74 @@ export class DocumentProcessingService {
     if (object === null || object.size !== expectedSize) {
       throw new Error('STORAGE_SIZE_MISMATCH');
     }
+  }
+
+  /**
+   * «🔄 Повторить анализ» after a temporary failure: analyzes the current
+   * file again as a new analysis version, without a new upload.
+   */
+  async retryAnalysis(
+    user: User,
+    orderId: string,
+  ): Promise<{ analysisId: string }> {
+    return this.prisma.$transaction(async (transaction) => {
+      const order = await transaction.order.findUnique({
+        where: { id: orderId },
+        include: {
+          files: {
+            where: { isCurrent: true },
+            take: 1,
+            include: { analyses: { orderBy: { version: 'desc' }, take: 1 } },
+          },
+        },
+      });
+      if (order === null) throw new NotFoundException('Order not found');
+      if (order.userId !== user.id) {
+        throw new ForbiddenException('Order access denied');
+      }
+      if (
+        order.status !== OrderStatus.CREATED &&
+        order.status !== OrderStatus.CONFIGURING
+      ) {
+        throw new ConflictException('Order cannot be changed');
+      }
+      const file = order.files[0];
+      const latest = file?.analyses[0];
+      if (
+        file === undefined ||
+        latest === undefined ||
+        latest.status !== DocumentAnalysisStatus.FAILED ||
+        latest.failureCode === null ||
+        !RETRYABLE_ANALYSIS_FAILURES.has(latest.failureCode)
+      ) {
+        throw new ConflictException('Document analysis cannot be retried');
+      }
+      const analysisId = randomUUID();
+      await transaction.documentAnalysis.create({
+        data: {
+          id: analysisId,
+          orderId: order.id,
+          orderFileId: file.id,
+          version: latest.version + 1,
+          analyzerVersion: DOCX_ANALYZER_VERSION,
+        },
+      });
+      await transaction.documentJob.create({
+        data: {
+          analysisId,
+          idempotencyKey: `analyze:${analysisId}:1`,
+        },
+      });
+      await transaction.orderEvent.create({
+        data: {
+          orderId: order.id,
+          type: 'DOCUMENT_ANALYSIS_RETRY_REQUESTED',
+          actorKind: OrderActorKind.USER,
+          actorUserId: user.id,
+          metadata: { analysisId, previousAnalysisId: latest.id },
+        },
+      });
+      return { analysisId };
+    });
   }
 }

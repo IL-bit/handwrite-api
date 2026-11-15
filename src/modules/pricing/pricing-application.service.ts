@@ -1,3 +1,4 @@
+import { blockingAnalysisWarnings } from '../document-processing/paper-size.js';
 import {
   ConflictException,
   ForbiddenException,
@@ -132,7 +133,7 @@ export class PricingApplicationService {
     ) {
       throw new ConflictException('Current document analysis is incomplete');
     }
-    if (array(analysis.warnings).length > 0) {
+    if (blockingAnalysisWarnings(analysis.warnings).length > 0) {
       throw new ConflictException('Document analysis has unresolved warnings');
     }
     if (

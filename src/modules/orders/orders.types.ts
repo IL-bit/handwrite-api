@@ -19,6 +19,10 @@ export interface OrderSummary {
   handwritingProfileId: string | null;
   fileName: string | null;
   analysisStatus: string | null;
+  /** Set only while the latest analysis of the current file is FAILED. */
+  analysisFailureCode: string | null;
+  analysisPaperSizes: unknown;
+  /** Set only for a COMPLETED analysis. */
   pageCount: number | null;
   hasA3: boolean;
   a3Accepted: boolean;

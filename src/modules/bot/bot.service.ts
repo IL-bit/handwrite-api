@@ -42,6 +42,11 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { UsersService } from '../users/users.service.js';
 import { OrdersService } from '../orders/orders.service.js';
 import { DocumentProcessingService } from '../document-processing/document-processing.service.js';
+import { describeAnalysisFailure } from '../document-processing/analysis-failure.js';
+import {
+  blockingAnalysisWarnings,
+  formatPaperSize,
+} from '../document-processing/paper-size.js';
 import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
 import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
 import { CatalogQueryService } from '../catalog/catalog-query.service.js';
@@ -73,6 +78,10 @@ import {
   type InvoiceIssueConflictCode,
 } from '../invoices/invoice-issue.errors.js';
 import { PaymentsService } from '../payments/payments.service.js';
+import {
+  isReceiptErrorCode,
+  type ReceiptErrorCode,
+} from '../payments/receipt-validator.service.js';
 import { PaymentReviewService } from '../payments/payment-review.service.js';
 import {
   TRANSACTION_ALREADY_SUBMITTED,
@@ -495,18 +504,22 @@ function parseUpdate(update: unknown): ParsedBotUpdate {
     let action: IncomingBotAction;
     if (isRecord(message.document)) {
       const document = message.document;
+      // Telegram may omit file_name and mime_type; downstream checks rely on
+      // the file signature, so missing metadata becomes empty strings.
       if (
         typeof document.file_id !== 'string' ||
-        typeof document.file_name !== 'string' ||
-        typeof document.mime_type !== 'string'
+        (document.file_name !== undefined &&
+          typeof document.file_name !== 'string') ||
+        (document.mime_type !== undefined &&
+          typeof document.mime_type !== 'string')
       ) {
         throw new InvalidTelegramUpdateError('Invalid document metadata');
       }
       action = {
         kind: 'document',
         fileId: document.file_id,
-        fileName: document.file_name,
-        mimeType: document.mime_type,
+        fileName: document.file_name ?? '',
+        mimeType: document.mime_type ?? '',
         fileSize: readSafeInteger(document.file_size, 'document size'),
       };
     } else if (Array.isArray(message.photo) && message.photo.length > 0) {
@@ -600,6 +613,20 @@ function parseUpdate(update: unknown): ParsedBotUpdate {
 function isUniqueConstraintError(error: unknown): boolean {
   return isRecord(error) && error.code === 'P2002';
 }
+
+/** Client-facing reason and fix for each card receipt rejection code. */
+const RECEIPT_REJECTION_REASONS: Record<ReceiptErrorCode, string> = {
+  RECEIPT_TOO_LARGE:
+    'Файл больше допустимого размера. Сохраните чек без лишних страниц или сожмите PDF.',
+  RECEIPT_NOT_PDF:
+    'Это не PDF-файл. Сохраните чек из приложения банка как PDF и отправьте его документом.',
+  RECEIPT_ACTIVE_CONTENT:
+    'Чек содержит активное содержимое (скрипты или вложенные файлы). Пришлите другой PDF — например, выгрузку чека заново из приложения банка.',
+  RECEIPT_UNREADABLE:
+    'Не удалось прочитать PDF. Сохраните чек заново из приложения банка и отправьте ещё раз.',
+  RECEIPT_TOO_MANY_PAGES:
+    'В PDF слишком много страниц (больше 20). Отправьте только страницу с чеком.',
+};
 
 @Injectable()
 export class BotService {
@@ -1043,6 +1070,30 @@ export class BotService {
     );
     if (orderContinuation !== null) {
       return this.continueOrder(update, user, orderContinuation[1] ?? '');
+    }
+    const orderReplaceDocument =
+      /^(?:order|event):redoc:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (orderReplaceDocument !== null) {
+      const response = await this.replaceDocumentForOrder(
+        update,
+        user,
+        orderReplaceDocument[1] ?? '',
+      );
+      return callback.startsWith('event:')
+        ? { ...response, presentation: 'new-screen' }
+        : response;
+    }
+    const orderReanalyze =
+      /^(?:order|event):reanalyze:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (orderReanalyze !== null) {
+      const response = await this.retryDocumentAnalysis(
+        update,
+        user,
+        orderReanalyze[1] ?? '',
+      );
+      return callback.startsWith('event:')
+        ? { ...response, presentation: 'new-screen' }
+        : response;
     }
     const orderPayment = /^order:pay:([a-z0-9-]{1,40})$/u.exec(callback);
     if (orderPayment !== null) {
@@ -2713,14 +2764,19 @@ export class BotService {
             summary.analysisStatus === 'PENDING' ||
             summary.analysisStatus === 'PROCESSING'
               ? 'Проверить анализ'
-              : pricingStep.capacityReview
-                ? '🔄 Проверить решение'
-                : quote !== null
-                  ? '🧾 Открыть расчёт'
-                  : pricingStep.readyForPricing
-                    ? '🧾 Рассчитать стоимость'
-                    : 'Продолжить оформление',
-          callback_data: `order:continue:${orderId}`,
+              : summary.analysisStatus === 'FAILED'
+                ? '📎 Заменить DOCX'
+                : pricingStep.capacityReview
+                  ? '🔄 Проверить решение'
+                  : quote !== null
+                    ? '🧾 Открыть расчёт'
+                    : pricingStep.readyForPricing
+                      ? '🧾 Рассчитать стоимость'
+                      : 'Продолжить оформление',
+          callback_data:
+            summary.analysisStatus === 'FAILED'
+              ? `order:redoc:${orderId}`
+              : `order:continue:${orderId}`,
         },
       ]);
     } else if (summary.status === 'AWAITING_PAYMENT') {
@@ -2834,7 +2890,7 @@ export class BotService {
       },
     });
     if (analysis === null) return false;
-    if (Array.isArray(analysis.warnings) && analysis.warnings.length > 0) {
+    if (blockingAnalysisWarnings(analysis.warnings).length > 0) {
       return false;
     }
     const content = this.record(analysis.contentSummary);
@@ -2879,6 +2935,12 @@ export class BotService {
     user: User,
     orderId: string,
   ): Promise<BotResponse> {
+    const blocked = await this.blockPaymentWithoutAnalysis(
+      update,
+      user,
+      orderId,
+    );
+    if (blocked !== null) return blocked;
     const invoice = await this.prisma.invoice.findFirst({
       where: {
         orderId,
@@ -10320,6 +10382,12 @@ export class BotService {
     const summary =
       knownSummary ?? (await this.orders.getSummary(user, orderId));
     if (summary.status === 'AWAITING_PAYMENT') {
+      const blocked = await this.blockPaymentWithoutAnalysis(
+        update,
+        user,
+        orderId,
+      );
+      if (blocked !== null) return blocked;
       return this.resumePayment(update, user, orderId);
     }
     if (summary.status !== 'CREATED' && summary.status !== 'CONFIGURING') {
@@ -10382,10 +10450,9 @@ export class BotService {
       );
     }
     if (summary.analysisStatus === 'FAILED') {
-      return this.reply(
-        update,
-        'Документ не удалось достоверно проанализировать. Замените DOCX.',
-      );
+      // One screen in place of the current one: the worker notification is
+      // the only separate message about a failed analysis.
+      return this.analysisFailedScreen(update, orderId, summary);
     }
     if (summary.analysisStatus === 'COMPLETED') {
       const analysis = await this.prisma.documentAnalysis.findFirst({
@@ -10410,11 +10477,35 @@ export class BotService {
             .map((paper) => this.record(paper)?.name)
             .filter((name): name is string => typeof name === 'string')
         : [];
-      const warnings = Array.isArray(analysis?.warnings)
-        ? analysis.warnings.filter(
-            (warning): warning is string => typeof warning === 'string',
-          )
+      const warnings = blockingAnalysisWarnings(analysis?.warnings);
+      const normalizedPapers = Array.isArray(analysis?.paperSizes)
+        ? analysis.paperSizes
+            .map((paper) => this.record(paper))
+            .filter(
+              (paper): paper is Record<string, unknown> =>
+                paper?.normalized === true &&
+                typeof paper.sourceWidthMm === 'number' &&
+                typeof paper.sourceHeightMm === 'number',
+            )
         : [];
+      const normalizedNote =
+        normalizedPapers.length === 0
+          ? []
+          : [
+              '',
+              `ℹ️ Размер страницы ${[
+                ...new Set(
+                  normalizedPapers.map((paper) =>
+                    formatPaperSize({
+                      width: paper.sourceWidthMm as number,
+                      height: paper.sourceHeightMm as number,
+                    }),
+                  ),
+                ),
+              ].join(
+                ', ',
+              )} будет приведён к A4: текст разместится на листе A4.`,
+            ];
       const text = [
         '<b>📄 Анализ документа</b>',
         '',
@@ -10426,6 +10517,7 @@ export class BotService {
         `Цветной текст: ${typeof content?.textColors === 'number' && content.textColors > 0 ? 'есть' : 'нет'}`,
         `Подчёркивание: ${content?.underline === true ? 'есть' : 'нет'}`,
         `Заголовки: ${typeof content?.headings === 'number' && content.headings > 0 ? 'есть' : 'нет'}`,
+        ...normalizedNote,
       ].join('\n');
       if (warnings.length > 0) {
         await this.setSession(
@@ -10910,6 +11002,12 @@ export class BotService {
     ) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
+    const blocked = await this.blockPaymentWithoutAnalysis(
+      update,
+      user,
+      session.orderId,
+    );
+    if (blocked !== null) return blocked;
     const pendingInvoice = await this.prisma.invoice.findFirst({
       where: {
         orderId: session.orderId,
@@ -11167,6 +11265,12 @@ export class BotService {
     );
     if (code === INVOICE_ISSUE_CONFLICT.RESERVATION_EXPIRED) {
       return this.reservationExpiredScreen(update, orderId, method);
+    }
+    if (code === INVOICE_ISSUE_CONFLICT.DOCUMENT_NOT_ANALYZED) {
+      return (
+        (await this.blockPaymentWithoutAnalysis(update, user, orderId)) ??
+        this.orderCardAfterPaymentConflict(update, user, orderId)
+      );
     }
     if (
       code === INVOICE_ISSUE_CONFLICT.NOT_DRAFT ||
@@ -11540,19 +11644,38 @@ export class BotService {
       return this.paymentTermsConsentScreen(update);
     }
     if (invoice.paymentMethod !== PaymentMethod.USDT_TRC20) {
-      if (
-        update.action.kind !== 'document' ||
-        !update.action.fileName.toLowerCase().endsWith('.pdf')
-      ) {
-        return this.reply(update, 'Чек принимается только в формате PDF.');
+      if (update.action.kind !== 'document') {
+        return this.receiptRejectedScreen(update, session.orderId, null);
       }
+      // The content is checked by signature; Telegram may omit the
+      // extension or declare `application/x-pdf` / an empty type.
       const stream = await this.telegramFiles.download(update.action.fileId);
-      await this.payments.submitBankReceipt(user, invoice.publicId, {
-        originalName: update.action.fileName,
-        declaredMimeType: update.action.mimeType,
-        declaredSize: update.action.fileSize,
-        stream,
-      });
+      try {
+        await this.payments.submitBankReceipt(user, invoice.publicId, {
+          originalName: update.action.fileName,
+          declaredMimeType: update.action.mimeType,
+          declaredSize: update.action.fileSize,
+          stream,
+        });
+      } catch (error) {
+        if (error instanceof BadRequestException) {
+          this.logger.warn(
+            {
+              orderId: session.orderId,
+              errorCode: isReceiptErrorCode(error.message)
+                ? error.message
+                : 'RECEIPT_REJECTED',
+            },
+            'Bank receipt rejected',
+          );
+          return this.receiptRejectedScreen(
+            update,
+            session.orderId,
+            error.message,
+          );
+        }
+        throw error;
+      }
       await this.clearSession(user.id);
       return this.screen(
         update,
@@ -11639,6 +11762,147 @@ export class BotService {
       update,
       '<b>✅ Оплата отправлена на проверку</b>\n\nХеш транзакции и скриншот получены. Администратор сверит перевод вручную, мы сообщим результат отдельно.',
       navigationKeyboard([], BOT_CALLBACKS.MY_ORDERS),
+    );
+  }
+
+  /**
+   * Invariant «no payment without a COMPLETED analysis of the current file»:
+   * when it is broken the unpaid invoice is cancelled, the order returns to
+   * CONFIGURING and the client sees the document step instead of payment.
+   */
+  private async blockPaymentWithoutAnalysis(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse | null> {
+    if (this.invoices === undefined) return null;
+    if (await this.invoices.ensurePayableDocument(user, orderId)) return null;
+    this.logger.warn(
+      { orderId, errorCode: 'PAYMENT_BLOCKED_DOCUMENT_NOT_ANALYZED' },
+      'Payment blocked: the current document has no completed analysis',
+    );
+    const response = await this.resolveOrderStep(update, user, orderId);
+    const notice =
+      'ℹ️ Оплата недоступна: документ в заказе не прошёл анализ. Счёт отменён — замените DOCX, и мы пересчитаем стоимость.';
+    return response.text === undefined
+      ? response
+      : { ...response, text: `${notice}\n\n${response.text}` };
+  }
+
+  /** «Анализ не удался: <причина>» with what to do and how to recover. */
+  private analysisFailedScreen(
+    update: ParsedBotUpdate,
+    orderId: string,
+    summary: Pick<
+      OrderSummaryView,
+      'fileName' | 'analysisFailureCode' | 'analysisPaperSizes'
+    >,
+  ): BotResponse {
+    const failure = describeAnalysisFailure(
+      summary.analysisFailureCode,
+      summary.analysisPaperSizes,
+    );
+    const rows: BotInlineKeyboard['inline_keyboard'] = [];
+    if (failure.retryable) {
+      rows.push([
+        {
+          text: '🔄 Повторить анализ',
+          callback_data: `order:reanalyze:${orderId}`,
+        },
+      ]);
+    }
+    rows.push([
+      {
+        text: '📎 Заменить DOCX',
+        callback_data: BOT_CALLBACKS.ORDER_REPLACE_DOCUMENT,
+      },
+    ]);
+    return this.screen(
+      update,
+      [
+        '<b>⚠️ Анализ не удался</b>',
+        '',
+        `Файл: ${escapeHtml(summary.fileName ?? 'DOCX')}`,
+        '',
+        escapeHtml(failure.reason),
+        escapeHtml(failure.action),
+        '',
+        'Новый файл можно отправить прямо в этот чат.',
+      ].join('\n'),
+      navigationKeyboard(rows),
+    );
+  }
+
+  /** «🔄 Повторить анализ»: analyzes the current file again. */
+  private async retryDocumentAnalysis(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    if (this.documents === undefined) {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    try {
+      await this.documents.retryAnalysis(user, orderId);
+    } catch (error) {
+      if (error instanceof ConflictException) {
+        return this.resolveOrderStep(update, user, orderId);
+      }
+      throw error;
+    }
+    return this.resolveOrderStep(update, user, orderId);
+  }
+
+  /** «📎 Заменить DOCX» from a card or notification: binds the order first. */
+  private async replaceDocumentForOrder(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    if (this.orders === undefined) {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    const summary = await this.orders.getSummary(user, orderId);
+    if (summary.status !== 'CREATED' && summary.status !== 'CONFIGURING') {
+      return this.showOrderCard(update, user, orderId);
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_DOCUMENT,
+      orderId,
+      undefined,
+      {},
+    );
+    return this.replaceDocument(update, user);
+  }
+
+  /**
+   * The card receipt was not accepted: names the reason and keeps the client
+   * in AWAITING_PAYMENT_EVIDENCE so another file can be sent right away.
+   */
+  private receiptRejectedScreen(
+    update: ParsedBotUpdate,
+    orderId: string,
+    code: string | null,
+  ): BotResponse {
+    const reason = isReceiptErrorCode(code)
+      ? RECEIPT_REJECTION_REASONS[code]
+      : code === null
+        ? 'Чек принимается файлом PDF (документом, не фото).'
+        : 'Не удалось принять файл. Сохраните чек заново из приложения банка и отправьте PDF ещё раз.';
+    return this.screen(
+      update,
+      `<b>⚠️ Чек не принят</b>\n\n${escapeHtml(reason)}\n\nПросто отправьте другой PDF-файл в этот чат — заказ открывать заново не нужно.`,
+      navigationKeyboard([
+        [
+          {
+            text: '📎 Отправить другой файл',
+            callback_data: BOT_CALLBACKS.ORDER_PAYMENT_DONE,
+          },
+        ],
+        [{ text: '⬅️ К реквизитам', callback_data: `order:pay:${orderId}` }],
+        [{ text: '💬 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT }],
+      ]),
     );
   }
 

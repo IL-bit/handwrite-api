@@ -1,3 +1,4 @@
+import { describeAnalysisFailure } from '../document-processing/analysis-failure.js';
 import {
   Injectable,
   OnApplicationBootstrap,
@@ -475,7 +476,9 @@ export class TelegramTransport
       orderBy: { createdAt: 'asc' },
       include: {
         user: { select: { telegramId: true } },
-        documentAnalysis: { select: { orderId: true } },
+        documentAnalysis: {
+          select: { orderId: true, failureCode: true, paperSizes: true },
+        },
       },
     });
     if (notification === null) return;
@@ -500,31 +503,52 @@ export class TelegramTransport
     });
     if (claimed.count !== 1) return;
     try {
+      const orderId = notification.documentAnalysis.orderId;
+      const completed = notification.type === 'DOCUMENT_ANALYSIS_COMPLETED';
+      const failure = completed
+        ? null
+        : describeAnalysisFailure(
+            notification.documentAnalysis.failureCode,
+            notification.documentAnalysis.paperSizes,
+          );
       const text =
-        notification.type === 'DOCUMENT_ANALYSIS_COMPLETED'
+        failure === null
           ? 'Анализ DOCX завершён. Откройте заказ, чтобы посмотреть сводку.'
-          : 'DOCX не удалось достоверно проанализировать. Откройте заказ и замените файл.';
-      await this.bot.telegram.sendMessage(
-        notification.user.telegramId.toString(),
-        text,
-        {
-          reply_markup: {
-            inline_keyboard: [
+          : `⚠️ Анализ DOCX не удался\n\n${failure.reason}\n${failure.action}`;
+      const inline_keyboard =
+        failure === null
+          ? [
               [
                 {
                   text: '📦 Открыть заказ',
-                  callback_data: `event:order:${notification.documentAnalysis.orderId}`,
+                  callback_data: `event:order:${orderId}`,
                 },
               ],
+              [{ text: '🏠 Главное меню', callback_data: 'event:home' }],
+            ]
+          : [
+              ...(failure.retryable
+                ? [
+                    [
+                      {
+                        text: '🔄 Повторить анализ',
+                        callback_data: `event:reanalyze:${orderId}`,
+                      },
+                    ],
+                  ]
+                : []),
               [
                 {
-                  text: '🏠 Главное меню',
-                  callback_data: 'event:home',
+                  text: '📎 Заменить DOCX',
+                  callback_data: `event:redoc:${orderId}`,
                 },
               ],
-            ],
-          },
-        },
+              [{ text: '🏠 Главное меню', callback_data: 'event:home' }],
+            ];
+      await this.bot.telegram.sendMessage(
+        notification.user.telegramId.toString(),
+        text,
+        { reply_markup: { inline_keyboard } },
       );
       await this.prisma.telegramNotification.update({
         where: { id: notification.id },
