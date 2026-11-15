@@ -45,7 +45,7 @@ export class CapacityService {
     });
     if (order === null) throw new NotFoundException('Order not found');
     if (order.urgency === null || order.requestedDeadline === null) {
-      throw new ConflictException('Deadline and urgency are required');
+      throw new ConflictException('ORDER_DEADLINE_REQUIRED');
     }
     const urgency = order.urgency;
     const requestedDeadline = order.requestedDeadline;
@@ -90,16 +90,17 @@ export class CapacityService {
       estimate.estimatedDurationSeconds === null ||
       estimate.earliestFeasibleCompletion === null
     ) {
-      throw new ConflictException('Capacity estimate is incomplete');
+      throw new ConflictException('CAPACITY_ESTIMATE_INCOMPLETE');
     }
     let reservation;
     let reservedEstimate = estimate;
     try {
       const result = await this.prisma.$transaction(
         async (transaction) => {
-          await transaction.$queryRaw`
-            SELECT pg_advisory_xact_lock(${CAPACITY_RESERVATION_LOCK_ID})
-          `;
+          // pg_advisory_xact_lock() returns `void`; @prisma/adapter-pg cannot
+          // deserialize that column type in $queryRaw (UnsupportedNativeDataType),
+          // so the lock must be taken with $executeRaw like everywhere else.
+          await transaction.$executeRaw`SELECT pg_advisory_xact_lock(${CAPACITY_RESERVATION_LOCK_ID})`;
           const lockedEstimate = await this.estimator.estimate(orderId, now);
           if (
             lockedEstimate.status !== 'FEASIBLE' ||

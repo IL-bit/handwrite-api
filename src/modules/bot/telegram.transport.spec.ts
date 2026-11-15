@@ -121,4 +121,101 @@ describe('TelegramTransport', () => {
       4,
     );
   });
+
+  function createTransport(botService: Record<string, unknown>) {
+    const values = {
+      TELEGRAM_ENABLED: true,
+      TELEGRAM_TRANSPORT: 'webhook',
+      TELEGRAM_BOT_TOKEN: 'placeholder',
+    } as const;
+    const config = { get: jest.fn((key: keyof typeof values) => values[key]) };
+    const transport = new TelegramTransport(
+      config as never,
+      botService as never,
+      { info: jest.fn(), warn: jest.fn() } as never,
+    );
+    const telegram = (
+      transport as unknown as { bot: { telegram: Record<string, jest.Mock> } }
+    ).bot.telegram;
+    telegram.answerCbQuery = jest.fn().mockResolvedValue(true);
+    telegram.editMessageText = jest.fn().mockResolvedValue(true);
+    telegram.editMessageReplyMarkup = jest.fn().mockResolvedValue(true);
+    telegram.deleteMessage = jest.fn().mockResolvedValue(true);
+    telegram.sendMessage = jest.fn().mockResolvedValue({ message_id: 90 });
+    return { transport, telegram };
+  }
+
+  const urgencyCallback = {
+    update_id: 12,
+    callback_query: {
+      id: 'callback-12',
+      from: { id: 42, is_bot: false, first_name: 'User' },
+      message: { message_id: 77, chat: { id: 42, type: 'private' } },
+      data: 'order:urgency:standard',
+    },
+  };
+
+  it('answers a failed callback once and shows the failure screen', async () => {
+    const { transport, telegram } = createTransport({
+      getActiveScreen: jest.fn().mockResolvedValue(77),
+      reserveScreen: jest.fn().mockResolvedValue(5),
+      rememberReservedScreen: jest.fn().mockResolvedValue(true),
+      process: jest.fn().mockResolvedValue({
+        chatId: '42',
+        text: '<b>⚠️ Не удалось выполнить действие</b> Код обращения: <code>HW-00000C</code>',
+        parseMode: 'HTML',
+        presentation: 'new-screen',
+        callbackAnswer: 'Не удалось выполнить действие',
+        keyboard: { inline_keyboard: [] },
+      }),
+    });
+
+    await transport.handleWebhookUpdate(urgencyCallback);
+
+    expect(telegram.answerCbQuery).toHaveBeenCalledTimes(1);
+    expect(telegram.answerCbQuery).toHaveBeenCalledWith(
+      'callback-12',
+      'Не удалось выполнить действие',
+    );
+    expect(telegram.sendMessage).toHaveBeenCalledWith(
+      '42',
+      expect.stringContaining('Не удалось выполнить действие'),
+      expect.anything(),
+    );
+  });
+
+  it('answers a thrown callback once and still sends a visible message', async () => {
+    const { transport, telegram } = createTransport({
+      process: jest.fn().mockRejectedValue(new Error('boom')),
+    });
+
+    await transport.handleWebhookUpdate(urgencyCallback);
+
+    expect(telegram.answerCbQuery).toHaveBeenCalledTimes(1);
+    expect(telegram.answerCbQuery).toHaveBeenCalledWith(
+      'callback-12',
+      BOT_MESSAGES.TEMPORARY_ERROR,
+    );
+    expect(telegram.sendMessage).toHaveBeenCalledWith(
+      '42',
+      BOT_MESSAGES.TEMPORARY_ERROR,
+    );
+  });
+
+  it('delivers a toast-only acknowledgement instead of swallowing it', async () => {
+    const { transport, telegram } = createTransport({
+      process: jest.fn().mockResolvedValue({
+        chatId: '42',
+        callbackAnswer: 'Этот носитель сейчас недоступен.',
+      }),
+    });
+
+    await transport.handleWebhookUpdate(urgencyCallback);
+
+    expect(telegram.answerCbQuery).toHaveBeenCalledTimes(1);
+    expect(telegram.answerCbQuery).toHaveBeenCalledWith(
+      'callback-12',
+      'Этот носитель сейчас недоступен.',
+    );
+  });
 });

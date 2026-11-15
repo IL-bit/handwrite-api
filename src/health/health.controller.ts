@@ -12,7 +12,7 @@ import {
   type StoragePort,
 } from '../modules/storage/storage.port.js';
 
-export const REQUIRED_MIGRATION = '20261115120000_catalog_release_v3';
+export const REQUIRED_MIGRATION = '20261115200000_bot_session_screen_revision';
 
 interface ReadinessResponse {
   status: 'ok' | 'error';
