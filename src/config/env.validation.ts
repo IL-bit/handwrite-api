@@ -338,15 +338,13 @@ function readTrc20Wallet(value: unknown): string | undefined {
   return wallet;
 }
 
-function readOptionalInteger(
-  name: string,
-  value: unknown,
-  minimum: number,
-  maximum: number,
-): number | undefined {
-  if (value === undefined || value === null || value === '') return undefined;
-  return readInteger(name, value, minimum, minimum, maximum);
+/** `.env` files turn `NAME=` into an empty string: treat it as "not set". */
+function emptyAsUndefined(value: unknown): unknown {
+  return value === '' || value === null ? undefined : value;
 }
+
+export const DEFAULT_PAYMENT_RECEIPT_MAX_SIZE_BYTES = 10_000_000;
+export const DEFAULT_PAYMENT_RECEIPT_RETENTION_DAYS = 180;
 
 export function validateEnvironment(
   values: Record<string, unknown>,
@@ -582,16 +580,20 @@ export function validateEnvironment(
       60,
       86_400,
     ),
+    // Safe defaults: without both values a bank card enabled in the admin bot
+    // stays hidden from clients (no receipt can be accepted). An explicit `0`
+    // still disables receipt uploads.
     PAYMENT_RECEIPT_MAX_SIZE_BYTES: readInteger(
       'PAYMENT_RECEIPT_MAX_SIZE_BYTES',
-      values.PAYMENT_RECEIPT_MAX_SIZE_BYTES,
-      0,
+      emptyAsUndefined(values.PAYMENT_RECEIPT_MAX_SIZE_BYTES),
+      DEFAULT_PAYMENT_RECEIPT_MAX_SIZE_BYTES,
       0,
       20_000_000,
     ),
-    PAYMENT_RECEIPT_RETENTION_DAYS: readOptionalInteger(
+    PAYMENT_RECEIPT_RETENTION_DAYS: readInteger(
       'PAYMENT_RECEIPT_RETENTION_DAYS',
-      values.PAYMENT_RECEIPT_RETENTION_DAYS,
+      emptyAsUndefined(values.PAYMENT_RECEIPT_RETENTION_DAYS),
+      DEFAULT_PAYMENT_RECEIPT_RETENTION_DAYS,
       1,
       3650,
     ),

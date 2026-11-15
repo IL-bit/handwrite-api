@@ -5,10 +5,19 @@ import {
   OnApplicationShutdown,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PaymentMethod, UserRole } from '../../../generated/prisma/enums.js';
+import {
+  PaymentMethod,
+  TelegramNotificationStatus,
+  UserRole,
+} from '../../../generated/prisma/enums.js';
 import type { EnvironmentVariables } from '../../../config/app.config.js';
 import { PrismaService } from '../../../database/prisma.service.js';
-import { bishkekDateKey, isAfterReminderTime } from './bishkek-time.js';
+import {
+  USDT_RATE_REMINDER_HOUR,
+  bishkekDateKey,
+  bishkekTimeOfDay,
+  isAfterReminderTime,
+} from './bishkek-time.js';
 import { ManualExchangeRateService } from './manual-exchange-rate.service.js';
 import {
   PaymentMethodConfigService,
@@ -18,6 +27,8 @@ import {
 const CHECK_INTERVAL_MS = 60_000;
 
 export const USDT_RATE_REMINDER_TYPE = 'USDT_RATE_REMINDER';
+/** Outbox row that only claims the day: never delivered to Telegram. */
+export const USDT_RATE_REMINDER_SKIPPED_TYPE = 'USDT_RATE_REMINDER_SKIPPED';
 
 export function usdtRateReminderKey(now: Date): string {
   return `usdt-rate-reminder:${bishkekDateKey(now)}`;
@@ -28,6 +39,8 @@ export function usdtRateReminderKey(now: Date): string {
  * row (`BotNotification`) has the idempotency key `usdt-rate-reminder:<date>`,
  * so restarts and parallel instances produce exactly one message per day.
  * If the bot was down at 12:00, the first check after 12:00 that day sends it.
+ * A rate already entered today after 12:00 makes the reminder pointless: the
+ * day is claimed with a delivered "skipped" row and nothing is sent.
  */
 @Injectable()
 export class UsdtRateReminderService
@@ -92,6 +105,26 @@ export class UsdtRateReminderService
     });
     if (existing !== null) return false;
     const rate = await this.rates.getEffective(now);
+    if (rate !== null && isEnteredTodayAfterReminder(rate.createdAt, now)) {
+      await this.prisma.botNotification.createMany({
+        data: [
+          {
+            userId: admin.id,
+            type: USDT_RATE_REMINDER_SKIPPED_TYPE,
+            idempotencyKey,
+            status: TelegramNotificationStatus.SENT,
+            payload: {
+              date: bishkekDateKey(now),
+              reason: 'RATE_ALREADY_ENTERED_TODAY',
+              rateId: rate.id,
+              rateCreatedAt: rate.createdAt.toISOString(),
+            },
+          },
+        ],
+        skipDuplicates: true,
+      });
+      return false;
+    }
     const result = await this.prisma.botNotification.createMany({
       data: [
         {
@@ -111,4 +144,13 @@ export class UsdtRateReminderService
     });
     return result.count === 1;
   }
+}
+
+/** The rate was created today (Bishkek) at or after the 12:00 reminder. */
+function isEnteredTodayAfterReminder(createdAt: Date, now: Date): boolean {
+  return (
+    bishkekDateKey(createdAt) === bishkekDateKey(now) &&
+    createdAt.getTime() >=
+      bishkekTimeOfDay(now, USDT_RATE_REMINDER_HOUR).getTime()
+  );
 }

@@ -12,6 +12,10 @@ import {
   TRANSACTION_ALREADY_SUBMITTED,
   TRANSACTION_HASH_INVALID,
 } from '../payments/payments.service.js';
+import {
+  INVOICE_ISSUE_CONFLICT,
+  InvoiceIssueConflictException,
+} from '../invoices/invoice-issue.errors.js';
 
 function asyncFn<A extends unknown[], R>(fn: (...args: A) => R) {
   return jest.fn((...args: A) => Promise.resolve().then(() => fn(...args)));
@@ -90,6 +94,10 @@ function harness(
     session?: Record<string, unknown> | null;
     invoice?: Record<string, unknown> | null;
     configs?: ConfigRow[];
+    /** Whether the order holds an unexpired capacity reservation. */
+    reservationHeld?: boolean;
+    /** Result of capacity.reserve(): `true` = a new hold was created. */
+    reserveSucceeds?: boolean;
   } = {},
 ) {
   const isAdmin = options.admin ?? false;
@@ -114,6 +122,8 @@ function harness(
     termsVersion:
       options.termsAccepted === false ? null : PAYMENT_TERMS_VERSION,
     invoice: options.invoice ?? null,
+    reservationHeld: options.reservationHeld ?? true,
+    reserveSucceeds: options.reserveSucceeds ?? true,
   };
   const user = () => ({
     id: 'user-id',
@@ -195,6 +205,14 @@ function harness(
     order: {
       findFirst: asyncFn(() => ({ publicId: 'HW-ORDER-1' })),
     },
+    capacityReservation: {
+      findFirst: asyncFn(() =>
+        state.reservationHeld ? { id: 'reservation-1' } : null,
+      ),
+    },
+    paymentAttempt: {
+      count: asyncFn(() => 0),
+    },
   };
   const active = (method: string) =>
     [...state.configs].reverse().find((row) => row.method === method) ?? null;
@@ -202,6 +220,7 @@ function harness(
     getActive: asyncFn((method: string) => active(method)),
     getAvailableMethods: asyncFn(() => [...state.available]),
     isBankFlowTechnicallyAllowed: () => true,
+    missingReceiptUploadVariables: () => [],
     countIssuedInvoices: asyncFn(() => 2),
     history: asyncFn(() => []),
     previousVersion: asyncFn(() => null),
@@ -286,6 +305,15 @@ function harness(
   const users = { upsertTelegramUser: asyncFn(user) };
   const logger = { warn: jest.fn(), info: jest.fn() };
   const orders = { findActiveDraft: asyncFn(() => null) };
+  const capacity = {
+    reserve: asyncFn(() => {
+      if (state.reserveSucceeds) state.reservationHeld = true;
+      return {
+        estimate: { status: state.reserveSucceeds ? 'FEASIBLE' : 'INFEASIBLE' },
+        reservation: state.reserveSucceeds ? { id: 'reservation-2' } : null,
+      };
+    }),
+  };
   const positional: unknown[] = [
     prisma,
     users,
@@ -296,6 +324,7 @@ function harness(
     telegramFiles,
   ];
   while (positional.length < 22) positional.push(undefined);
+  positional[20] = capacity;
   positional.push(invoices, payments);
   while (positional.length < 30) positional.push(undefined);
   positional.push(paymentConfigs, exchangeRates);
@@ -309,6 +338,8 @@ function harness(
     invoices,
     payments,
     prisma,
+    capacity,
+    logger,
     run: async (update: unknown) =>
       (await service.process(update)) as BotResponse,
   };
@@ -657,5 +688,257 @@ describe('USDT payment evidence', () => {
       }),
     );
     expect(done.text).toContain('Оплата отправлена на проверку');
+  });
+});
+
+describe('client payment issuance recovery', () => {
+  const awaitingMethod = {
+    state: 'AWAITING_PAYMENT_METHOD',
+    orderId: ORDER_ID,
+  };
+  const initialDraft = {
+    ...invoiceDraft,
+    orderId: ORDER_ID,
+    kind: 'INITIAL',
+    amountKgs: new Prisma.Decimal('16.50'),
+  };
+  const usdtIssued = {
+    ...initialDraft,
+    status: 'ISSUED',
+    paymentMethod: 'USDT_TRC20',
+    amountUsdt: new Prisma.Decimal('0.185811'),
+    exchangeRate: new Prisma.Decimal('88.8'),
+    paymentDetailsSnapshot: {
+      method: 'USDT_TRC20',
+      network: 'TRC20',
+      walletAddress: WALLET,
+      instructionVersion: 2,
+    },
+  };
+  const expired = () =>
+    new InvoiceIssueConflictException(
+      INVOICE_ISSUE_CONFLICT.RESERVATION_EXPIRED,
+    );
+
+  it('re-reserves an expired hold and issues USDT in the same click', async () => {
+    const h = harness({
+      session: awaitingMethod,
+      invoice: { ...initialDraft },
+      available: ['BANK_CARD', 'USDT_TRC20'],
+      reservationHeld: false,
+    });
+    h.invoices.issueInvoice
+      .mockImplementationOnce(() => Promise.reject(expired()))
+      .mockImplementationOnce(() => Promise.resolve({ ...usdtIssued }));
+    const response = await h.run(
+      callback(CLIENT_TG, BOT_CALLBACKS.ORDER_PAYMENT_USDT),
+    );
+    expect(h.capacity.reserve).toHaveBeenCalledWith(
+      expect.anything(),
+      ORDER_ID,
+    );
+    expect(h.invoices.issueInvoice).toHaveBeenCalledTimes(2);
+    expect(response.text).toContain('₮ Оплата USDT');
+    expect(response.text).toContain('0.185811 USDT');
+    expect(response.text).toContain('1 USDT = 88.80 KGS');
+    expect(response.text).toContain(WALLET);
+    expect(JSON.stringify(response.keyboard)).toContain('Скопировать кошелёк');
+    expect(response.text).not.toContain('Состояние изменилось');
+    expect(h.state.session?.state).toBe('AWAITING_PAYMENT_EVIDENCE');
+  });
+
+  it('shows «Бронь срока истекла» when the hold cannot be renewed', async () => {
+    const h = harness({
+      session: awaitingMethod,
+      invoice: { ...initialDraft },
+      available: ['BANK_CARD', 'USDT_TRC20'],
+      reservationHeld: false,
+      reserveSucceeds: false,
+    });
+    h.invoices.issueInvoice.mockImplementation(() => Promise.reject(expired()));
+    const response = await h.run(
+      callback(CLIENT_TG, BOT_CALLBACKS.ORDER_PAYMENT_USDT),
+    );
+    expect(response.text).toContain('⏳ Бронь срока истекла');
+    expect(response.text).toContain('Пересчитаем срок и сумму');
+    expect(response.text).not.toContain('Состояние изменилось');
+    const buttons = JSON.stringify(response.keyboard);
+    expect(buttons).toContain('🔄 Пересчитать срок');
+    expect(buttons).toContain(`order:v:${ORDER_ID}`);
+    expect(h.invoices.issueInvoice).toHaveBeenCalledTimes(1);
+    expect(h.logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        errorCode: 'PAYMENT_ISSUE_INVOICE_RESERVATION_EXPIRED',
+        errorMessage: 'Capacity reservation is stale or expired',
+      }),
+      'Invoice issuance conflict',
+    );
+  });
+
+  it('does not offer payment buttons once the hold has expired', async () => {
+    const h = harness({
+      session: awaitingMethod,
+      invoice: { ...initialDraft },
+      available: ['BANK_CARD', 'USDT_TRC20'],
+      reservationHeld: false,
+      reserveSucceeds: false,
+    });
+    const blocked = await h.run(callback(CLIENT_TG, `order:pay:${ORDER_ID}`));
+    expect(blocked.text).toContain('⏳ Бронь срока истекла');
+    expect(JSON.stringify(blocked.keyboard)).not.toContain(
+      BOT_CALLBACKS.ORDER_PAYMENT_USDT,
+    );
+
+    h.state.reserveSucceeds = true;
+    const renewed = await h.run(callback(CLIENT_TG, `order:pay:${ORDER_ID}`));
+    expect(renewed.text).toContain('💳 Оплата заказа');
+    expect(JSON.stringify(renewed.keyboard)).toContain(
+      BOT_CALLBACKS.ORDER_PAYMENT_USDT,
+    );
+  });
+
+  it('shows the invoice already issued by card instead of a generic error', async () => {
+    const h = harness({
+      session: awaitingMethod,
+      available: ['BANK_CARD', 'USDT_TRC20'],
+      invoice: {
+        ...initialDraft,
+        status: 'ISSUED',
+        paymentMethod: 'BANK_CARD',
+        paymentDetailsSnapshot: {
+          method: 'BANK_CARD',
+          cardNumber: '4111111111111111',
+          recipient: 'Илья.В',
+          bankName: 'MBANK',
+          instructionVersion: 2,
+        },
+      },
+    });
+    h.invoices.issueInvoice.mockImplementation(() =>
+      Promise.reject(
+        new InvoiceIssueConflictException(INVOICE_ISSUE_CONFLICT.NOT_DRAFT),
+      ),
+    );
+    const response = await h.run(
+      callback(CLIENT_TG, BOT_CALLBACKS.ORDER_PAYMENT_USDT),
+    );
+    expect(response.text).toContain('💳 Оплата по карте');
+    expect(response.text).toContain('уже выставлен счёт: Банковская карта');
+    expect(response.text).toContain('4111 1111 1111 1111');
+    expect(response.text).not.toContain('Состояние изменилось');
+    const buttons = JSON.stringify(response.keyboard);
+    expect(buttons).toContain('🔁 Сменить способ оплаты');
+    expect(buttons).toContain(`event:reinvoice:${ORDER_ID}`);
+  });
+
+  it('retries a lost version race once', async () => {
+    const h = harness({
+      session: awaitingMethod,
+      invoice: { ...initialDraft },
+      available: ['USDT_TRC20'],
+    });
+    h.invoices.issueInvoice
+      .mockImplementationOnce(() =>
+        Promise.reject(
+          new InvoiceIssueConflictException(
+            INVOICE_ISSUE_CONFLICT.VERSION_CONFLICT,
+          ),
+        ),
+      )
+      .mockImplementationOnce(() => Promise.resolve({ ...usdtIssued }));
+    const response = await h.run(
+      callback(CLIENT_TG, BOT_CALLBACKS.ORDER_PAYMENT_USDT),
+    );
+    expect(h.invoices.issueInvoice).toHaveBeenCalledTimes(2);
+    expect(response.text).toContain('₮ Оплата USDT');
+  });
+
+  it('answers an unknown conflict with «Не удалось выдать реквизиты»', async () => {
+    const h = harness({
+      session: awaitingMethod,
+      invoice: { ...initialDraft },
+      available: ['USDT_TRC20'],
+    });
+    h.invoices.issueInvoice.mockImplementation(() =>
+      Promise.reject(new ConflictException('Something else')),
+    );
+    const response = await h.run(
+      callback(CLIENT_TG, BOT_CALLBACKS.ORDER_PAYMENT_USDT),
+    );
+    expect(response.text).toContain('Не удалось выдать реквизиты');
+    expect(response.text).not.toContain('Состояние изменилось');
+    const buttons = JSON.stringify(response.keyboard);
+    expect(buttons).toContain('📦 Открыть заказ');
+    expect(buttons).toContain(BOT_CALLBACKS.SUPPORT);
+  });
+
+  it('keeps PAYMENT_METHOD_UNAVAILABLE when the rate vanished between screen and click', async () => {
+    const h = harness({
+      session: awaitingMethod,
+      invoice: { ...initialDraft },
+      available: ['BANK_CARD', 'USDT_TRC20'],
+    });
+    const { ServiceUnavailableException } = await import('@nestjs/common');
+    h.invoices.issueInvoice.mockImplementation(() =>
+      Promise.reject(
+        new ServiceUnavailableException('USDT exchange rate is unavailable'),
+      ),
+    );
+    const response = await h.run(
+      callback(CLIENT_TG, BOT_CALLBACKS.ORDER_PAYMENT_USDT),
+    );
+    expect(response.callbackAnswer).toBe(
+      BOT_MESSAGES.PAYMENT_METHOD_UNAVAILABLE,
+    );
+    expect(response.text).not.toContain('Функция пока недоступна');
+  });
+
+  it('shows the card number, recipient, bank and a copy button for «💳 Банковская карта»', async () => {
+    const h = harness({
+      session: awaitingMethod,
+      invoice: { ...initialDraft },
+      available: ['BANK_CARD', 'USDT_TRC20'],
+    });
+    h.invoices.issueInvoice.mockImplementationOnce(() =>
+      Promise.resolve({
+        ...initialDraft,
+        status: 'ISSUED',
+        paymentMethod: 'BANK_CARD',
+        paymentDetailsSnapshot: {
+          method: 'BANK_CARD',
+          cardNumber: '4111111111111111',
+          recipient: 'Илья.В',
+          bankName: 'MBANK',
+          instructionVersion: 2,
+        },
+      }),
+    );
+    const response = await h.run(
+      callback(CLIENT_TG, BOT_CALLBACKS.ORDER_PAYMENT_BANK),
+    );
+    expect(response.text).toContain('💳 Оплата по карте');
+    expect(response.text).toContain('4111 1111 1111 1111');
+    expect(response.text).toContain('Получатель: Илья.В');
+    expect(response.text).toContain('Банк: MBANK');
+    expect(JSON.stringify(response.keyboard)).toContain(
+      '📋 Скопировать номер карты',
+    );
+  });
+});
+
+describe('generic error handler', () => {
+  it('logs the conflict message for a support reference', async () => {
+    const h = harness({ admin: true });
+    h.paymentConfigs.getActive.mockImplementation(() =>
+      Promise.reject(new ConflictException('Some conflict')),
+    );
+    await h.run(callback(ADMIN_TG, BOT_CALLBACKS.ADMIN_PAYCFG));
+    expect(h.logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        errorCode: 'BOT_STATE_CONFLICT',
+        errorMessage: 'Some conflict',
+      }),
+      'Telegram action rejected',
+    );
   });
 });
