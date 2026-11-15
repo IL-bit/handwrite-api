@@ -173,7 +173,7 @@ describe('CatalogReadinessService', () => {
         expect.objectContaining({
           code: 'PUBLISHED_PRICING_MISSING',
           severity: CatalogIssueSeverity.BLOCKING,
-          repairAction: 'admin:pricing:draft',
+          repairAction: 'admin:catalog:release:preview',
         }),
       ]),
     );
@@ -243,6 +243,36 @@ describe('CatalogReadinessService', () => {
     );
   });
 
+  it('distinguishes a draft-only free A4 rule from a missing price', async () => {
+    const data = fixture();
+    delete data.published.rules.mediaPrices.a4_sheets;
+    data.draft = {
+      id: 'draft',
+      version: 2,
+      rules: {
+        ...data.published.rules,
+        mediaPrices: {
+          ...data.published.rules.mediaPrices,
+          a4_sheets: '0',
+        },
+      },
+    } as never;
+
+    const report = await service(data).check(now);
+
+    expect(report.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'A4_PRICE_DRAFT_ONLY',
+          entityId: 'a4_sheets',
+          state: 'FIXED_IN_DRAFT',
+          draftValue: '0',
+          repairAction: 'admin:pricing:draft',
+        }),
+      ]),
+    );
+  });
+
   it('rejects an incomplete tariff drawing mapping', async () => {
     const data = fixture();
     delete data.published.rules.drawingPricePerExtraByTariffVersion[
@@ -274,5 +304,71 @@ describe('CatalogReadinessService', () => {
     ).toBe(
       second.issues.find(({ code }) => code === 'TOOL_MISSING')?.fingerprint,
     );
+  });
+
+  it('keeps the store ready while a new non-canonical media waits in draft', async () => {
+    const data = fixture();
+    data.media.push({
+      id: 'a3_sheets',
+      code: 'A3_SHEETS',
+      kind: 'SEPARATE_SHEETS',
+      requiresMeeting: false,
+      isActive: true,
+      displayName: 'Листы A3',
+    } as never);
+    data.draft = {
+      id: 'draft',
+      version: 2,
+      rules: {
+        ...data.published.rules,
+        mediaPrices: { ...data.published.rules.mediaPrices, a3_sheets: '0' },
+      },
+    } as never;
+
+    const report = await service(data).check(now);
+
+    expect(report.ready).toBe(true);
+    expect(report.issues).toEqual([
+      expect.objectContaining({
+        code: 'MEDIA_PRICING_RULE_MISSING',
+        entityId: 'a3_sheets',
+        severity: CatalogIssueSeverity.WARNING,
+        state: 'FIXED_IN_DRAFT',
+      }),
+    ]);
+  });
+
+  it('still blocks a non-canonical active media with no price anywhere', async () => {
+    const data = fixture();
+    data.media.push({
+      id: 'a3_sheets',
+      code: 'A3_SHEETS',
+      kind: 'SEPARATE_SHEETS',
+      requiresMeeting: false,
+      isActive: true,
+      displayName: 'Листы A3',
+    } as never);
+
+    const report = await service(data).check(now);
+
+    expect(report.ready).toBe(false);
+    expect(report.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'MEDIA_PRICING_RULE_MISSING',
+          entityId: 'a3_sheets',
+          severity: CatalogIssueSeverity.BLOCKING,
+          state: 'MISSING',
+        }),
+      ]),
+    );
+  });
+
+  it('does not report a correct published free A4 as a problem', async () => {
+    const report = await service().check(now);
+
+    expect(
+      report.issues.filter((issue) => issue.code.startsWith('A4_')),
+    ).toEqual([]);
   });
 });

@@ -14,7 +14,10 @@ describe('OrdersService', () => {
           version: 1,
         }),
       },
-      invoice: { findFirst: jest.fn().mockResolvedValue(null) },
+      invoice: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        updateMany: jest.fn(),
+      },
       tariffVersion: {
         findFirst: jest.fn().mockResolvedValue({ id: 'tariff-id' }),
       },
@@ -139,6 +142,75 @@ describe('OrdersService', () => {
           productionHoldReason: 'HANDWRITING_NOT_READY',
           productionHoldAt: expect.any(Date),
         }),
+      }),
+    );
+  });
+
+  it('persists an A4 selection when its published price is explicitly zero', async () => {
+    const orderUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const transaction = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'order-id',
+          userId: 'user-id',
+          status: 'CONFIGURING',
+          version: 3,
+          mediaTypeId: null,
+        }),
+        updateMany: orderUpdateMany,
+        findUniqueOrThrow: jest.fn().mockResolvedValue({
+          id: 'order-id',
+          mediaTypeId: 'a4-id',
+        }),
+      },
+      invoice: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        updateMany: jest.fn(),
+      },
+      mediaType: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'a4-id',
+          code: 'A4_SHEETS',
+          kind: 'SEPARATE_SHEETS',
+          isActive: true,
+        }),
+      },
+      pricingConfigurationVersion: {
+        findFirst: jest.fn().mockResolvedValue({
+          rules: {
+            schemaVersion: 3,
+            quoteValidityMinutes: 60,
+            tariffPricesByVersion: { tariff: '15' },
+            drawingPricePerExtraByTariffVersion: { tariff: '12' },
+            mediaPrices: { 'a4-id': '0' },
+            urgencyCoefficients: { STANDARD: '1' },
+            roundingPolicy: { mode: 'HALF_UP', scale: 2 },
+          },
+        }),
+      },
+      priceQuote: { updateMany: jest.fn() },
+      capacityReservation: { updateMany: jest.fn() },
+      capacityReviewRequest: { updateMany: jest.fn() },
+      orderEvent: { create: jest.fn() },
+    };
+    const service = new OrdersService({
+      $transaction: jest.fn(
+        async (callback: (value: typeof transaction) => Promise<unknown>) =>
+          callback(transaction),
+      ),
+    } as never);
+
+    await expect(
+      service.selectMedia(
+        { id: 'user-id', role: UserRole.CLIENT, isBlocked: false } as never,
+        'order-id',
+        'a4-id',
+        'select-a4',
+      ),
+    ).resolves.toMatchObject({ mediaTypeId: 'a4-id' });
+    expect(orderUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ mediaTypeId: 'a4-id' }),
       }),
     );
   });

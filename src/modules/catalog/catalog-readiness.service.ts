@@ -24,6 +24,13 @@ import { SYSTEM_HANDWRITING_PROFILES } from './system-handwriting.js';
 import { SUPPORTED_TOOL_PRICING_CATEGORIES } from './catalog-pricing-admin.service.js';
 import { CATALOG_BOOTSTRAP_MANIFEST } from './catalog-bootstrap.manifest.js';
 
+const CANONICAL_MEDIA_CODES: ReadonlySet<string> = new Set(
+  CATALOG_BOOTSTRAP_MANIFEST.media.map(({ code }) => code),
+);
+const CANONICAL_TOOL_CODES: ReadonlySet<string> = new Set(
+  CATALOG_BOOTSTRAP_MANIFEST.tools.map(({ code }) => code),
+);
+
 export interface CatalogReadinessIssue {
   code: string;
   severity: CatalogIssueSeverity;
@@ -142,8 +149,8 @@ export class CatalogReadinessService
         explanation:
           'Текущие данные не соответствуют утверждённому catalog release.',
         affectedClientFlow: 'Стандартный заказ',
-        repairAction: 'admin:catalog:readiness',
-        repairLabel: '🔄 Повторить catalog release',
+        repairAction: 'admin:catalog:release:preview',
+        repairLabel: '🛠 Восстановить catalog release',
         ...(entityId === undefined ? {} : { entityId }),
         state: 'INVALID_VALUE',
         group: 'SYSTEM',
@@ -177,8 +184,8 @@ export class CatalogReadinessService
         explanation:
           'Клиентский расчёт нельзя выполнить без целиком опубликованного набора правил.',
         affectedClientFlow: 'Расчёт и оформление заказа',
-        repairAction: 'admin:pricing:draft',
-        repairLabel: '👁 Проверить и опубликовать прайс',
+        repairAction: 'admin:catalog:release:preview',
+        repairLabel: '🛠 Применить catalog release',
       });
     } else {
       try {
@@ -528,13 +535,18 @@ export class CatalogReadinessService
         repairLabel: '📄 Добавить носитель',
       });
     }
-    for (const item of activeMedia) {
+    for (const item of activeMedia.filter(
+      (candidate) => candidate.code !== 'A4_SHEETS',
+    )) {
       if (rules !== null && rules.mediaPrices?.[item.id] === undefined) {
         const draftValue = draftRules?.mediaPrices?.[item.id];
         add({
           code: 'MEDIA_PRICING_RULE_MISSING',
+          // A non-canonical item whose price waits in the draft is simply not
+          // offered to clients yet; it must not take the whole store down.
           severity:
-            item.kind === 'CLIENT_NOTEBOOK'
+            item.kind === 'CLIENT_NOTEBOOK' ||
+            (draftValue !== undefined && !CANONICAL_MEDIA_CODES.has(item.code))
               ? CatalogIssueSeverity.WARNING
               : CatalogIssueSeverity.BLOCKING,
           title:
@@ -569,6 +581,102 @@ export class CatalogReadinessService
       const item = media.find(
         (candidate) => candidate.code === definition.code,
       );
+      if (definition.code === 'A4_SHEETS') {
+        if (item === undefined) {
+          add({
+            code: 'A4_MEDIA_MISSING',
+            severity: CatalogIssueSeverity.BLOCKING,
+            title: 'Листы A4 отсутствуют',
+            explanation:
+              'Стартовый catalog release должен создать канонический носитель A4.',
+            affectedClientFlow: 'Выбор носителя и расчёт',
+            repairAction: 'admin:catalog:release:preview',
+            repairLabel: '🛠 Применить catalog release',
+            entityId: 'A4_SHEETS',
+            state: 'MISSING',
+            group: 'MEDIA',
+            scope: 'STANDARD_ORDER',
+          });
+          continue;
+        }
+        if (!item.isActive) {
+          add({
+            code: 'A4_MEDIA_INACTIVE',
+            severity: CatalogIssueSeverity.BLOCKING,
+            title: 'Листы A4 выключены',
+            explanation: 'Канонический носитель A4 должен быть активен.',
+            affectedClientFlow: 'Выбор носителя',
+            repairAction: 'admin:catalog:release:preview',
+            repairLabel: '🛠 Восстановить catalog release',
+            entityId: item.id,
+            state: 'PUBLISHED_BUT_ITEM_INACTIVE',
+            group: 'MEDIA',
+            scope: 'STANDARD_ORDER',
+          });
+        }
+        const publishedPrice = rules?.mediaPrices?.[item.id];
+        const draftPrice = draftRules?.mediaPrices?.[item.id];
+        if (publishedPrice === undefined) {
+          add({
+            code:
+              draftPrice !== undefined && this.decimalEquals(draftPrice, '0')
+                ? 'A4_PRICE_DRAFT_ONLY'
+                : 'A4_PRICE_MISSING',
+            severity: CatalogIssueSeverity.BLOCKING,
+            title:
+              draftPrice !== undefined && this.decimalEquals(draftPrice, '0')
+                ? 'A4 сохранён как бесплатный, но ещё не опубликован'
+                : 'Для A4 нет опубликованной цены',
+            explanation:
+              draftPrice !== undefined && this.decimalEquals(draftPrice, '0')
+                ? 'Клиенты увидят A4 без доплаты только после публикации общего черновика.'
+                : 'Бесплатность A4 должна быть явным опубликованным правилом со значением 0.',
+            affectedClientFlow: 'Выбор носителя и расчёт',
+            repairAction:
+              draftPrice !== undefined && this.decimalEquals(draftPrice, '0')
+                ? 'admin:pricing:draft'
+                : 'admin:catalog:release:preview',
+            repairLabel:
+              draftPrice !== undefined && this.decimalEquals(draftPrice, '0')
+                ? '📝 Открыть черновик'
+                : '🛠 Восстановить catalog release',
+            entityId: item.id,
+            state:
+              draftPrice !== undefined && this.decimalEquals(draftPrice, '0')
+                ? 'FIXED_IN_DRAFT'
+                : 'MISSING',
+            group: 'MEDIA',
+            scope: 'STANDARD_ORDER',
+            ...(draftPrice === undefined ? {} : { draftValue: draftPrice }),
+          });
+        } else if (!this.decimalEquals(publishedPrice, '0')) {
+          add({
+            code: 'A4_PRICE_INVALID',
+            severity: CatalogIssueSeverity.BLOCKING,
+            title: 'По утверждённой модели A4 должен быть бесплатным',
+            explanation:
+              'Опубликованная доплата A4 отличается от обязательного значения 0.',
+            affectedClientFlow: 'Расчёт заказа',
+            repairAction: 'admin:catalog:release:preview',
+            repairLabel: '🛠 Восстановить catalog release',
+            entityId: item.id,
+            state: 'INVALID_VALUE',
+            group: 'MEDIA',
+            scope: 'STANDARD_ORDER',
+          });
+        }
+        if (
+          item.kind !== definition.kind ||
+          item.requiresMeeting !== definition.requiresMeeting
+        ) {
+          addCanonicalIssue(
+            'CANONICAL_MEDIA_INVALID',
+            'Параметры A4 отличаются от утверждённого release',
+            item.id,
+          );
+        }
+        continue;
+      }
       if (
         item === undefined ||
         !item.isActive ||
@@ -620,7 +728,8 @@ export class CatalogReadinessService
           add({
             code: 'TOOL_CATEGORY_PRICING_MISSING',
             severity:
-              category === 'MAIN_TEXT'
+              category === 'MAIN_TEXT' &&
+              (draftValue === undefined || CANONICAL_TOOL_CODES.has(tool.code))
                 ? CatalogIssueSeverity.BLOCKING
                 : CatalogIssueSeverity.WARNING,
             title:

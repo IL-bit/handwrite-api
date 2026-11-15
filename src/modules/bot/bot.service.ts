@@ -31,6 +31,7 @@ import {
   TariffCode,
   ToolType,
   SupportTicketStatus,
+  PricingConfigurationStatus,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { UsersService } from '../users/users.service.js';
@@ -41,6 +42,8 @@ import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
 import { CatalogQueryService } from '../catalog/catalog-query.service.js';
 import { AutomatedHandwritingService } from '../handwriting/automated-handwriting.service.js';
 import { CatalogReadinessService } from '../catalog/catalog-readiness.service.js';
+import { CatalogBootstrapService } from '../catalog/catalog-bootstrap.service.js';
+import { CATALOG_BOOTSTRAP_MANIFEST } from '../catalog/catalog-bootstrap.manifest.js';
 import {
   CatalogPricingAdminService,
   SUPPORTED_TOOL_PRICING_CATEGORIES,
@@ -178,6 +181,62 @@ interface OrderFlowData {
 }
 
 class InvalidTelegramUpdateError extends Error {}
+
+const PRICING_RULE_LABELS: Record<string, string> = {
+  tariffPricesByVersion: 'цены тарифов',
+  drawingPricePerExtraByTariffVersion: 'доплаты за графику',
+  drawingPricesByTypeAndComplexity: 'цены рисунков',
+  toolChargesByToolAndCategory: 'правила инструментов',
+  mediaPrices: 'правила носителей',
+  handwritingCoefficients: 'коэффициенты почерка',
+  customHandwritingSetupPrices: 'подготовка почерка',
+  urgencyCoefficients: 'срочность',
+  roundingPolicy: 'округление',
+  quoteValidityMinutes: 'срок действия расчёта',
+  schemaVersion: 'версия схемы',
+};
+
+/** Human-readable per-section diff between published and draft rules. */
+export function pricingRuleChangeSummary(
+  published: unknown,
+  draft: unknown,
+): string[] {
+  const before = isRecord(published) ? published : {};
+  const after = isRecord(draft) ? draft : {};
+  const lines: string[] = [];
+  for (const key of [
+    ...new Set([...Object.keys(before), ...Object.keys(after)]),
+  ]) {
+    const label = PRICING_RULE_LABELS[key] ?? key;
+    const left = before[key];
+    const right = after[key];
+    if (isRecord(left) && isRecord(right) && key !== 'roundingPolicy') {
+      let added = 0;
+      let changed = 0;
+      let removed = 0;
+      for (const entry of new Set([
+        ...Object.keys(left),
+        ...Object.keys(right),
+      ])) {
+        if (!(entry in left)) added += 1;
+        else if (!(entry in right)) removed += 1;
+        else if (JSON.stringify(left[entry]) !== JSON.stringify(right[entry]))
+          changed += 1;
+      }
+      const parts = [
+        ...(added > 0 ? [`+${added}`] : []),
+        ...(changed > 0 ? [`~${changed}`] : []),
+        ...(removed > 0 ? [`−${removed}`] : []),
+      ];
+      if (parts.length > 0) lines.push(`${label}: ${parts.join(' ')}`);
+      continue;
+    }
+    if (JSON.stringify(left) !== JSON.stringify(right)) {
+      lines.push(`${label}: изменено`);
+    }
+  }
+  return lines;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -377,6 +436,7 @@ export class BotService {
     @Optional()
     private readonly customHandwriting?: AutomatedHandwritingService,
     @Optional() private readonly catalogReadiness?: CatalogReadinessService,
+    @Optional() private readonly catalogBootstrap?: CatalogBootstrapService,
     @Optional()
     private readonly catalogPricingAdmin?: CatalogPricingAdminService,
     @Optional() private readonly support?: SupportService,
@@ -2581,6 +2641,7 @@ export class BotService {
           `Цвет: ${escapeHtml(tool.color)}`,
           `Вариант: ${tool.variant === null ? 'не указан' : escapeHtml(tool.variant)}`,
           `Статус: ${tool.isActive ? 'Активен' : 'Неактивен'}`,
+          `Жизненный цикл: ${this.catalogLifecycle(tool.isActive, this.toolPricingSummary(publishedRules, tool.id), this.toolPricingSummary(draftRules, tool.id))}`,
           `Применение: за каждую найденную категорию текста`,
           `Опубликовано: ${this.toolPricingSummary(publishedRules, tool.id)}`,
           `В изменениях: ${this.toolPricingSummary(draftRules, tool.id)}`,
@@ -2618,6 +2679,7 @@ export class BotService {
           `Тип: ${media.kind === OrderMediaType.CLIENT_NOTEBOOK ? 'носитель клиента' : media.kind === OrderMediaType.SEPARATE_SHEETS ? 'материал сервиса' : 'не задан'}`,
           `Нужна встреча: ${media.requiresMeeting ? 'да' : 'нет'}`,
           `Статус: ${media.isActive ? 'Активен' : 'Неактивен'}`,
+          `Жизненный цикл: ${this.catalogLifecycle(media.isActive, this.mediaPricingSummary(publishedRules, media.id), this.mediaPricingSummary(draftRules, media.id))}`,
           `Применение: один раз за заказ`,
           `Опубликовано: ${this.mediaPricingSummary(publishedRules, media.id)}`,
           `В изменениях: ${this.mediaPricingSummary(draftRules, media.id)}`,
@@ -2743,6 +2805,19 @@ export class BotService {
   ): string {
     const value = this.record(rules?.mediaPrices)?.[mediaId];
     return typeof value === 'string' ? surchargeLabel(value) : 'не настроено';
+  }
+
+  private catalogLifecycle(
+    active: boolean,
+    published: string,
+    draft: string,
+  ): string {
+    if (!active) return 'Неактивно — скрыто от клиентов';
+    if (published !== 'не настроено') return 'Опубликовано — доступно клиентам';
+    if (draft !== 'не настроено') {
+      return 'Сохранено в черновик — клиенты ещё не видят';
+    }
+    return 'Не сохранено';
   }
 
   private async showHandwritingTechnicalDetails(
@@ -3159,6 +3234,7 @@ export class BotService {
               `${TOOL_CATEGORY_LABELS[category]}: ${surchargeLabel(String(charges[category]))}`,
           ),
           '',
+          'Статус: Не сохранено.',
           'После подтверждения инструмент будет создан, активирован и опубликован одной операцией. Клиенты сразу увидят его.',
         ].join('\n'),
         navigationKeyboard(
@@ -3205,6 +3281,7 @@ export class BotService {
         `Тип: ${flow.kind === OrderMediaType.CLIENT_NOTEBOOK ? 'носитель клиента' : 'материал сервиса'}`,
         `Доплата: ${surchargeLabel(flow.priceKgs)} один раз за заказ`,
         '',
+        'Статус: Не сохранено.',
         'После подтверждения носитель будет создан, активирован и опубликован одной операцией. Клиенты сразу увидят его.',
       ].join('\n'),
       navigationKeyboard(
@@ -3263,6 +3340,7 @@ export class BotService {
     update: ParsedBotUpdate,
     user: User,
     kind: 'tool' | 'media',
+    target: 'PUBLISH' | 'DRAFT' = 'PUBLISH',
   ): Promise<BotResponse> {
     if (this.catalogPricingAdmin === undefined) {
       return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
@@ -3279,9 +3357,16 @@ export class BotService {
     ) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
+    if (target === 'PUBLISH') {
+      const pendingDraft = await this.pendingPricingDraft();
+      if (pendingDraft !== null) {
+        return this.showCatalogCreationDraftChoice(update, kind, pendingDraft);
+      }
+    }
     const result =
       kind === 'tool'
         ? await this.catalogPricingAdmin.createTool(user, {
+            target,
             code: flow.code,
             displayName: flow.displayName,
             type: flow.type as ToolType,
@@ -3302,6 +3387,7 @@ export class BotService {
             >,
           })
         : await this.catalogPricingAdmin.createMedia(user, {
+            target,
             code: flow.code,
             displayName: flow.displayName,
             kind: flow.kind as OrderMediaType,
@@ -3340,12 +3426,45 @@ export class BotService {
     }
     await this.clearFlow(user.id);
     const itemId = result.item?.id;
+    if (target === 'DRAFT') {
+      return this.screen(
+        update,
+        [
+          '<b>🟡 Сохранено в черновик — клиенты ещё не видят</b>',
+          '',
+          `Цена позиции добавлена в черновик прайса v${result.publishedVersion}.`,
+          'Клиенты увидят позицию только после публикации всего черновика. Перед публикацией будет показан общий diff.',
+        ].join('\n'),
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '📝 Открыть черновик',
+                callback_data: BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+              },
+            ],
+            ...(itemId === undefined
+              ? []
+              : [
+                  [
+                    {
+                      text: '👁 Открыть карточку',
+                      callback_data: `admin:catalog:${kind}:${itemId}`,
+                    },
+                  ],
+                ]),
+          ],
+          `admin:catalog:${kind === 'tool' ? 'tools' : 'media'}`,
+        ),
+      );
+    }
     return this.screen(
       update,
       [
         `<b>✅ ${result.state === 'ALREADY_CREATED_WITH_SAME_RULE' ? 'Уже опубликовано' : flow.mode === 'edit' ? 'Изменения опубликованы' : 'Создано и опубликовано'}</b>`,
         '',
-        `Позиция активна в опубликованном прайсе v${result.publishedVersion} и доступна клиентам.`,
+        'Статус: Опубликовано — доступно клиентам.',
+        `Позиция активна в опубликованном прайсе v${result.publishedVersion}.`,
       ].join('\n'),
       navigationKeyboard(
         [
@@ -3365,6 +3484,72 @@ export class BotService {
     );
   }
 
+  private async pendingPricingDraft(): Promise<{
+    version: number;
+    changes: string[];
+  } | null> {
+    const draft = await this.prisma.pricingConfigurationVersion.findFirst({
+      where: { status: PricingConfigurationStatus.DRAFT },
+      orderBy: { version: 'desc' },
+      select: { version: true, rules: true },
+    });
+    if (draft === null) return null;
+    const published = await this.prisma.pricingConfigurationVersion.findFirst({
+      where: { status: PricingConfigurationStatus.PUBLISHED },
+      orderBy: { version: 'desc' },
+      select: { rules: true },
+    });
+    return {
+      version: draft.version,
+      changes: pricingRuleChangeSummary(published?.rules ?? null, draft.rules),
+    };
+  }
+
+  private showCatalogCreationDraftChoice(
+    update: ParsedBotUpdate,
+    kind: 'tool' | 'media',
+    draft: { version: number; changes: string[] },
+  ): BotResponse {
+    return this.screen(
+      update,
+      [
+        '<b>📝 Уже есть неопубликованный черновик прайса</b>',
+        '',
+        `Черновик v${draft.version} ждёт публикации. Чтобы не опубликовать чужие изменения незаметно, позиция пока не создана.`,
+        '',
+        '<b>Изменения в черновике</b>',
+        ...(draft.changes.length === 0
+          ? ['• отличий от опубликованного прайса нет']
+          : draft.changes.map((line) => `• ${escapeHtml(line)}`)),
+        '',
+        'Статус позиции: Не сохранено.',
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '📝 Продолжить текущий черновик',
+              callback_data: BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+            },
+          ],
+          [
+            {
+              text: '➕ Добавить позицию в текущий черновик',
+              callback_data: `admin:catalog:create:confirm:${kind}:draft`,
+            },
+          ],
+          [
+            {
+              text: '✖️ Отменить создание',
+              callback_data: `admin:catalog:create:cancel:${kind}`,
+            },
+          ],
+        ],
+        `admin:catalog:${kind === 'tool' ? 'tools' : 'media'}`,
+      ),
+    );
+  }
+
   private async handleCatalogCreateText(
     update: ParsedBotUpdate,
     user: User,
@@ -3378,6 +3563,17 @@ export class BotService {
           '<b>⚠️ Некорректный код</b>\n\nИспользуйте 2–64 символа: A–Z, цифры и подчёркивание; первый символ — буква.',
           navigationKeyboard([], BOT_CALLBACKS.ADMIN_CATALOG),
         );
+      }
+      const canonicalCodes = new Set<string>([
+        ...CATALOG_BOOTSTRAP_MANIFEST.tools.map(({ code }) => code),
+        ...CATALOG_BOOTSTRAP_MANIFEST.media.map(({ code }) => code),
+      ]);
+      if (canonicalCodes.has(text) && this.catalogBootstrap !== undefined) {
+        const release = await this.catalogBootstrap.preview();
+        if (release.state !== 'HEALTHY') {
+          await this.clearFlow(user.id);
+          return this.showCatalogReleasePreview(update, user);
+        }
       }
       const tool = flow.step === 'catalogToolCode';
       await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
@@ -4888,7 +5084,7 @@ export class BotService {
     if (this.catalogReadiness === undefined) {
       return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
     }
-    const report = await this.catalogReadiness.reconcile();
+    const report = await this.catalogReadiness.check();
     const pageSize = 8;
     const safePage = Math.max(
       0,
@@ -5006,6 +5202,264 @@ export class BotService {
               callback_data: BOT_CALLBACKS.ADMIN_CATALOG_READINESS,
             },
           ],
+          [
+            {
+              text: '🧾 Диагностика catalog release',
+              callback_data: BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_DIAGNOSTICS,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
+    );
+  }
+
+  private async showCatalogReleaseDiagnostics(
+    update: ParsedBotUpdate,
+  ): Promise<BotResponse> {
+    if (
+      this.catalogBootstrap === undefined ||
+      this.catalogReadiness === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const [diagnostics, readiness] = await Promise.all([
+      this.catalogBootstrap.diagnostics(),
+      this.catalogReadiness.check(),
+    ]);
+    const { preview, marker, lastError, verifyCode } = diagnostics;
+    const stateLabels: Record<string, string> = {
+      NOT_APPLIED: '⚪️ не применён',
+      HEALTHY: '✅ исправен',
+      DRIFTED: '🟠 данные отличаются от release',
+      CHECKSUM_CONFLICT: '⛔️ конфликт checksum',
+      FAILED: '❌ проверка невозможна',
+    };
+    const blocking = readiness.issues.filter(
+      (issue) => issue.severity === CatalogIssueSeverity.BLOCKING,
+    ).length;
+    const warnings = readiness.issues.length - blocking;
+    const lines = [
+      '<b>🧾 Диагностика catalog release</b>',
+      '',
+      `Release сборки: <code>${escapeHtml(preview.release)}</code> · <code>${escapeHtml(preview.checksumPrefix)}</code>`,
+      `Состояние: ${stateLabels[preview.state] ?? escapeHtml(preview.state)}`,
+      marker === null
+        ? 'Marker: отсутствует'
+        : `Marker: <code>${escapeHtml(marker.release ?? '?')}</code> · <code>${escapeHtml(marker.checksumPrefix ?? '?')}</code>${marker.repairedAt === null ? '' : ` · восстановлен ${escapeHtml(marker.repairedAt)}`}${marker.appliedAt === null ? '' : ` · применён ${escapeHtml(marker.appliedAt)}`}`,
+      `Verify: <code>${escapeHtml(verifyCode)}</code>`,
+      `Опубликованный прайс: ${preview.publishedVersion === null ? 'нет' : `v${preview.publishedVersion}`}`,
+      `Черновик прайса: ${preview.draftVersion === null ? 'нет' : `v${preview.draftVersion}`}`,
+      `Readiness: ${readiness.ready ? '✅ готов' : '❌ не готов'} · блокирующих ${blocking} · предупреждений ${warnings}`,
+      lastError === null
+        ? 'Последняя ошибка release: нет'
+        : `Последняя ошибка release: <code>${escapeHtml(lastError.code)}</code> (${escapeHtml(lastError.operation)}, ${escapeHtml(lastError.at)})`,
+      ...(preview.changes.length === 0
+        ? []
+        : [
+            '',
+            '<b>Отличия от release</b>',
+            ...preview.changes
+              .slice(0, 10)
+              .map((change) => `• <code>${escapeHtml(change.code)}</code>`),
+            ...(preview.changes.length > 10
+              ? [`• …ещё ${preview.changes.length - 10}`]
+              : []),
+          ]),
+    ];
+    const canRepair =
+      preview.state === 'NOT_APPLIED' || preview.state === 'DRIFTED';
+    return this.screen(
+      update,
+      lines.join('\n'),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '✔️ Выполнить verify',
+              callback_data: BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_DIAGNOSTICS,
+            },
+          ],
+          ...(canRepair
+            ? [
+                [
+                  {
+                    text: `🛠 Предпросмотр ${preview.state === 'NOT_APPLIED' ? 'применения' : 'восстановления'}`,
+                    callback_data: BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_PREVIEW,
+                  },
+                ],
+              ]
+            : []),
+        ],
+        BOT_CALLBACKS.ADMIN_CATALOG_READINESS,
+      ),
+    );
+  }
+
+  private async showCatalogReleasePreview(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.catalogBootstrap === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const preview = await this.catalogBootstrap.preview();
+    if (preview.state === 'CHECKSUM_CONFLICT') {
+      throw new ConflictException('CATALOG_RELEASE_CHECKSUM_CONFLICT');
+    }
+    if (preview.state === 'FAILED') {
+      throw new ConflictException('CATALOG_RELEASE_INSPECTION_FAILED');
+    }
+    if (preview.state === 'HEALTHY') {
+      return this.screen(
+        update,
+        [
+          '<b>✅ Catalog release исправен</b>',
+          '',
+          `Release: <code>${escapeHtml(preview.release)}</code>`,
+          `Checksum: <code>${escapeHtml(preview.checksumPrefix)}</code>`,
+          `Опубликованный прайс: ${preview.publishedVersion === null ? 'нет' : `v${preview.publishedVersion}`}`,
+          'Изменения не требуются.',
+        ].join('\n'),
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_CATALOG_READINESS),
+      );
+    }
+    await this.setAdminFlow(user.id, BotSessionState.ADMIN_PRICING_INPUT, {
+      step: 'catalogReleaseConfirmation',
+      release: preview.release,
+      checksumPrefix: preview.checksumPrefix,
+      expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    });
+    const changeLines = preview.changes
+      .slice(0, 12)
+      .map((change) => `• ${escapeHtml(change.summary)}`);
+    return this.screen(
+      update,
+      [
+        `<b>🛠 ${preview.state === 'NOT_APPLIED' ? 'Применить' : 'Восстановить'} catalog release</b>`,
+        '',
+        `Release: <code>${escapeHtml(preview.release)}</code>`,
+        `Checksum: <code>${escapeHtml(preview.checksumPrefix)}</code>`,
+        '',
+        '<b>Безопасный diff</b>',
+        ...changeLines,
+        ...(preview.changes.length > changeLines.length
+          ? [`• …ещё ${preview.changes.length - changeLines.length}`]
+          : []),
+        '',
+        'A4 и A5 будут бесплатными; Тетрадь 48 — +55 сом; Носитель клиента — +10 сом; Синяя ручка — без доплаты.',
+        `Черновик прайса: ${preview.draftVersion === null ? 'нет' : preview.retiresDraft ? `v${preview.draftVersion} будет заменён release; его снимок сохранится в журнале аудита` : `v${preview.draftVersion} не затрагивается`}.`,
+        'Исторические заказы, расчёты и счета не изменятся.',
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '✅ Применить',
+              callback_data: BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_CONFIRM,
+            },
+          ],
+          [
+            {
+              text: '✖️ Отмена',
+              callback_data: BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_CANCEL,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_CATALOG_READINESS,
+      ),
+    );
+  }
+
+  private async applyCatalogRelease(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      this.catalogBootstrap === undefined ||
+      this.catalogReadiness === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const session = await this.getSession(user.id);
+    const flow = this.record(session?.flowData);
+    if (
+      session?.state !== BotSessionState.ADMIN_PRICING_INPUT ||
+      flow?.step !== 'catalogReleaseConfirmation' ||
+      typeof flow.expiresAt !== 'string' ||
+      new Date(flow.expiresAt).getTime() <= Date.now()
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const before = await this.catalogBootstrap.preview();
+    if (
+      before.release !== flow.release ||
+      before.checksumPrefix !== flow.checksumPrefix
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    let result: Awaited<ReturnType<CatalogBootstrapService['repair']>>;
+    try {
+      result = await this.catalogBootstrap.repair(user);
+    } catch (error) {
+      const code = await this.catalogBootstrap.recordFailure(
+        'telegram-repair',
+        error,
+      );
+      this.logger.warn(
+        {
+          updateId: update.updateId.toString(),
+          actorUserId: user.id,
+          release: before.release,
+          action: before.state === 'NOT_APPLIED' ? 'apply' : 'repair',
+          result: code,
+          checksumPrefix: before.checksumPrefix,
+        },
+        'Catalog release action failed',
+      );
+      throw error;
+    }
+    await this.clearFlow(user.id);
+    const readiness = await this.catalogReadiness.check();
+    this.logger.info(
+      {
+        updateId: update.updateId.toString(),
+        actorUserId: user.id,
+        release: before.release,
+        action: before.state === 'NOT_APPLIED' ? 'apply' : 'repair',
+        result: result.changed ? 'changed' : 'noop',
+        pricingVersion: result.pricingVersion,
+        checksumPrefix: before.checksumPrefix,
+      },
+      'Catalog release action completed',
+    );
+    return this.screen(
+      update,
+      [
+        `<b>✅ Catalog release ${result.changed ? (before.state === 'NOT_APPLIED' ? 'применён' : 'восстановлен') : 'уже был исправен'}</b>`,
+        '',
+        `Прайс: ${result.pricingVersion === null ? 'без версии' : `v${result.pricingVersion}`}`,
+        'A4: активно, без доплаты',
+        'A5: активно, без доплаты',
+        'Тетрадь 48: +55 сом',
+        'Носитель клиента: +10 сом',
+        'Синяя ручка: без доплаты',
+        `Readiness: ${readiness.ready ? '✅ готов' : '❌ требует проверки'}`,
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '👁 Открыть клиентский каталог',
+              callback_data: BOT_CALLBACKS.NEW_ORDER,
+            },
+          ],
+          [
+            {
+              text: '🔄 Проверить снова',
+              callback_data: BOT_CALLBACKS.ADMIN_CATALOG_READINESS,
+            },
+          ],
         ],
         BOT_CALLBACKS.ADMIN_OPEN,
       ),
@@ -5017,6 +5471,19 @@ export class BotService {
     user: User,
     callback: string,
   ): Promise<BotResponse | null> {
+    if (callback === BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_PREVIEW) {
+      return this.showCatalogReleasePreview(update, user);
+    }
+    if (callback === BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_DIAGNOSTICS) {
+      return this.showCatalogReleaseDiagnostics(update);
+    }
+    if (callback === BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_CONFIRM) {
+      return this.applyCatalogRelease(update, user);
+    }
+    if (callback === BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_CANCEL) {
+      await this.clearFlow(user.id);
+      return this.showCatalogReadiness(update);
+    }
     const readinessPage = /^admin:catalog:readiness:p:(\d{1,4})$/u.exec(
       callback,
     );
@@ -5405,12 +5872,26 @@ export class BotService {
       );
     }
     const catalogCreateConfirm =
-      /^admin:catalog:create:confirm:(tool|media)$/u.exec(callback);
+      /^admin:catalog:create:confirm:(tool|media)(:draft)?$/u.exec(callback);
     if (catalogCreateConfirm !== null) {
       return this.completeCatalogCreation(
         update,
         user,
         catalogCreateConfirm[1] as 'tool' | 'media',
+        catalogCreateConfirm[2] === undefined ? 'PUBLISH' : 'DRAFT',
+      );
+    }
+    const catalogCreateCancel =
+      /^admin:catalog:create:cancel:(tool|media)$/u.exec(callback);
+    if (catalogCreateCancel !== null) {
+      await this.clearFlow(user.id);
+      return this.screen(
+        update,
+        '<b>✖️ Создание отменено</b>\n\nНичего не сохранено. Черновик прайса не изменён.',
+        navigationKeyboard(
+          [],
+          `admin:catalog:${catalogCreateCancel[1] === 'tool' ? 'tools' : 'media'}`,
+        ),
       );
     }
     const catalogCard =
@@ -10118,7 +10599,111 @@ export class BotService {
     let title: string;
     let description: string;
     let recoveryRows: BotInlineKeyboard['inline_keyboard'] = [];
-    if (error instanceof BadRequestException) {
+    const safeCode =
+      error instanceof Error && /^[A-Z][A-Z0-9_:-]{2,100}$/u.test(error.message)
+        ? error.message
+        : null;
+    const catalogErrors: Record<
+      string,
+      { title: string; description: string; action?: BotInlineButton }
+    > = {
+      PUBLISHED_PRICING_REQUIRED: {
+        title: 'Стартовый каталог ещё не применён',
+        description: 'Сначала примените стартовый каталог и прайс.',
+        action: {
+          text: '🛠 Применить catalog release',
+          callback_data: BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_PREVIEW,
+        },
+      },
+      CATALOG_RELEASE_MARKER_MISSING: {
+        title: 'Catalog release не применён',
+        description: 'Стартовый catalog release отсутствует в этой базе.',
+        action: {
+          text: '🛠 Применить catalog release',
+          callback_data: BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_PREVIEW,
+        },
+      },
+      CATALOG_RELEASE_DRIFTED: {
+        title: 'Catalog release требует восстановления',
+        description: 'Данные отличаются от утверждённого release.',
+        action: {
+          text: '🛠 Показать diff и восстановить',
+          callback_data: BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_PREVIEW,
+        },
+      },
+      CATALOG_RELEASE_CHECKSUM_CONFLICT: {
+        title: 'Конфликт catalog release',
+        description:
+          'Release marker повреждён или относится к другой сборке. Автоматическое изменение остановлено.',
+        action: {
+          text: '🩺 Открыть диагностику',
+          callback_data: BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_DIAGNOSTICS,
+        },
+      },
+      CATALOG_POST_COMMIT_VISIBILITY_FAILED: {
+        title: 'Позиция сохранена, но пока не видна клиенту',
+        description:
+          'Публикация завершилась, но контрольный клиентский запрос не увидел позицию. Повторите проверку.',
+        action: {
+          text: '🔄 Проверить каталог',
+          callback_data: BOT_CALLBACKS.ADMIN_CATALOG_READINESS,
+        },
+      },
+      OPERATION_ID_PAYLOAD_CONFLICT: {
+        title: 'Повторено старое действие',
+        description:
+          'Идентификатор операции уже использован с другими данными. Начните новый мастер.',
+        action: {
+          text: '📄 Открыть каталог',
+          callback_data: BOT_CALLBACKS.ADMIN_CATALOG,
+        },
+      },
+      CATALOG_RELEASE_INSPECTION_FAILED: {
+        title: 'Не удалось проверить catalog release',
+        description:
+          'Данные каталога нельзя прочитать или проверить. Изменения не выполнялись.',
+        action: {
+          text: '🩺 Открыть диагностику',
+          callback_data: BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_DIAGNOSTICS,
+        },
+      },
+      CATALOG_RELEASE_FAILED: {
+        title: 'Catalog release не выполнен',
+        description:
+          'Применение release остановлено, транзакция откатилась. Подробный код — в диагностике.',
+        action: {
+          text: '🩺 Открыть диагностику',
+          callback_data: BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_DIAGNOSTICS,
+        },
+      },
+      CATALOG_DRAFT_NOT_FOUND: {
+        title: 'Черновик уже опубликован или отменён',
+        description:
+          'Позиция не сохранена. Начните создание заново — бот предложит актуальный вариант.',
+        action: {
+          text: '📄 Открыть каталог',
+          callback_data: BOT_CALLBACKS.ADMIN_CATALOG,
+        },
+      },
+      CATALOG_UNRELATED_DRAFT_REQUIRED: {
+        title: 'Есть незавершённый черновик',
+        description:
+          'Сначала проверьте общий diff черновика. Чужие изменения не будут опубликованы автоматически.',
+        action: {
+          text: '📝 Открыть черновик',
+          callback_data: BOT_CALLBACKS.ADMIN_PRICING_DRAFT,
+        },
+      },
+    };
+    const catalogError =
+      safeCode === null ? undefined : catalogErrors[safeCode];
+    if (catalogError !== undefined) {
+      errorCode = safeCode ?? 'BOT_CATALOG_ERROR';
+      title = catalogError.title;
+      description = catalogError.description;
+      recoveryRows =
+        catalogError.action === undefined ? [] : [[catalogError.action]];
+    } else if (error instanceof BadRequestException) {
       errorCode = 'BOT_INVALID_INPUT';
       title = 'Проверьте введённые данные';
       const pricingValidation =
