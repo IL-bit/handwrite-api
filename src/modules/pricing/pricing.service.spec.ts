@@ -105,6 +105,16 @@ describe('PricingService', () => {
         rules,
       );
 
+    const freeA4 = calculate({});
+    expect(freeA4.totalKgs).toBe('33.00');
+    expect(
+      freeA4.lineItems.find((item) => item.kind === 'MEDIA'),
+    ).toMatchObject({
+      ruleCode: 'media:a4',
+      amountBeforeKgs: '0.00',
+      amountAfterKgs: '0.00',
+    });
+
     expect(
       calculate({
         drawings: [{ type: 'DRAWING', complexity: 'COMPLEX' }],

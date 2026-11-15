@@ -18,6 +18,7 @@ import { InvoicesModule } from '../invoices/invoices.module.js';
 import { PaymentsModule } from '../payments/payments.module.js';
 import { SupportService } from './support.service.js';
 import { HandwritingModule } from '../handwriting/handwriting.module.js';
+import { CatalogBootstrapModule } from '../catalog/catalog-bootstrap.module.js';
 
 @Module({
   imports: [
@@ -27,6 +28,7 @@ import { HandwritingModule } from '../handwriting/handwriting.module.js';
     DocumentProcessingModule,
     PricingModule,
     CatalogModule,
+    CatalogBootstrapModule,
     CompilerModule,
     ProductionModule,
     ArchiveModule,

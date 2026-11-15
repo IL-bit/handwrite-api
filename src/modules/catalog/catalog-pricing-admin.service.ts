@@ -34,14 +34,23 @@ const MAX_SURCHARGE_KGS = new Prisma.Decimal('1000000');
 
 export type CatalogPricingCreationState =
   | 'CREATED_ACTIVE_AND_PUBLISHED'
+  | 'ADDED_TO_DRAFT'
   | 'ALREADY_CREATED_WITH_SAME_RULE'
   | 'CONFLICTING_CODE';
+
+/**
+ * PUBLISH — create the item and publish its price immediately; refuses when an
+ * unrelated draft exists so foreign changes are never published implicitly.
+ * DRAFT — add the item price to the existing draft without publishing it.
+ */
+export type CatalogPricingTarget = 'PUBLISH' | 'DRAFT';
 
 interface BaseInput {
   code: string;
   displayName: string;
   operationId: string;
   itemId?: string;
+  target?: CatalogPricingTarget;
 }
 
 export interface CreateToolWithPricingInput extends BaseInput {
@@ -60,6 +69,7 @@ export interface CreateMediaWithPricingInput extends BaseInput {
 export interface CatalogPricingCreationResult<T> {
   state: CatalogPricingCreationState;
   item: T | null;
+  /** Published pricing version, or the draft version for ADDED_TO_DRAFT. */
   publishedVersion: number;
 }
 
@@ -97,6 +107,7 @@ export class CatalogPricingAdminService {
         ]),
       ) as Record<ContentCategory, string>,
       itemId: input.itemId ?? null,
+      target: input.target ?? 'PUBLISH',
     };
     const payloadChecksum = checksum({ kind: 'tool', ...normalized });
     const result = await this.prisma.$transaction(
@@ -154,10 +165,10 @@ export class CatalogPricingAdminService {
                   isActive: true,
                 },
               });
-        const published = await this.publishCatalogChange(
+        const published = await this.applyCatalogChange(
           transaction,
           actor,
-          input.operationId,
+          normalized.target,
           (rules) => {
             const charges = this.ruleMap(rules.toolChargesByToolAndCategory);
             for (const category of SUPPORTED_TOOL_PRICING_CATEGORIES) {
@@ -174,9 +185,13 @@ export class CatalogPricingAdminService {
           payloadChecksum,
           item.id,
           published.version,
+          normalized.target,
         );
         return {
-          state: 'CREATED_ACTIVE_AND_PUBLISHED' as const,
+          state:
+            normalized.target === 'DRAFT'
+              ? ('ADDED_TO_DRAFT' as const)
+              : ('CREATED_ACTIVE_AND_PUBLISHED' as const),
           item: { ...item, isActive: true },
           publishedVersion: published.version,
         };
@@ -187,7 +202,12 @@ export class CatalogPricingAdminService {
         timeout: 30_000,
       },
     );
-    if (result.state !== 'CONFLICTING_CODE' && result.item !== null) {
+    if (
+      result.state !== 'CONFLICTING_CODE' &&
+      result.state !== 'ADDED_TO_DRAFT' &&
+      normalized.target === 'PUBLISH' &&
+      result.item !== null
+    ) {
       const visibleByCategory = await Promise.all(
         SUPPORTED_TOOL_PRICING_CATEGORIES.map((category) =>
           this.query.listPricedTools(category),
@@ -221,6 +241,7 @@ export class CatalogPricingAdminService {
       requiresMeeting: input.kind === OrderMediaType.CLIENT_NOTEBOOK,
       priceKgs: this.money(input.priceKgs),
       itemId: input.itemId ?? null,
+      target: input.target ?? 'PUBLISH',
     };
     const payloadChecksum = checksum({ entity: 'media', ...normalized });
     const result = await this.prisma.$transaction(
@@ -277,10 +298,10 @@ export class CatalogPricingAdminService {
                   isActive: true,
                 },
               });
-        const published = await this.publishCatalogChange(
+        const published = await this.applyCatalogChange(
           transaction,
           actor,
-          input.operationId,
+          normalized.target,
           (rules) => {
             const prices = this.ruleMap(rules.mediaPrices);
             prices[item.id] = normalized.priceKgs;
@@ -295,9 +316,13 @@ export class CatalogPricingAdminService {
           payloadChecksum,
           item.id,
           published.version,
+          normalized.target,
         );
         return {
-          state: 'CREATED_ACTIVE_AND_PUBLISHED' as const,
+          state:
+            normalized.target === 'DRAFT'
+              ? ('ADDED_TO_DRAFT' as const)
+              : ('CREATED_ACTIVE_AND_PUBLISHED' as const),
           item: { ...item, isActive: true },
           publishedVersion: published.version,
         };
@@ -308,7 +333,12 @@ export class CatalogPricingAdminService {
         timeout: 30_000,
       },
     );
-    if (result.state !== 'CONFLICTING_CODE' && result.item !== null) {
+    if (
+      result.state !== 'CONFLICTING_CODE' &&
+      result.state !== 'ADDED_TO_DRAFT' &&
+      normalized.target === 'PUBLISH' &&
+      result.item !== null
+    ) {
       const visible = await this.query.listPricedMediaTypes();
       if (!visible.some((media) => media.id === result.item?.id)) {
         throw new ConflictException('CATALOG_POST_COMMIT_VISIBILITY_FAILED');
@@ -317,60 +347,59 @@ export class CatalogPricingAdminService {
     return result;
   }
 
-  private async publishCatalogChange(
+  private async applyCatalogChange(
     transaction: Prisma.TransactionClient,
     actor: User,
-    operationId: string,
+    target: CatalogPricingTarget,
     mutate: (rules: Record<string, unknown>) => void,
   ) {
-    let draft = await transaction.pricingConfigurationVersion.findFirst({
+    const draft = await transaction.pricingConfigurationVersion.findFirst({
       where: { status: PricingConfigurationStatus.DRAFT },
       orderBy: { version: 'desc' },
     });
-    if (draft === null) {
-      const published = await transaction.pricingConfigurationVersion.findFirst(
-        {
-          where: { status: PricingConfigurationStatus.PUBLISHED },
-          orderBy: { version: 'desc' },
-        },
-      );
-      if (published === null) {
-        throw new ConflictException('PUBLISHED_PRICING_REQUIRED');
-      }
-      const highest = await transaction.pricingConfigurationVersion.aggregate({
-        _max: { version: true },
-      });
-      draft = await transaction.pricingConfigurationVersion.create({
+    if (target === 'DRAFT') {
+      if (draft === null)
+        throw new ConflictException('CATALOG_DRAFT_NOT_FOUND');
+      const next = structuredClone(draft.rules) as Record<string, unknown>;
+      mutate(next);
+      const rules = validatePricingRules(next);
+      await this.pricing.validateCatalogReferences(rules, transaction);
+      return transaction.pricingConfigurationVersion.update({
+        where: { id: draft.id },
         data: {
-          version: (highest._max.version ?? 0) + 1,
-          rules: structuredClone(published.rules) as Prisma.InputJsonValue,
-          checksum: published.checksum,
-          createdByUserId: actor.id,
+          rules: rules as unknown as Prisma.InputJsonValue,
+          checksum: checksum(rules),
         },
       });
     }
-    const next = structuredClone(draft.rules) as Record<string, unknown>;
+    if (draft !== null) {
+      throw new ConflictException('CATALOG_UNRELATED_DRAFT_REQUIRED');
+    }
+    const published = await transaction.pricingConfigurationVersion.findFirst({
+      where: { status: PricingConfigurationStatus.PUBLISHED },
+      orderBy: { version: 'desc' },
+    });
+    if (published === null) {
+      throw new ConflictException('PUBLISHED_PRICING_REQUIRED');
+    }
+    const next = structuredClone(published.rules) as Record<string, unknown>;
     mutate(next);
     const rules = validatePricingRules(next);
     await this.pricing.validateCatalogReferences(rules, transaction);
-    const nextChecksum = checksum(rules);
-    await transaction.pricingConfigurationVersion.updateMany({
-      where: {
-        status: PricingConfigurationStatus.DRAFT,
-        id: { not: draft.id },
-      },
-      data: { status: PricingConfigurationStatus.RETIRED },
+    const highest = await transaction.pricingConfigurationVersion.aggregate({
+      _max: { version: true },
     });
     await transaction.pricingConfigurationVersion.updateMany({
       where: { status: PricingConfigurationStatus.PUBLISHED },
       data: { status: PricingConfigurationStatus.RETIRED },
     });
-    return transaction.pricingConfigurationVersion.update({
-      where: { id: draft.id },
+    return transaction.pricingConfigurationVersion.create({
       data: {
+        version: (highest._max.version ?? 0) + 1,
         status: PricingConfigurationStatus.PUBLISHED,
         rules: rules as unknown as Prisma.InputJsonValue,
-        checksum: nextChecksum,
+        checksum: checksum(rules),
+        createdByUserId: actor.id,
         publishedByUserId: actor.id,
         publishedAt: new Date(),
       },
@@ -418,11 +447,15 @@ export class CatalogPricingAdminService {
     payloadChecksum: string,
     itemId: string,
     publishedVersion: number,
+    target: CatalogPricingTarget,
   ): Promise<void> {
     await transaction.adminAuditEvent.create({
       data: {
         actorUserId: actor.id,
-        action: 'CATALOG_ITEM_CREATED_AND_PUBLISHED',
+        action:
+          target === 'DRAFT'
+            ? 'CATALOG_ITEM_ADDED_TO_DRAFT'
+            : 'CATALOG_ITEM_CREATED_AND_PUBLISHED',
         entityType: kind === 'tool' ? 'Tool' : 'MediaType',
         entityId: itemId,
         metadata: {

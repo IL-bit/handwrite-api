@@ -539,4 +539,228 @@ describe('BotService', () => {
     expect(response?.callbackAnswer).toBe('Теперь отправьте количество минут');
     expect(prisma.botSession.upsert).toHaveBeenCalled();
   });
+
+  describe('catalog release and draft-aware creation', () => {
+    const admin = {
+      id: 'admin-user',
+      telegramId: BigInt(TELEGRAM_ID),
+      role: UserRole.ADMIN,
+      isBlocked: false,
+    };
+    const mediaFlow = {
+      step: 'catalogMediaPreview',
+      code: 'A3_SHEETS',
+      displayName: 'Листы A3',
+      kind: 'SEPARATE_SHEETS',
+      requiresMeeting: false,
+      priceKgs: '0',
+      operationId: 'op-a3',
+    };
+
+    function adminService(options: {
+      session?: Record<string, unknown> | null;
+      draft?: Record<string, unknown> | null;
+      published?: Record<string, unknown> | null;
+      catalogReadiness?: Record<string, unknown>;
+      catalogBootstrap?: Record<string, unknown>;
+      catalogPricingAdmin?: Record<string, unknown>;
+    }) {
+      const pricingFind = jest.fn(({ where }: { where: { status: string } }) =>
+        Promise.resolve(
+          where.status === 'DRAFT'
+            ? (options.draft ?? null)
+            : (options.published ?? null),
+        ),
+      );
+      const prisma = {
+        processedTelegramUpdate: {
+          create: jest.fn().mockResolvedValue({}),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        botSession: {
+          findFirst: jest.fn().mockResolvedValue(options.session ?? null),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+          upsert: jest.fn().mockResolvedValue({}),
+        },
+        pricingConfigurationVersion: { findFirst: pricingFind },
+      };
+      const args: unknown[] = new Array(29).fill(undefined);
+      args[0] = prisma;
+      args[1] = { upsertTelegramUser: jest.fn().mockResolvedValue(admin) };
+      args[2] = { canActivate: jest.fn().mockResolvedValue(true) };
+      args[3] = { warn: jest.fn(), info: jest.fn() };
+      args[26] = options.catalogReadiness;
+      args[27] = options.catalogBootstrap;
+      args[28] = options.catalogPricingAdmin;
+      const service = new (
+        BotService as unknown as new (...values: unknown[]) => BotService
+      )(...args);
+      return { service, prisma };
+    }
+
+    it('offers continue / add-to-draft / cancel instead of publishing a foreign draft', async () => {
+      const createMedia = jest.fn();
+      const { service } = adminService({
+        session: { state: 'ADMIN_PRICING_INPUT', flowData: mediaFlow },
+        draft: {
+          version: 5,
+          rules: { mediaPrices: { other: '30' }, schemaVersion: 3 },
+        },
+        published: { rules: { mediaPrices: {}, schemaVersion: 3 } },
+        catalogPricingAdmin: { createMedia },
+      });
+
+      const response = await service.process(
+        callbackUpdate(40, 'admin:catalog:create:confirm:media'),
+      );
+
+      expect(response?.text).toContain('Уже есть неопубликованный черновик');
+      expect(response?.text).toContain('правила носителей: +1');
+      expect(response?.text).toContain('Не сохранено');
+      const keyboard = JSON.stringify(response?.keyboard);
+      expect(keyboard).toContain(BOT_CALLBACKS.ADMIN_PRICING_DRAFT);
+      expect(keyboard).toContain('admin:catalog:create:confirm:media:draft');
+      expect(keyboard).toContain('admin:catalog:create:cancel:media');
+      expect(createMedia).not.toHaveBeenCalled();
+    });
+
+    it('adds the position to the current draft and shows the draft lifecycle', async () => {
+      const createMedia = jest.fn().mockResolvedValue({
+        state: 'ADDED_TO_DRAFT',
+        item: { id: 'media-a3' },
+        publishedVersion: 5,
+      });
+      const { service } = adminService({
+        session: { state: 'ADMIN_PRICING_INPUT', flowData: mediaFlow },
+        draft: { version: 5, rules: {} },
+        catalogPricingAdmin: { createMedia },
+      });
+
+      const response = await service.process(
+        callbackUpdate(41, 'admin:catalog:create:confirm:media:draft'),
+      );
+
+      expect(createMedia).toHaveBeenCalledWith(
+        admin,
+        expect.objectContaining({ target: 'DRAFT', priceKgs: '0' }),
+      );
+      expect(response?.text).toContain(
+        'Сохранено в черновик — клиенты ещё не видят',
+      );
+    });
+
+    it('publishes directly when no draft exists', async () => {
+      const createMedia = jest.fn().mockResolvedValue({
+        state: 'CREATED_ACTIVE_AND_PUBLISHED',
+        item: { id: 'media-a3' },
+        publishedVersion: 9,
+      });
+      const { service } = adminService({
+        session: { state: 'ADMIN_PRICING_INPUT', flowData: mediaFlow },
+        catalogPricingAdmin: { createMedia },
+      });
+
+      const response = await service.process(
+        callbackUpdate(42, 'admin:catalog:create:confirm:media'),
+      );
+
+      expect(createMedia).toHaveBeenCalledWith(
+        admin,
+        expect.objectContaining({ target: 'PUBLISH' }),
+      );
+      expect(response?.text).toContain('Опубликовано — доступно клиентам');
+    });
+
+    it('re-check readiness is read-only and never runs the release', async () => {
+      const check = jest
+        .fn()
+        .mockResolvedValue({ ready: true, checkedAt: new Date(), issues: [] });
+      const reconcile = jest.fn();
+      const repair = jest.fn();
+      const { service } = adminService({
+        catalogReadiness: { check, reconcile },
+        catalogBootstrap: { repair },
+      });
+
+      const response = await service.process(
+        callbackUpdate(43, BOT_CALLBACKS.ADMIN_CATALOG_READINESS),
+      );
+
+      expect(check).toHaveBeenCalledTimes(1);
+      expect(reconcile).not.toHaveBeenCalled();
+      expect(repair).not.toHaveBeenCalled();
+      expect(JSON.stringify(response?.keyboard)).toContain(
+        BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_DIAGNOSTICS,
+      );
+    });
+
+    it('maps PUBLISHED_PRICING_REQUIRED to a real release action, not a generic conflict', async () => {
+      const { ConflictException } = await import('@nestjs/common');
+      const createMedia = jest
+        .fn()
+        .mockRejectedValue(new ConflictException('PUBLISHED_PRICING_REQUIRED'));
+      const { service } = adminService({
+        session: { state: 'ADMIN_PRICING_INPUT', flowData: mediaFlow },
+        catalogPricingAdmin: { createMedia },
+      });
+
+      const response = await service.process(
+        callbackUpdate(44, 'admin:catalog:create:confirm:media'),
+      );
+
+      expect(response?.text).toContain('Стартовый каталог ещё не применён');
+      expect(response?.text).not.toContain('Состояние изменилось');
+      expect(JSON.stringify(response?.keyboard)).toContain(
+        BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_PREVIEW,
+      );
+    });
+
+    it('shows release diagnostics with marker, versions and last safe error', async () => {
+      const diagnostics = jest.fn().mockResolvedValue({
+        preview: {
+          state: 'DRIFTED',
+          release: '2026-11-15.1',
+          checksumPrefix: 'abcdef123456',
+          changes: [{ code: 'A4_PRICE_MISSING', summary: 'x' }],
+          publishedVersion: 4,
+          draftVersion: null,
+          retiresDraft: false,
+        },
+        marker: {
+          release: '2026-11-15.1',
+          checksumPrefix: 'abcdef123456',
+          appliedAt: '2026-11-15T00:00:00.000Z',
+          repairedAt: null,
+        },
+        verifyCode: 'CATALOG_VERIFY_A4_PRICE_MISSING',
+        lastError: {
+          code: 'CATALOG_RELEASE_DRIFTED',
+          operation: 'deploy-release',
+          at: '2026-11-15T01:00:00.000Z',
+        },
+      });
+      const { service } = adminService({
+        catalogReadiness: {
+          check: jest.fn().mockResolvedValue({
+            ready: false,
+            checkedAt: new Date(),
+            issues: [{ severity: 'BLOCKING' }],
+          }),
+        },
+        catalogBootstrap: { diagnostics },
+      });
+
+      const response = await service.process(
+        callbackUpdate(45, BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_DIAGNOSTICS),
+      );
+
+      expect(response?.text).toContain('CATALOG_VERIFY_A4_PRICE_MISSING');
+      expect(response?.text).toContain('CATALOG_RELEASE_DRIFTED');
+      expect(response?.text).toContain('v4');
+      expect(response?.text).toContain('A4_PRICE_MISSING');
+      expect(JSON.stringify(response?.keyboard)).toContain(
+        BOT_CALLBACKS.ADMIN_CATALOG_RELEASE_PREVIEW,
+      );
+    });
+  });
 });
