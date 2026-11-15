@@ -15,6 +15,7 @@ describe('Users and Telegram integration', () => {
   let prisma: PrismaService;
   let users: UsersService;
   let bot: BotService;
+  let adminExisted = false;
   const clientTelegramId = BigInt(800_000_000 + randomInt(1, 10_000_000));
   const adminTelegramId = 900_000_001n;
   const updateId = 1_000_000_000 + randomInt(1, 100_000_000);
@@ -35,6 +36,10 @@ describe('Users and Telegram integration', () => {
     prisma = module.get(PrismaService);
     users = module.get(UsersService);
     bot = module.get(BotService);
+    adminExisted =
+      (await prisma.user.findUnique({
+        where: { telegramId: adminTelegramId },
+      })) !== null;
   });
 
   afterAll(async () => {
@@ -42,7 +47,13 @@ describe('Users and Telegram integration', () => {
       where: { updateId: BigInt(updateId) },
     });
     await prisma.user.deleteMany({
-      where: { telegramId: { in: [clientTelegramId, adminTelegramId] } },
+      where: {
+        telegramId: {
+          in: adminExisted
+            ? [clientTelegramId]
+            : [clientTelegramId, adminTelegramId],
+        },
+      },
     });
     await module.close();
   });

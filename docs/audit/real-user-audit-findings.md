@@ -383,7 +383,7 @@ clean migrations
 Подтверждено на реальной PostgreSQL:
 
 - все 15 migrations применились с нуля; повторный `migrate deploy` сообщает об отсутствии pending migrations;
-- `npm run test:integration`: 6 suites, 10 tests — PASS;
+- `npm run test:integration`: 7 suites, 11 tests — PASS, включая сохранение и повторное чтение tool/media после пересоздания Nest-модуля;
 - `npm run test:e2e`: 3 suites, 14 tests — PASS;
 - конкурентные users/orders/payments/compiler/production сценарии и DB trigger неизменяемости verified plotter profile выполнены фактически;
 - локально после исправлений: `npm test` — 52 suites / 192 tests, `build`, `lint`, `format:check` и `security:secrets` — PASS.

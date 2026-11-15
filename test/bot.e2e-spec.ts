@@ -67,6 +67,7 @@ describe('Telegram bot (e2e with fake transport)', () => {
   let application: INestApplication;
   let prisma: PrismaService;
   let transport: FakeTelegramTransport;
+  let adminExisted = false;
   const clientId = 700_000_000 + randomInt(1, 10_000_000);
   const blockedClientId = clientId + 10_000_000;
   const adminId = 900_000_001;
@@ -83,6 +84,10 @@ describe('Telegram bot (e2e with fake transport)', () => {
     application = module.createNestApplication();
     await application.init();
     prisma = application.get(PrismaService);
+    adminExisted =
+      (await prisma.user.findUnique({
+        where: { telegramId: BigInt(adminId) },
+      })) !== null;
     transport = new FakeTelegramTransport(application.get(BotService));
   });
 
@@ -90,20 +95,18 @@ describe('Telegram bot (e2e with fake transport)', () => {
     await prisma.processedTelegramUpdate.deleteMany({
       where: { updateId: { in: usedUpdateIds } },
     });
+    const removableTelegramIds = [BigInt(clientId), BigInt(blockedClientId)];
+    if (!adminExisted) removableTelegramIds.push(BigInt(adminId));
     await prisma.botNotification.deleteMany({
       where: {
         user: {
-          telegramId: {
-            in: [BigInt(clientId), BigInt(blockedClientId), BigInt(adminId)],
-          },
+          telegramId: { in: removableTelegramIds },
         },
       },
     });
     await prisma.user.deleteMany({
       where: {
-        telegramId: {
-          in: [BigInt(clientId), BigInt(blockedClientId), BigInt(adminId)],
-        },
+        telegramId: { in: removableTelegramIds },
       },
     });
     await application.close();

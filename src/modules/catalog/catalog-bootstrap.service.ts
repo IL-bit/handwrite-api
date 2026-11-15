@@ -354,7 +354,11 @@ export class CatalogBootstrapService implements OnApplicationBootstrap {
         });
         return { changed, pricingPublished };
       },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        maxWait: 15_000,
+        timeout: 120_000,
+      },
     );
   }
 

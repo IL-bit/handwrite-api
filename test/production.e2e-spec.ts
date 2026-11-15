@@ -28,6 +28,7 @@ describe('production queue (e2e)', () => {
   let prisma: PrismaService;
   let bot: BotService;
   let production: ProductionApplicationService;
+  let adminExisted = false;
   const suffix = randomInt(1, 1_000_000);
   const adminTelegramId = 900_000_001;
   const clientTelegramId = 8_000_000_000 + suffix;
@@ -43,6 +44,10 @@ describe('production queue (e2e)', () => {
     prisma = application.get(PrismaService);
     bot = application.get(BotService);
     production = application.get(ProductionApplicationService);
+    adminExisted =
+      (await prisma.user.findUnique({
+        where: { telegramId: BigInt(adminTelegramId) },
+      })) !== null;
     await bot.process(commandUpdate(firstUpdateId, adminTelegramId, '/start'));
     const client = await prisma.user.create({
       data: { telegramId: BigInt(clientTelegramId) },
@@ -69,20 +74,18 @@ describe('production queue (e2e)', () => {
         },
       },
     });
+    const removableTelegramIds = [BigInt(clientTelegramId)];
+    if (!adminExisted) removableTelegramIds.push(BigInt(adminTelegramId));
     await prisma.botNotification.deleteMany({
       where: {
         user: {
-          telegramId: {
-            in: [BigInt(adminTelegramId), BigInt(clientTelegramId)],
-          },
+          telegramId: { in: removableTelegramIds },
         },
       },
     });
     await prisma.user.deleteMany({
       where: {
-        telegramId: {
-          in: [BigInt(adminTelegramId), BigInt(clientTelegramId)],
-        },
+        telegramId: { in: removableTelegramIds },
       },
     });
     await application.close();
