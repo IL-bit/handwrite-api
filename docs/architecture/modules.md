@@ -1,5 +1,16 @@
 # Границы модулей
 
+Catalog commercial data is released by the existing `CatalogModule` and
+`PricingModule`. `CATALOG_BOOTSTRAP_MANIFEST` is the single source for the
+initial versioned release; `src/operations/catalog-release.ts` applies it once
+under a PostgreSQL advisory lock and `catalog-verify.ts` reuses domain
+readiness. Application startup never seeds or rewrites commercial data.
+
+Admin tool/media creation remains inside the catalog boundary: entity creation,
+all explicit price rules, activation, pricing publication, audit and operation
+marker are one serializable transaction. No second catalog or pricing engine is
+introduced.
+
 ## Зависимости
 
 ```text
@@ -48,7 +59,7 @@ Archive ─> Orders, Payments, Compiler, Storage
 
 На этапе 3 реализованы `OrdersModule`, `DocumentProcessingModule` и `StorageModule`. Публичный `OrdersService` создаёт, настраивает и отменяет принадлежащий пользователю draft, а согласие A3 связывает с текущим analysis. `DocumentProcessingService` принимает ограниченный поток DOCX; PostgreSQL-backed worker выполняет анализ и очистку. `StorageModule` экспортирует потоковый контракт, S3-compatible production adapter и memory fake.
 
-На этапе 4 добавлены `CatalogModule`, `PricingModule` и `InvoicesModule` в границах `Invoice(DRAFT)`. `CatalogModule` владеет тарифами и их версиями, инструментами, носителями и metadata почерков. `PricingModule` валидирует versioned JSON rules без DSL, собирает только серверный immutable input и считает Decimal breakdown. `InvoicesModule` принимает актуальный quote транзакционно и копирует полный price snapshot. С 2026-11-13 startup bootstrap атомарно публикует утверждённую базовую конфигурацию тарифов, графики и почерков; неутверждённые tool/media/discount rules не создаются.
+На этапе 4 добавлены `CatalogModule`, `PricingModule` и `InvoicesModule` в границах `Invoice(DRAFT)`. `CatalogModule` владеет тарифами и их версиями, инструментами, носителями и metadata почерков. `PricingModule` валидирует versioned JSON rules без DSL, собирает только серверный immutable input и считает Decimal breakdown. `InvoicesModule` принимает актуальный quote транзакционно и копирует полный price snapshot. С 2026-11-15 каноническая коммерческая конфигурация публикуется явной pre-deploy release-командой; startup её не пересобирает.
 
 На этапе 5 `InvoicesModule` расширен выпуском, replacement, expiry и surcharge obligations, а `PaymentsModule` владеет PDF/TXID evidence и ручным review. Выпуск и подтверждение создают PostgreSQL-backed jobs/outbox в одной транзакции. Exchange-rate adapter остаётся выключенным до выбора владельцем provider и settlement policy; production/Compiler не импортируются и при оплате не запускаются.
 

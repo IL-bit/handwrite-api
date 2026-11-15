@@ -143,10 +143,17 @@ export class PricingService {
     initial: Prisma.Decimal,
   ): Prisma.Decimal {
     const includedIndexes = new Set<number>();
-    if (input.includedDrawingType !== undefined) {
+    if (
+      input.includedDrawingCount > 0 &&
+      input.includedDrawingType !== undefined
+    ) {
       let remaining = input.includedDrawingCount;
       input.drawings.forEach((drawing, index) => {
-        if (remaining > 0 && drawing.type === input.includedDrawingType) {
+        if (
+          remaining > 0 &&
+          (input.includedDrawingType === 'ANY' ||
+            drawing.type === input.includedDrawingType)
+        ) {
           includedIndexes.add(index);
           remaining -= 1;
         }
@@ -156,17 +163,21 @@ export class PricingService {
       (_drawing, index) => !includedIndexes.has(index),
     );
     if (billable.length === 0) return initial;
-    if (rules.drawingPricesByTypeAndComplexity === undefined) {
-      throw new BadRequestException('drawing pricing is not configured');
-    }
     let running = initial;
     for (const drawing of billable) {
       const key = `${drawing.type}:${drawing.complexity}`;
-      const unit = requiredRule(
-        rules.drawingPricesByTypeAndComplexity,
-        key,
-        'drawing price',
-      );
+      const unit =
+        rules.schemaVersion === 3
+          ? requiredRule(
+              rules.drawingPricePerExtraByTariffVersion ?? {},
+              input.tariffVersionId,
+              'drawing tariff price',
+            )
+          : requiredRule(
+              rules.drawingPricesByTypeAndComplexity ?? {},
+              key,
+              'drawing price',
+            );
       running = running.plus(unit);
       lineItems.push(
         this.line(

@@ -179,6 +179,11 @@ export class PricingConfigurationService {
       draftId,
       'PRICING_URGENCY_COEFFICIENT_CHANGED',
       (rules) => {
+        if (rules.schemaVersion === 3) {
+          throw new BadRequestException(
+            'Express is unavailable in pricing schemaVersion 3',
+          );
+        }
         const coefficients = this.ruleMap(rules.urgencyCoefficients);
         coefficients.STANDARD =
           urgency === 'STANDARD' ? normalized : (coefficients.STANDARD ?? '1');
@@ -630,6 +635,20 @@ export class PricingConfigurationService {
       )
     ) {
       throw new BadRequestException('Drawing pricing matrix is incomplete');
+    }
+    if (rules.drawingPricePerExtraByTariffVersion !== undefined) {
+      const tariffVersionIds = Object.keys(
+        rules.drawingPricePerExtraByTariffVersion,
+      );
+      if (
+        (await database.tariffVersion.count({
+          where: { id: { in: tariffVersionIds }, tariff: { isActive: true } },
+        })) !== tariffVersionIds.length
+      ) {
+        throw new BadRequestException(
+          'Drawing pricing references an unknown tariff version',
+        );
+      }
     }
 
     const toolKeys = Object.keys(rules.toolChargesByToolAndCategory ?? {});

@@ -1,44 +1,53 @@
 # Утверждённые pricing rules
 
-Дата решения владельца: 2026-11-13.
+Дата решения владельца: 2026-11-15. Это решение заменяет модель от 2026-11-13.
 
-## Тарифы
+## Тарифы и графические объекты
 
-| Код        | Название    | Цена за страницу | Включено                      |
-| ---------- | ----------- | ---------------: | ----------------------------- |
-| `BASIC`    | Базовый     |         `15 KGS` | `0` графических объектов      |
-| `MEDICAL`  | Медицинский |         `22 KGS` | первые `3` объекта `SKETCH`   |
-| `DRAFTING` | Чертёжный   |         `28 KGS` | первые `5` объектов `DRAWING` |
+| Код        | Название  | Цена/страница | Включено любых объектов | Цена следующего объекта |
+| ---------- | --------- | ------------: | ----------------------: | ----------------------: |
+| `BASIC`    | Базовый   |      `15 KGS` |                     `0` |                `12 KGS` |
+| `MEDICAL`  | Мед       |      `20 KGS` |                     `3` |                 `8 KGS` |
+| `DRAFTING` | Чертёжник |      `25 KGS` |                     `5` |                 `7 KGS` |
 
-Bootstrap публикует эти значения через immutable `TariffVersion` и
-`PricingConfigurationVersion`. Существующие версии и snapshots заказов не
-изменяются.
+Объектом считается подтверждённый `SKETCH` или `DRAWING`. Allowance применяется
+один раз к первым N объектам текущего анализа независимо от типа и сложности.
+Новые quote используют pricing schema v3 с ценой по immutable
+`tariffVersionId`; исторические schema v1/v2 и snapshots не изменяются.
 
-## Графика и почерк
+## Носители и инструмент
 
-- `SKETCH` и `DRAWING`: `SIMPLE = 10`, `MEDIUM = 15`, `COMPLEX = 22 KGS` за
-  billable-объект сверх allowance;
-- Inter и Montserrat: коэффициент `1` по реальному ID системного профиля;
-- новый custom-профиль без override: `handwritingCoefficients.CUSTOM_DEFAULT = 1.1`;
-- подготовка custom-профиля без override:
-  `customHandwritingSetupPrices.CUSTOM_DEFAULT = 0`;
-- индивидуальное правило custom-профиля имеет приоритет над `CUSTOM_DEFAULT`;
-- отсутствие правила не равно опубликованному нулю.
+Опубликованный стартовый ассортимент:
 
-На чистой базе `quoteValidityMinutes = 60`, а rounding policy —
-`HALF_UP`, scale `2`. При reconciliation действующий утверждённый срок quote,
-tool/media charges, discounts и minimum order сохраняются. Неутверждённые
-tool/media значения bootstrap не придумывает.
+- `A4_SHEETS` — Листы A4, `0 KGS`;
+- `A5_SHEETS` — Листы A5, `0 KGS`;
+- `NOTEBOOK_48` — Тетрадь A5 на 48 листов от сервиса, `55 KGS`;
+- `CLIENT_MEDIA` — носитель клиента с обязательной передачей, `10 KGS`;
+- `BLUE_PEN` — Синяя ручка, `0 KGS` для `MAIN_TEXT`, `HEADINGS`, `LABELS`,
+  `EMPHASIS` и `DRAWINGS`.
 
-## Семантика доплат
+Нулевая цена является явным опубликованным правилом. Инструмент начисляется по
+существующей семантике категорий, носитель — один раз за заказ.
 
-- доплата инструмента начисляется за каждую подтверждённую категорию содержимого;
-- доплата носителя начисляется один раз за заказ;
-- custom handwriting setup начисляется один раз для пары user/profile и
-  подтверждается оплаченным invoice snapshot;
-- handwriting coefficient является множителем subtotal, а не денежной доплатой;
-- Express остаётся закрыт до ручной проверки capacity.
+## Почерк и остальные правила
 
-Production-safe bootstrap запускается при старте, использует
-`TELEGRAM_ADMIN_ID` как audit actor, PostgreSQL advisory lock и release marker
-`catalog-bootstrap` в `SystemMetadata`.
+- Inter и Montserrat: коэффициент `1.1`;
+- `CUSTOM_DEFAULT`: коэффициент `1.0`;
+- индивидуальный custom override имеет приоритет;
+- разовая подготовка custom TTF: явно `0 KGS`;
+- коэффициент применяется к страницам, платной графике и инструментам до
+  добавления носителя;
+- `quoteValidityMinutes = 60`, округление `HALF_UP`, scale `2`;
+- Standard urgency: `1`; Express не публикуется до отдельного решения и
+  работающей capacity policy;
+- minimum order, first-order и volume discounts отсутствуют.
+
+## Публикация
+
+Business data хранится в versioned `CATALOG_BOOTSTRAP_MANIFEST`, а не в ENV.
+Railway pre-deploy выполняет `migrate deploy → catalog release → catalog verify`.
+Release использует PostgreSQL advisory lock и marker
+`catalog-release:2026-11-15.1`; повтор с тем же checksum является read-only no-op.
+
+> Неутверждённый денежный параметр: будущая разовая цена подготовки собственного
+> TTF. До нового решения она явно равна `0 KGS`.

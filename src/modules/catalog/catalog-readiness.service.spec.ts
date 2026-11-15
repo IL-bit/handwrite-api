@@ -49,30 +49,27 @@ function fixture() {
       ],
     },
   ];
-  const tool = { id: 'tool', isActive: true, displayName: 'Синяя ручка' };
-  const media = [
-    {
-      id: 'sheets',
-      code: 'SEPARATE_SHEETS',
-      kind: 'SEPARATE_SHEETS',
-      isActive: true,
-      displayName: 'Листы',
-    },
-    {
-      id: 'notebook',
-      code: 'CLIENT_NOTEBOOK',
-      kind: 'CLIENT_NOTEBOOK',
-      isActive: true,
-      displayName: 'Тетрадь',
-    },
-  ];
+  const tool = {
+    id: 'tool',
+    code: 'BLUE_PEN',
+    isActive: true,
+    displayName: 'Синяя ручка',
+  };
+  const media = CATALOG_BOOTSTRAP_MANIFEST.media.map((definition) => ({
+    id: definition.code.toLowerCase(),
+    code: definition.code,
+    kind: definition.kind,
+    requiresMeeting: definition.requiresMeeting,
+    isActive: true,
+    displayName: definition.displayName,
+  }));
   const toolRules = Object.fromEntries(
     ['MAIN_TEXT', 'HEADINGS', 'LABELS', 'EMPHASIS', 'DRAWINGS'].map(
       (category) => [`tool:${category}`, '0'],
     ),
   );
   const rules = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     quoteValidityMinutes: 60,
     tariffPricesByVersion: Object.fromEntries(
       CATALOG_BOOTSTRAP_MANIFEST.tariffs.map((definition) => [
@@ -80,17 +77,26 @@ function fixture() {
         definition.pricePerPageKgs,
       ]),
     ),
-    drawingPricesByTypeAndComplexity:
-      CATALOG_BOOTSTRAP_MANIFEST.drawingPricesByTypeAndComplexity,
+    drawingPricePerExtraByTariffVersion: Object.fromEntries(
+      CATALOG_BOOTSTRAP_MANIFEST.tariffs.map((definition) => [
+        tariffVersions[definition.code]!.id,
+        definition.drawingPricePerExtraKgs,
+      ]),
+    ),
     toolChargesByToolAndCategory: toolRules,
-    mediaPrices: { sheets: '0', notebook: '10' },
+    mediaPrices: Object.fromEntries(
+      CATALOG_BOOTSTRAP_MANIFEST.media.map((definition) => [
+        definition.code.toLowerCase(),
+        definition.priceKgs,
+      ]),
+    ),
     handwritingCoefficients: {
-      inter: '1',
-      montserrat: '1',
-      CUSTOM_DEFAULT: '1.1',
+      inter: '1.1',
+      montserrat: '1.1',
+      CUSTOM_DEFAULT: '1',
     },
     customHandwritingSetupPrices: { CUSTOM_DEFAULT: '0' },
-    urgencyCoefficients: { STANDARD: '1', EXPRESS: '1.5' },
+    urgencyCoefficients: { STANDARD: '1' },
     roundingPolicy: { mode: 'HALF_UP', scale: 2 },
   };
   return {
@@ -137,23 +143,20 @@ describe('CatalogReadinessService', () => {
     );
   });
 
-  it('accepts administrator-owned tariff and drawing values that differ from bootstrap defaults', async () => {
+  it('blocks a canonical tariff value that differs from the approved release', async () => {
     const data = fixture();
     data.tariffs[0]!.versions[0]!.displayName = 'Стандарт владельца';
     data.tariffs[0]!.versions[0]!.pricePerPageKgs = new Prisma.Decimal('19');
     data.published.rules.tariffPricesByVersion[
       data.tariffs[0]!.versions[0]!.id
     ] = '19';
-    data.published.rules.drawingPricesByTypeAndComplexity['SKETCH:SIMPLE'] =
-      '12';
 
     const report = await service(data).check(now);
 
-    expect(report.ready).toBe(true);
-    expect(report.issues).not.toEqual(
+    expect(report.ready).toBe(false);
+    expect(report.issues).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ code: 'CANONICAL_TARIFF_INVALID' }),
-        expect.objectContaining({ code: 'DRAWING_PRICING_RULE_INVALID' }),
+        expect.objectContaining({ code: 'CANONICAL_TARIFF_RULE_INVALID' }),
       ]),
     );
   });
@@ -192,31 +195,36 @@ describe('CatalogReadinessService', () => {
     );
   });
 
-  it('keeps missing optional notebook as a warning when sheets are available', async () => {
+  it('blocks when one of the four canonical media is missing', async () => {
     const data = fixture();
-    data.media = data.media.filter(({ code }) => code !== 'CLIENT_NOTEBOOK');
-    delete data.published.rules.mediaPrices.notebook;
+    data.media = data.media.filter(({ code }) => code !== 'CLIENT_MEDIA');
+    delete data.published.rules.mediaPrices.client_media;
 
     const report = await service(data).check(now);
 
-    expect(report.ready).toBe(true);
-    expect(report.issues).toEqual([
-      expect.objectContaining({
-        code: 'OPTIONAL_NOTEBOOK_MISSING',
-        severity: CatalogIssueSeverity.WARNING,
-      }),
-    ]);
+    expect(report.ready).toBe(false);
+    expect(report.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'CANONICAL_MEDIA_INVALID',
+          severity: CatalogIssueSeverity.BLOCKING,
+        }),
+      ]),
+    );
   });
 
   it('reports an explicit zero saved in draft as waiting for publication', async () => {
     const data = fixture();
-    delete data.published.rules.mediaPrices.notebook;
+    delete data.published.rules.mediaPrices.client_media;
     data.draft = {
       id: 'draft',
       version: 2,
       rules: {
         ...data.published.rules,
-        mediaPrices: { ...data.published.rules.mediaPrices, notebook: '0' },
+        mediaPrices: {
+          ...data.published.rules.mediaPrices,
+          client_media: '0',
+        },
       },
     } as never;
 
@@ -226,7 +234,7 @@ describe('CatalogReadinessService', () => {
       expect.arrayContaining([
         expect.objectContaining({
           code: 'MEDIA_PRICING_RULE_MISSING',
-          entityId: 'notebook',
+          entityId: 'client_media',
           state: 'FIXED_IN_DRAFT',
           draftValue: '0',
           repairAction: 'admin:pricing:draft',
@@ -235,22 +243,23 @@ describe('CatalogReadinessService', () => {
     );
   });
 
-  it('does not block a standard order for a missing optional drawing rule', async () => {
+  it('rejects an incomplete tariff drawing mapping', async () => {
     const data = fixture();
-    delete data.published.rules.drawingPricesByTypeAndComplexity[
-      'DRAWING:COMPLEX'
+    delete data.published.rules.drawingPricePerExtraByTariffVersion[
+      data.tariffs[0]!.versions[0]!.id
     ];
 
     const report = await service(data).check(now);
 
-    expect(report.ready).toBe(true);
-    expect(report.issues).toEqual([
-      expect.objectContaining({
-        code: 'DRAWING_PRICING_RULE_MISSING',
-        severity: CatalogIssueSeverity.WARNING,
-        scope: 'DRAWING_ORDER',
-      }),
-    ]);
+    expect(report.ready).toBe(false);
+    expect(report.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'PUBLISHED_PRICING_INVALID',
+          severity: CatalogIssueSeverity.BLOCKING,
+        }),
+      ]),
+    );
   });
 
   it('uses a stable fingerprint for the same issue', async () => {

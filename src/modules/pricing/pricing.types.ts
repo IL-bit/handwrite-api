@@ -1,4 +1,4 @@
-export const PRICING_SCHEMA_VERSION = 2 as const;
+export const PRICING_SCHEMA_VERSION = 3 as const;
 
 export type MoneyString = string;
 export type RoundingMode = 'HALF_UP' | 'UP';
@@ -10,15 +10,18 @@ export interface VolumeDiscountRule {
 }
 
 export interface PricingRules {
-  schemaVersion: 1 | typeof PRICING_SCHEMA_VERSION;
+  schemaVersion: 1 | 2 | typeof PRICING_SCHEMA_VERSION;
   quoteValidityMinutes: number;
   tariffPricesByVersion: Record<string, MoneyString>;
   drawingPricesByTypeAndComplexity?: Record<string, MoneyString>;
+  drawingPricePerExtraByTariffVersion?: Record<string, MoneyString>;
   toolChargesByToolAndCategory?: Record<string, MoneyString>;
   mediaPrices?: Record<string, MoneyString>;
   handwritingCoefficients?: Record<string, MoneyString>;
   customHandwritingSetupPrices?: Record<string, MoneyString>;
-  urgencyCoefficients?: Record<'STANDARD' | 'EXPRESS', MoneyString>;
+  urgencyCoefficients?: Partial<Record<'STANDARD' | 'EXPRESS', MoneyString>> & {
+    STANDARD: MoneyString;
+  };
   volumeDiscounts?: VolumeDiscountRule[];
   firstOrderDiscount?: { percent: MoneyString };
   minimumOrderKgs?: MoneyString;
@@ -48,7 +51,7 @@ export interface PricingInput {
   drawings: PricingDrawing[];
   tariffVersionId: string;
   tariffDisplayName?: string;
-  includedDrawingType?: PricingDrawing['type'];
+  includedDrawingType?: PricingDrawing['type'] | 'ANY';
   includedDrawingCount: number;
   handwritingProfileId: string;
   handwritingProfileName?: string;

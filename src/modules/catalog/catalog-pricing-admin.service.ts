@@ -1,26 +1,39 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+} from '@nestjs/common';
 import { Prisma, type User } from '../../generated/prisma/client.js';
 import {
   ContentCategory,
   OrderMediaType,
+  PricingConfigurationStatus,
   ToolType,
+  UserRole,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import { checksum, validatePricingRules } from '../pricing/pricing-rules.js';
 import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
-import { CatalogAdminService } from './catalog-admin.service.js';
+import { CatalogQueryService } from './catalog-query.service.js';
 
-export const SUPPORTED_TOOL_PRICING_CATEGORIES = [
-  ContentCategory.MAIN_TEXT,
-  ContentCategory.HEADINGS,
-  ContentCategory.EMPHASIS,
-] as const;
+const TOOL_PRICING_CATEGORY_SET = {
+  [ContentCategory.MAIN_TEXT]: true,
+  [ContentCategory.HEADINGS]: true,
+  [ContentCategory.LABELS]: true,
+  [ContentCategory.EMPHASIS]: true,
+  [ContentCategory.DRAWINGS]: true,
+} satisfies Record<ContentCategory, true>;
+
+export const SUPPORTED_TOOL_PRICING_CATEGORIES = Object.keys(
+  TOOL_PRICING_CATEGORY_SET,
+) as ContentCategory[];
 
 const MONEY_PATTERN = /^(0|[1-9]\d{0,6})(?:[.,]\d{1,2})?$/u;
 const MAX_SURCHARGE_KGS = new Prisma.Decimal('1000000');
 
 export type CatalogPricingCreationState =
-  | 'CREATED_WITH_DRAFT_PRICE'
-  | 'CREATED_PRICE_PENDING_RETRY'
+  | 'CREATED_ACTIVE_AND_PUBLISHED'
   | 'ALREADY_CREATED_WITH_SAME_RULE'
   | 'CONFLICTING_CODE';
 
@@ -28,13 +41,14 @@ interface BaseInput {
   code: string;
   displayName: string;
   operationId: string;
+  itemId?: string;
 }
 
 export interface CreateToolWithPricingInput extends BaseInput {
   type: ToolType;
   color: string;
   variant?: string;
-  charges: Record<(typeof SUPPORTED_TOOL_PRICING_CATEGORIES)[number], string>;
+  charges: Record<ContentCategory, string>;
 }
 
 export interface CreateMediaWithPricingInput extends BaseInput {
@@ -46,15 +60,15 @@ export interface CreateMediaWithPricingInput extends BaseInput {
 export interface CatalogPricingCreationResult<T> {
   state: CatalogPricingCreationState;
   item: T | null;
-  draftVersion: number;
+  publishedVersion: number;
 }
 
 @Injectable()
 export class CatalogPricingAdminService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly catalog: CatalogAdminService,
     private readonly pricing: PricingConfigurationService,
+    private readonly query: CatalogQueryService,
   ) {}
 
   async createTool(
@@ -62,86 +76,132 @@ export class CatalogPricingAdminService {
     input: CreateToolWithPricingInput,
   ): Promise<
     CatalogPricingCreationResult<
-      Awaited<ReturnType<CatalogAdminService['createTool']>>
+      NonNullable<Awaited<ReturnType<CatalogQueryService['getAdminTool']>>>
     >
   > {
+    this.assertAdmin(actor);
     this.assertOperationId(input.operationId);
-    const charges = Object.fromEntries(
-      SUPPORTED_TOOL_PRICING_CATEGORIES.map((category) => [
-        category,
-        this.money(input.charges[category]),
-      ]),
-    ) as CreateToolWithPricingInput['charges'];
-    const draft = await this.pricing.createDraft(actor);
-    let tool = await this.prisma.tool.findUnique({
-      where: { code: input.code },
-    });
-    if (tool !== null && !this.sameTool(tool, input)) {
-      return {
-        state: 'CONFLICTING_CODE',
-        item: tool,
-        draftVersion: draft.version,
-      };
-    }
-    if (tool === null) {
-      try {
-        tool = await this.catalog.createTool(actor, {
-          code: input.code,
-          displayName: input.displayName,
-          type: input.type,
-          color: input.color,
-          variant: input.variant,
-          operationId: input.operationId,
+    const normalized = {
+      code: this.code(input.code),
+      displayName: this.text(input.displayName, 'displayName', 100),
+      type: input.type,
+      color: this.text(input.color, 'color', 64),
+      variant:
+        input.variant === undefined
+          ? null
+          : this.text(input.variant, 'variant', 64),
+      charges: Object.fromEntries(
+        SUPPORTED_TOOL_PRICING_CATEGORIES.map((category) => [
+          category,
+          this.money(input.charges[category]),
+        ]),
+      ) as Record<ContentCategory, string>,
+      itemId: input.itemId ?? null,
+    };
+    const payloadChecksum = checksum({ kind: 'tool', ...normalized });
+    const result = await this.prisma.$transaction(
+      async (transaction) => {
+        await this.lockOperation(transaction, input.operationId);
+        const previous = await this.previousOperation(
+          transaction,
+          input.operationId,
+          'tool',
+          payloadChecksum,
+        );
+        if (previous !== null) {
+          return {
+            state: 'ALREADY_CREATED_WITH_SAME_RULE' as const,
+            item: await transaction.tool.findUniqueOrThrow({
+              where: { id: previous.itemId },
+            }),
+            publishedVersion: previous.publishedVersion,
+          };
+        }
+        const existing = await transaction.tool.findUnique({
+          where: { code: normalized.code },
         });
-      } catch (error) {
-        if (!this.isUniqueConstraintError(error)) throw error;
-        tool = await this.prisma.tool.findUnique({
-          where: { code: input.code },
-        });
-        if (tool === null || !this.sameTool(tool, input)) throw error;
+        if (
+          (normalized.itemId !== null && existing?.id !== normalized.itemId) ||
+          (normalized.itemId === null &&
+            existing !== null &&
+            !this.sameTool(existing, normalized))
+        ) {
+          return {
+            state: 'CONFLICTING_CODE' as const,
+            item: existing,
+            publishedVersion: 0,
+          };
+        }
+        const item =
+          existing === null
+            ? await transaction.tool.create({
+                data: {
+                  code: normalized.code,
+                  displayName: normalized.displayName,
+                  type: normalized.type,
+                  color: normalized.color,
+                  variant: normalized.variant,
+                  isActive: true,
+                },
+              })
+            : await transaction.tool.update({
+                where: { id: existing.id },
+                data: {
+                  displayName: normalized.displayName,
+                  type: normalized.type,
+                  color: normalized.color,
+                  variant: normalized.variant,
+                  isActive: true,
+                },
+              });
+        const published = await this.publishCatalogChange(
+          transaction,
+          actor,
+          input.operationId,
+          (rules) => {
+            const charges = this.ruleMap(rules.toolChargesByToolAndCategory);
+            for (const category of SUPPORTED_TOOL_PRICING_CATEGORIES) {
+              charges[`${item.id}:${category}`] = normalized.charges[category];
+            }
+            rules.toolChargesByToolAndCategory = charges;
+          },
+        );
+        await this.recordOperation(
+          transaction,
+          actor,
+          input.operationId,
+          'tool',
+          payloadChecksum,
+          item.id,
+          published.version,
+        );
+        return {
+          state: 'CREATED_ACTIVE_AND_PUBLISHED' as const,
+          item: { ...item, isActive: true },
+          publishedVersion: published.version,
+        };
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        maxWait: 15_000,
+        timeout: 30_000,
+      },
+    );
+    if (result.state !== 'CONFLICTING_CODE' && result.item !== null) {
+      const visibleByCategory = await Promise.all(
+        SUPPORTED_TOOL_PRICING_CATEGORIES.map((category) =>
+          this.query.listPricedTools(category),
+        ),
+      );
+      if (
+        visibleByCategory.some(
+          (tools) => !tools.some((tool) => tool.id === result.item?.id),
+        )
+      ) {
+        throw new ConflictException('CATALOG_POST_COMMIT_VISIBILITY_FAILED');
       }
     }
-    const rules = this.record(draft.rules);
-    const current = this.record(rules?.toolChargesByToolAndCategory);
-    const alreadyConfigured = SUPPORTED_TOOL_PRICING_CATEGORIES.every(
-      (category) =>
-        this.moneyValue(current?.[`${tool.id}:${category}`]) ===
-        charges[category],
-    );
-    if (alreadyConfigured) {
-      return {
-        state: 'ALREADY_CREATED_WITH_SAME_RULE',
-        item: tool,
-        draftVersion: draft.version,
-      };
-    }
-    try {
-      await this.pricing.setToolCharges(
-        actor,
-        draft.id,
-        tool.id,
-        charges,
-        input.operationId,
-      );
-      return {
-        state: 'CREATED_WITH_DRAFT_PRICE',
-        item: tool,
-        draftVersion: draft.version,
-      };
-    } catch {
-      await this.recordPending(
-        actor,
-        tool.id,
-        tool.displayName,
-        draft.version,
-        input.operationId,
-      );
-      return {
-        state: 'CREATED_PRICE_PENDING_RETRY',
-        item: tool,
-        draftVersion: draft.version,
-      };
-    }
+    return result;
   }
 
   async createMedia(
@@ -149,74 +209,235 @@ export class CatalogPricingAdminService {
     input: CreateMediaWithPricingInput,
   ): Promise<
     CatalogPricingCreationResult<
-      Awaited<ReturnType<CatalogAdminService['createMediaType']>>
+      NonNullable<Awaited<ReturnType<CatalogQueryService['getAdminMediaType']>>>
     >
   > {
+    this.assertAdmin(actor);
     this.assertOperationId(input.operationId);
-    const priceKgs = this.money(input.priceKgs);
-    const draft = await this.pricing.createDraft(actor);
-    let media = await this.prisma.mediaType.findUnique({
-      where: { code: input.code },
-    });
-    if (media !== null && !this.sameMedia(media, input)) {
-      return {
-        state: 'CONFLICTING_CODE',
-        item: media,
-        draftVersion: draft.version,
-      };
-    }
-    if (media === null) {
-      try {
-        media = await this.catalog.createMediaType(actor, {
-          code: input.code,
-          displayName: input.displayName,
-          kind: input.kind,
-          requiresMeeting: input.requiresMeeting,
-          operationId: input.operationId,
+    const normalized = {
+      code: this.code(input.code),
+      displayName: this.text(input.displayName, 'displayName', 100),
+      kind: input.kind,
+      requiresMeeting: input.kind === OrderMediaType.CLIENT_NOTEBOOK,
+      priceKgs: this.money(input.priceKgs),
+      itemId: input.itemId ?? null,
+    };
+    const payloadChecksum = checksum({ entity: 'media', ...normalized });
+    const result = await this.prisma.$transaction(
+      async (transaction) => {
+        await this.lockOperation(transaction, input.operationId);
+        const previous = await this.previousOperation(
+          transaction,
+          input.operationId,
+          'media',
+          payloadChecksum,
+        );
+        if (previous !== null) {
+          return {
+            state: 'ALREADY_CREATED_WITH_SAME_RULE' as const,
+            item: await transaction.mediaType.findUniqueOrThrow({
+              where: { id: previous.itemId },
+            }),
+            publishedVersion: previous.publishedVersion,
+          };
+        }
+        const existing = await transaction.mediaType.findUnique({
+          where: { code: normalized.code },
         });
-      } catch (error) {
-        if (!this.isUniqueConstraintError(error)) throw error;
-        media = await this.prisma.mediaType.findUnique({
-          where: { code: input.code },
-        });
-        if (media === null || !this.sameMedia(media, input)) throw error;
+        if (
+          (normalized.itemId !== null && existing?.id !== normalized.itemId) ||
+          (normalized.itemId === null &&
+            existing !== null &&
+            !this.sameMedia(existing, normalized))
+        ) {
+          return {
+            state: 'CONFLICTING_CODE' as const,
+            item: existing,
+            publishedVersion: 0,
+          };
+        }
+        const item =
+          existing === null
+            ? await transaction.mediaType.create({
+                data: {
+                  code: normalized.code,
+                  displayName: normalized.displayName,
+                  kind: normalized.kind,
+                  requiresMeeting: normalized.requiresMeeting,
+                  metadata: {},
+                  isActive: true,
+                },
+              })
+            : await transaction.mediaType.update({
+                where: { id: existing.id },
+                data: {
+                  displayName: normalized.displayName,
+                  kind: normalized.kind,
+                  requiresMeeting: normalized.requiresMeeting,
+                  isActive: true,
+                },
+              });
+        const published = await this.publishCatalogChange(
+          transaction,
+          actor,
+          input.operationId,
+          (rules) => {
+            const prices = this.ruleMap(rules.mediaPrices);
+            prices[item.id] = normalized.priceKgs;
+            rules.mediaPrices = prices;
+          },
+        );
+        await this.recordOperation(
+          transaction,
+          actor,
+          input.operationId,
+          'media',
+          payloadChecksum,
+          item.id,
+          published.version,
+        );
+        return {
+          state: 'CREATED_ACTIVE_AND_PUBLISHED' as const,
+          item: { ...item, isActive: true },
+          publishedVersion: published.version,
+        };
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        maxWait: 15_000,
+        timeout: 30_000,
+      },
+    );
+    if (result.state !== 'CONFLICTING_CODE' && result.item !== null) {
+      const visible = await this.query.listPricedMediaTypes();
+      if (!visible.some((media) => media.id === result.item?.id)) {
+        throw new ConflictException('CATALOG_POST_COMMIT_VISIBILITY_FAILED');
       }
     }
-    const current = this.record(this.record(draft.rules)?.mediaPrices);
-    if (this.moneyValue(current?.[media.id]) === priceKgs) {
-      return {
-        state: 'ALREADY_CREATED_WITH_SAME_RULE',
-        item: media,
-        draftVersion: draft.version,
-      };
-    }
-    try {
-      await this.pricing.setMediaPrice(
-        actor,
-        draft.id,
-        media.id,
-        priceKgs,
-        input.operationId,
+    return result;
+  }
+
+  private async publishCatalogChange(
+    transaction: Prisma.TransactionClient,
+    actor: User,
+    operationId: string,
+    mutate: (rules: Record<string, unknown>) => void,
+  ) {
+    let draft = await transaction.pricingConfigurationVersion.findFirst({
+      where: { status: PricingConfigurationStatus.DRAFT },
+      orderBy: { version: 'desc' },
+    });
+    if (draft === null) {
+      const published = await transaction.pricingConfigurationVersion.findFirst(
+        {
+          where: { status: PricingConfigurationStatus.PUBLISHED },
+          orderBy: { version: 'desc' },
+        },
       );
-      return {
-        state: 'CREATED_WITH_DRAFT_PRICE',
-        item: media,
-        draftVersion: draft.version,
-      };
-    } catch {
-      await this.recordPending(
-        actor,
-        media.id,
-        media.displayName,
-        draft.version,
-        input.operationId,
-      );
-      return {
-        state: 'CREATED_PRICE_PENDING_RETRY',
-        item: media,
-        draftVersion: draft.version,
-      };
+      if (published === null) {
+        throw new ConflictException('PUBLISHED_PRICING_REQUIRED');
+      }
+      const highest = await transaction.pricingConfigurationVersion.aggregate({
+        _max: { version: true },
+      });
+      draft = await transaction.pricingConfigurationVersion.create({
+        data: {
+          version: (highest._max.version ?? 0) + 1,
+          rules: structuredClone(published.rules) as Prisma.InputJsonValue,
+          checksum: published.checksum,
+          createdByUserId: actor.id,
+        },
+      });
     }
+    const next = structuredClone(draft.rules) as Record<string, unknown>;
+    mutate(next);
+    const rules = validatePricingRules(next);
+    await this.pricing.validateCatalogReferences(rules, transaction);
+    const nextChecksum = checksum(rules);
+    await transaction.pricingConfigurationVersion.updateMany({
+      where: {
+        status: PricingConfigurationStatus.DRAFT,
+        id: { not: draft.id },
+      },
+      data: { status: PricingConfigurationStatus.RETIRED },
+    });
+    await transaction.pricingConfigurationVersion.updateMany({
+      where: { status: PricingConfigurationStatus.PUBLISHED },
+      data: { status: PricingConfigurationStatus.RETIRED },
+    });
+    return transaction.pricingConfigurationVersion.update({
+      where: { id: draft.id },
+      data: {
+        status: PricingConfigurationStatus.PUBLISHED,
+        rules: rules as unknown as Prisma.InputJsonValue,
+        checksum: nextChecksum,
+        publishedByUserId: actor.id,
+        publishedAt: new Date(),
+      },
+    });
+  }
+
+  private async lockOperation(
+    transaction: Prisma.TransactionClient,
+    operationId: string,
+  ): Promise<void> {
+    await transaction.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${operationId}, 0))`;
+  }
+
+  private async previousOperation(
+    transaction: Prisma.TransactionClient,
+    operationId: string,
+    kind: 'tool' | 'media',
+    payloadChecksum: string,
+  ): Promise<{ itemId: string; publishedVersion: number } | null> {
+    const marker = await transaction.systemMetadata.findUnique({
+      where: { key: `catalog-operation:${operationId}` },
+    });
+    if (marker === null) return null;
+    const value = this.ruleMap(marker.value);
+    if (value.kind !== kind || value.payloadChecksum !== payloadChecksum) {
+      throw new ConflictException('OPERATION_ID_PAYLOAD_CONFLICT');
+    }
+    if (
+      typeof value.itemId !== 'string' ||
+      !Number.isSafeInteger(value.publishedVersion)
+    ) {
+      throw new ConflictException('OPERATION_ID_STATE_INVALID');
+    }
+    return {
+      itemId: value.itemId,
+      publishedVersion: Number(value.publishedVersion),
+    };
+  }
+
+  private async recordOperation(
+    transaction: Prisma.TransactionClient,
+    actor: User,
+    operationId: string,
+    kind: 'tool' | 'media',
+    payloadChecksum: string,
+    itemId: string,
+    publishedVersion: number,
+  ): Promise<void> {
+    await transaction.adminAuditEvent.create({
+      data: {
+        actorUserId: actor.id,
+        action: 'CATALOG_ITEM_CREATED_AND_PUBLISHED',
+        entityType: kind === 'tool' ? 'Tool' : 'MediaType',
+        entityId: itemId,
+        metadata: {
+          operationId,
+          payloadChecksum,
+          publishedVersion,
+        },
+      },
+    });
+    await transaction.systemMetadata.create({
+      data: {
+        key: `catalog-operation:${operationId}`,
+        value: { kind, payloadChecksum, itemId, publishedVersion },
+      },
+    });
   }
 
   private money(value: string | undefined): string {
@@ -230,15 +451,30 @@ export class CatalogPricingAdminService {
     return normalized.toString();
   }
 
-  private moneyValue(value: unknown): string | null {
-    return typeof value === 'string'
-      ? new Prisma.Decimal(value).toString()
-      : null;
+  private code(value: string): string {
+    if (!/^[A-Z][A-Z0-9_]{1,63}$/u.test(value)) {
+      throw new BadRequestException('code is invalid');
+    }
+    return value;
+  }
+
+  private text(value: string, field: string, maximum: number): string {
+    const normalized = value.trim();
+    if (normalized.length === 0 || [...normalized].length > maximum) {
+      throw new BadRequestException(`${field} is invalid`);
+    }
+    return normalized;
   }
 
   private assertOperationId(value: string): void {
     if (value.length < 1 || value.length > 100) {
       throw new BadRequestException('operationId is invalid');
+    }
+  }
+
+  private assertAdmin(actor: User): void {
+    if (actor.role !== UserRole.ADMIN || actor.isBlocked) {
+      throw new ForbiddenException('Administrator access required');
     }
   }
 
@@ -249,13 +485,18 @@ export class CatalogPricingAdminService {
       color: string;
       variant: string | null;
     },
-    input: CreateToolWithPricingInput,
+    input: {
+      displayName: string;
+      type: ToolType;
+      color: string;
+      variant: string | null;
+    },
   ): boolean {
     return (
-      tool.displayName === input.displayName.trim() &&
+      tool.displayName === input.displayName &&
       tool.type === input.type &&
-      tool.color === input.color.trim() &&
-      tool.variant === (input.variant?.trim() ?? null)
+      tool.color === input.color &&
+      tool.variant === input.variant
     );
   }
 
@@ -265,68 +506,22 @@ export class CatalogPricingAdminService {
       requiresMeeting: boolean;
       kind: OrderMediaType | null;
     },
-    input: CreateMediaWithPricingInput,
+    input: {
+      displayName: string;
+      requiresMeeting: boolean;
+      kind: OrderMediaType;
+    },
   ): boolean {
     return (
-      media.displayName === input.displayName.trim() &&
+      media.displayName === input.displayName &&
       media.kind === input.kind &&
-      media.requiresMeeting === (input.kind === OrderMediaType.CLIENT_NOTEBOOK)
+      media.requiresMeeting === input.requiresMeeting
     );
   }
 
-  private async recordPending(
-    actor: User,
-    itemId: string,
-    itemName: string,
-    draftVersion: number,
-    operationId: string,
-  ): Promise<void> {
-    await Promise.all([
-      this.prisma.adminAuditEvent.create({
-        data: {
-          actorUserId: actor.id,
-          action: 'CATALOG_PRICE_PENDING',
-          entityType: 'CatalogItem',
-          entityId: itemId,
-          metadata: { operationId, draftVersion },
-        },
-      }),
-      this.prisma.botNotification.upsert({
-        where: { idempotencyKey: `catalog-price-pending:${operationId}` },
-        create: {
-          userId: actor.id,
-          type: 'CATALOG_READINESS_ALERT',
-          idempotencyKey: `catalog-price-pending:${operationId}`,
-          payload: {
-            ready: true,
-            issues: [
-              {
-                code: 'CATALOG_PRICE_PENDING',
-                severity: 'WARNING',
-                title: `«${itemName}»: доплата не сохранена`,
-                repairAction: 'admin:pricing:draft',
-                repairLabel: '📝 Открыть изменения прайса',
-              },
-            ],
-          },
-        },
-        update: {},
-      }),
-    ]);
-  }
-
-  private record(value: unknown): Record<string, unknown> | null {
+  private ruleMap(value: unknown): Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : null;
-  }
-
-  private isUniqueConstraintError(error: unknown): boolean {
-    return (
-      typeof error === 'object' &&
-      error !== null &&
-      'code' in error &&
-      error.code === 'P2002'
-    );
+      ? { ...(value as Record<string, unknown>) }
+      : {};
   }
 }

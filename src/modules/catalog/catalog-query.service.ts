@@ -47,7 +47,7 @@ export class CatalogQueryService {
     const versionIds = [...pricing.publishedTariffVersionIds];
     if (versionIds.length === 0) return [];
 
-    return this.prisma.tariffVersion.findMany({
+    const versions = await this.prisma.tariffVersion.findMany({
       where: {
         id: { in: versionIds },
         tariff: { isActive: true },
@@ -57,6 +57,10 @@ export class CatalogQueryService {
       include: { tariff: true },
       orderBy: [{ tariff: { code: 'asc' } }, { version: 'desc' }],
     });
+    return versions.map((version) => ({
+      ...version,
+      drawingPricePerExtraKgs: pricing.drawingPricePerExtraValues[version.id],
+    }));
   }
 
   listAdminTariffs(page = 0) {
@@ -378,6 +382,9 @@ export class CatalogQueryService {
     const customHandwritingSetupPriceValues = this.stringRecord(
       publishedRules?.customHandwritingSetupPrices,
     );
+    const drawingPricePerExtraValues = this.stringRecord(
+      publishedRules?.drawingPricePerExtraByTariffVersion,
+    );
     return {
       draftTariffVersionIds: new Set(
         Object.keys(this.record(draftRules?.tariffPricesByVersion) ?? {}),
@@ -389,6 +396,7 @@ export class CatalogQueryService {
       mediaPriceValues,
       handwritingCoefficientValues,
       customHandwritingSetupPriceValues,
+      drawingPricePerExtraValues,
     };
   }
 

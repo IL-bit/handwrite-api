@@ -4,7 +4,10 @@ import {
   ToolType,
   UserRole,
 } from '../../generated/prisma/enums.js';
-import { CatalogPricingAdminService } from './catalog-pricing-admin.service.js';
+import {
+  CatalogPricingAdminService,
+  SUPPORTED_TOOL_PRICING_CATEGORIES,
+} from './catalog-pricing-admin.service.js';
 
 const actor = {
   id: 'admin-id',
@@ -19,6 +22,7 @@ const tool = {
   type: ToolType.PEN,
   color: 'Синий',
   variant: null,
+  isActive: true,
 };
 
 function toolInput() {
@@ -28,182 +32,142 @@ function toolInput() {
     type: ToolType.PEN,
     color: 'Синий',
     operationId: 'tg:1:catalog:tool',
-    charges: {
-      [ContentCategory.MAIN_TEXT]: '5,50',
-      [ContentCategory.HEADINGS]: '5,50',
-      [ContentCategory.EMPHASIS]: '0',
-    },
+    charges: Object.fromEntries(
+      Object.values(ContentCategory).map((category) => [category, '0']),
+    ) as Record<ContentCategory, string>,
   };
 }
 
+function service(
+  prisma: Record<string, unknown>,
+  pricing: Record<string, unknown> = {},
+  query: Record<string, unknown> = {},
+) {
+  return new CatalogPricingAdminService(
+    prisma as never,
+    pricing as never,
+    query as never,
+  );
+}
+
 describe('CatalogPricingAdminService', () => {
+  it('covers every generated tool category', () => {
+    expect(new Set(SUPPORTED_TOOL_PRICING_CATEGORIES)).toEqual(
+      new Set(Object.values(ContentCategory)),
+    );
+  });
+
   it.each(['-1', 'NaN', '1e3', '1 000', '1000000.01'])(
-    'rejects invalid surcharge %s before changing the catalog',
+    'rejects invalid surcharge %s before opening a transaction',
     async (price) => {
-      const createDraft = jest.fn();
-      const service = new CatalogPricingAdminService(
-        {} as never,
-        {} as never,
-        { createDraft } as never,
-      );
+      const transaction = jest.fn();
       const input = toolInput();
       input.charges.MAIN_TEXT = price;
 
-      await expect(service.createTool(actor, input)).rejects.toThrow(
-        /Доплата/u,
-      );
-      expect(createDraft).not.toHaveBeenCalled();
+      await expect(
+        service({ $transaction: transaction }).createTool(actor, input),
+      ).rejects.toThrow(/Доплата/u);
+      expect(transaction).not.toHaveBeenCalled();
     },
   );
 
-  it('creates an inactive tool and writes all supported charges to one draft update', async () => {
-    const setToolCharges = jest.fn().mockResolvedValue({});
-    const service = new CatalogPricingAdminService(
-      {
-        tool: { findUnique: jest.fn().mockResolvedValue(null) },
-      } as never,
-      { createTool: jest.fn().mockResolvedValue(tool) } as never,
-      {
-        createDraft: jest.fn().mockResolvedValue({
-          id: 'draft-id',
-          version: 2,
-          rules: { schemaVersion: 1 },
-        }),
-        setToolCharges,
-      } as never,
-    );
-
-    await expect(service.createTool(actor, toolInput())).resolves.toEqual(
-      expect.objectContaining({
-        state: 'CREATED_WITH_DRAFT_PRICE',
-        item: tool,
-        draftVersion: 2,
-      }),
-    );
-    expect(setToolCharges).toHaveBeenCalledWith(
-      actor,
-      'draft-id',
-      'tool-id',
-      {
-        MAIN_TEXT: '5.5',
-        HEADINGS: '5.5',
-        EMPHASIS: '0',
-      },
-      'tg:1:catalog:tool',
-    );
-  });
-
-  it('does not duplicate an existing tool or identical draft rules', async () => {
-    const setToolCharges = jest.fn();
-    const createTool = jest.fn();
-    const service = new CatalogPricingAdminService(
-      {
-        tool: { findUnique: jest.fn().mockResolvedValue(tool) },
-      } as never,
-      { createTool } as never,
-      {
-        createDraft: jest.fn().mockResolvedValue({
-          id: 'draft-id',
-          version: 2,
-          rules: {
-            toolChargesByToolAndCategory: {
-              'tool-id:MAIN_TEXT': '5.5',
-              'tool-id:HEADINGS': '5.5',
-              'tool-id:EMPHASIS': '0',
-            },
-          },
-        }),
-        setToolCharges,
-      } as never,
-    );
-
-    const result = await service.createTool(actor, toolInput());
-
-    expect(result.state).toBe('ALREADY_CREATED_WITH_SAME_RULE');
-    expect(createTool).not.toHaveBeenCalled();
-    expect(setToolCharges).not.toHaveBeenCalled();
-  });
-
-  it('keeps the new item unavailable and returns a retryable partial state', async () => {
-    const auditCreate = jest.fn().mockResolvedValue({});
-    const notificationUpsert = jest.fn().mockResolvedValue({});
-    const service = new CatalogPricingAdminService(
-      {
-        tool: { findUnique: jest.fn().mockResolvedValue(null) },
-        adminAuditEvent: { create: auditCreate },
-        botNotification: { upsert: notificationUpsert },
-      } as never,
-      { createTool: jest.fn().mockResolvedValue(tool) } as never,
-      {
-        createDraft: jest.fn().mockResolvedValue({
-          id: 'draft-id',
-          version: 2,
-          rules: {},
-        }),
-        setToolCharges: jest.fn().mockRejectedValue(new Error('stale draft')),
-      } as never,
-    );
-
-    const result = await service.createTool(actor, toolInput());
-
-    expect(result.state).toBe('CREATED_PRICE_PENDING_RETRY');
-    expect(auditCreate).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        action: 'CATALOG_PRICE_PENDING',
-        entityId: 'tool-id',
-        metadata: {
-          operationId: 'tg:1:catalog:tool',
-          draftVersion: 2,
-        },
-      }),
-    });
-    expect(notificationUpsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: {
-          idempotencyKey: 'catalog-price-pending:tg:1:catalog:tool',
-        },
-      }),
-    );
-  });
-
-  it('stores an explicit zero media price instead of omitting the rule', async () => {
-    const media = {
-      id: 'media-id',
-      code: 'NOTEBOOK',
-      displayName: 'Тетрадь клиента',
-      requiresMeeting: true,
+  it('creates, activates and publishes a tool atomically with five prices', async () => {
+    const rules = {
+      schemaVersion: 3,
+      quoteValidityMinutes: 60,
+      tariffPricesByVersion: { tariff: '15' },
+      drawingPricePerExtraByTariffVersion: { tariff: '12' },
+      urgencyCoefficients: { STANDARD: '1' },
+      roundingPolicy: { mode: 'HALF_UP', scale: 2 },
     };
-    const setMediaPrice = jest.fn().mockResolvedValue({});
-    const service = new CatalogPricingAdminService(
+    const pricingFind = jest
+      .fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        id: 'published-id',
+        version: 1,
+        rules,
+        checksum: 'a'.repeat(64),
+      });
+    const updatePublished = jest.fn().mockResolvedValue({
+      id: 'draft-id',
+      version: 2,
+      status: 'PUBLISHED',
+    });
+    const transaction = {
+      $executeRaw: jest.fn().mockResolvedValue(0),
+      systemMetadata: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({}),
+      },
+      tool: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue(tool),
+        update: jest.fn(),
+      },
+      pricingConfigurationVersion: {
+        findFirst: pricingFind,
+        aggregate: jest.fn().mockResolvedValue({ _max: { version: 1 } }),
+        create: jest
+          .fn()
+          .mockImplementation(({ data }) =>
+            Promise.resolve({ id: 'draft-id', ...data }),
+          ),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: updatePublished,
+      },
+      adminAuditEvent: { create: jest.fn().mockResolvedValue({}) },
+    };
+    const validateCatalogReferences = jest.fn().mockResolvedValue(undefined);
+    const catalog = service(
       {
-        mediaType: { findUnique: jest.fn().mockResolvedValue(null) },
-      } as never,
-      { createMediaType: jest.fn().mockResolvedValue(media) } as never,
-      {
-        createDraft: jest.fn().mockResolvedValue({
-          id: 'draft-id',
-          version: 3,
-          rules: {},
-        }),
-        setMediaPrice,
-      } as never,
+        $transaction: jest.fn(
+          (callback: (client: typeof transaction) => Promise<unknown>) =>
+            callback(transaction),
+        ),
+      },
+      { validateCatalogReferences },
+      { listPricedTools: jest.fn().mockResolvedValue([tool]) },
     );
 
-    const result = await service.createMedia(actor, {
-      code: 'NOTEBOOK',
-      displayName: 'Тетрадь клиента',
-      requiresMeeting: true,
-      priceKgs: '0',
-      operationId: 'tg:2:catalog:media',
+    await expect(catalog.createTool(actor, toolInput())).resolves.toMatchObject(
+      {
+        state: 'CREATED_ACTIVE_AND_PUBLISHED',
+        item: tool,
+        publishedVersion: 2,
+      },
+    );
+    expect(validateCatalogReferences).toHaveBeenCalledTimes(1);
+    const publishedRules = updatePublished.mock.calls[0]?.[0]?.data?.rules as {
+      toolChargesByToolAndCategory: Record<string, string>;
+    };
+    expect(
+      Object.keys(publishedRules.toolChargesByToolAndCategory),
+    ).toHaveLength(5);
+    expect(transaction.systemMetadata.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not hide publication errors behind a partial-success state', async () => {
+    const transaction = {
+      $executeRaw: jest.fn().mockResolvedValue(0),
+      systemMetadata: { findUnique: jest.fn().mockResolvedValue(null) },
+      tool: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue(tool),
+      },
+      pricingConfigurationVersion: {
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
+    };
+    const catalog = service({
+      $transaction: jest.fn(
+        (callback: (client: typeof transaction) => Promise<unknown>) =>
+          callback(transaction),
+      ),
     });
 
-    expect(result.state).toBe('CREATED_WITH_DRAFT_PRICE');
-    expect(setMediaPrice).toHaveBeenCalledWith(
-      actor,
-      'draft-id',
-      'media-id',
-      '0',
-      'tg:2:catalog:media',
+    await expect(catalog.createTool(actor, toolInput())).rejects.toThrow(
+      'PUBLISHED_PRICING_REQUIRED',
     );
   });
 });

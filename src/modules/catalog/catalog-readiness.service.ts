@@ -5,7 +5,7 @@ import {
   OnApplicationShutdown,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import type { Prisma } from '../../generated/prisma/client.js';
+import { Prisma } from '../../generated/prisma/client.js';
 import {
   CatalogIssueSeverity,
   CatalogIssueStatus,
@@ -130,6 +130,25 @@ export class CatalogReadinessService
       ]);
     const issues: CatalogReadinessIssue[] = [];
     const add = (input: IssueInput) => issues.push(this.issue(input, at));
+    const addCanonicalIssue = (
+      code: string,
+      title: string,
+      entityId?: string,
+    ) =>
+      add({
+        code,
+        severity: CatalogIssueSeverity.BLOCKING,
+        title,
+        explanation:
+          'Текущие данные не соответствуют утверждённому catalog release.',
+        affectedClientFlow: 'Стандартный заказ',
+        repairAction: 'admin:catalog:readiness',
+        repairLabel: '🔄 Повторить catalog release',
+        ...(entityId === undefined ? {} : { entityId }),
+        state: 'INVALID_VALUE',
+        group: 'SYSTEM',
+        scope: 'STANDARD_ORDER',
+      });
     let rules: PricingRules | null = null;
     let draftRules: PricingRules | null = null;
     if (draft !== null) {
@@ -252,6 +271,63 @@ export class CatalogReadinessService
         });
       }
     }
+    if (
+      activeTariffs.length !== CATALOG_BOOTSTRAP_MANIFEST.tariffs.length ||
+      CATALOG_BOOTSTRAP_MANIFEST.tariffs.some(
+        (definition) =>
+          !activeTariffs.some((tariff) => tariff.code === definition.code),
+      )
+    ) {
+      addCanonicalIssue(
+        'CANONICAL_TARIFF_ROOTS_INVALID',
+        'Активный набор тарифов должен содержать ровно BASIC, MEDICAL и DRAFTING',
+      );
+    }
+    for (const definition of CATALOG_BOOTSTRAP_MANIFEST.tariffs) {
+      const tariff = activeTariffs.find(
+        (candidate) => candidate.code === definition.code,
+      );
+      const current = tariff?.versions.find(
+        (version) =>
+          version.validFrom <= at &&
+          (version.validTo === null || version.validTo > at),
+      );
+      if (
+        current === undefined ||
+        !current.pricePerPageKgs.equals(definition.pricePerPageKgs) ||
+        current.includedDrawingCount !== definition.includedDrawingCount ||
+        current.includedDrawingType !== definition.includedDrawingType ||
+        rules?.tariffPricesByVersion[current.id] === undefined ||
+        !this.decimalEquals(
+          rules.tariffPricesByVersion[current.id],
+          definition.pricePerPageKgs,
+        ) ||
+        rules.drawingPricePerExtraByTariffVersion?.[current.id] === undefined ||
+        !this.decimalEquals(
+          rules.drawingPricePerExtraByTariffVersion[current.id],
+          definition.drawingPricePerExtraKgs,
+        )
+      ) {
+        addCanonicalIssue(
+          'CANONICAL_TARIFF_RULE_INVALID',
+          `Тариф ${definition.code} не соответствует утверждённой цене и allowance`,
+          current?.id,
+        );
+      }
+    }
+    if (
+      rules !== null &&
+      (rules.schemaVersion !== 3 ||
+        rules.urgencyCoefficients?.STANDARD === undefined ||
+        !this.decimalEquals(rules.urgencyCoefficients.STANDARD, '1') ||
+        rules.urgencyCoefficients.EXPRESS !== undefined)
+    ) {
+      addCanonicalIssue(
+        'CANONICAL_PRICING_SCHEMA_INVALID',
+        'Опубликованный прайс должен использовать schemaVersion 3 только со Standard',
+        published?.id,
+      );
+    }
 
     const systemByCode = new Map(
       profiles.map((profile) => [profile.systemCode, profile]),
@@ -343,14 +419,17 @@ export class CatalogReadinessService
         });
       } else if (
         rules !== null &&
-        rules.handwritingCoefficients?.[profile.id] !==
-          CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.systemCoefficient
+        !this.decimalEquals(
+          rules.handwritingCoefficients?.[profile.id],
+          CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.systemCoefficient,
+        )
       ) {
         add({
           code: 'SYSTEM_HANDWRITING_PRICING_INVALID',
           severity: CatalogIssueSeverity.BLOCKING,
-          title: `Коэффициент ${expected.name} должен быть ×1`,
-          explanation: 'Системный шрифт не должен изменять стоимость заказа.',
+          title: `Коэффициент ${expected.name} должен быть ×1,1`,
+          explanation:
+            'Системный шрифт должен применять утверждённый коэффициент.',
           affectedClientFlow: 'Выбор шрифта и расчёт',
           repairAction: 'admin:pricing:rules:handwriting',
           repairLabel: `💰 Исправить ${expected.name}`,
@@ -382,7 +461,7 @@ export class CatalogReadinessService
     ) {
       add({
         code: 'CUSTOM_HANDWRITING_PRICING_MISSING',
-        severity: CatalogIssueSeverity.WARNING,
+        severity: CatalogIssueSeverity.BLOCKING,
         title: 'Новые пользовательские шрифты нельзя выбрать',
         explanation:
           'Стандартный заказ работает, но для self-service шрифтов не опубликованы общие правила цены.',
@@ -392,19 +471,22 @@ export class CatalogReadinessService
       });
     } else if (
       rules !== null &&
-      (rules.handwritingCoefficients?.CUSTOM_DEFAULT !==
-        CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing
-          .customDefaultCoefficient ||
-        rules.customHandwritingSetupPrices?.CUSTOM_DEFAULT !==
+      (!this.decimalEquals(
+        rules.handwritingCoefficients?.CUSTOM_DEFAULT,
+        CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.customDefaultCoefficient,
+      ) ||
+        !this.decimalEquals(
+          rules.customHandwritingSetupPrices?.CUSTOM_DEFAULT,
           CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing
-            .customDefaultSetupPriceKgs)
+            .customDefaultSetupPriceKgs,
+        ))
     ) {
       add({
         code: 'CUSTOM_HANDWRITING_PRICING_INVALID',
-        severity: CatalogIssueSeverity.WARNING,
+        severity: CatalogIssueSeverity.BLOCKING,
         title: 'Общие правила своего почерка отличаются от утверждённых',
         explanation:
-          'Ожидаются коэффициент ×1,1 и бесплатная подготовка 0 сом.',
+          'Ожидаются коэффициент ×1,0 и бесплатная подготовка 0 сом.',
         affectedClientFlow: 'Создание и выбор своего шрифта',
         repairAction: 'admin:pricing:rules:handwriting',
         repairLabel: '💰 Исправить свои шрифты',
@@ -483,6 +565,24 @@ export class CatalogReadinessService
         });
       }
     }
+    for (const definition of CATALOG_BOOTSTRAP_MANIFEST.media) {
+      const item = media.find(
+        (candidate) => candidate.code === definition.code,
+      );
+      if (
+        item === undefined ||
+        !item.isActive ||
+        item.kind !== definition.kind ||
+        item.requiresMeeting !== definition.requiresMeeting ||
+        !this.decimalEquals(rules?.mediaPrices?.[item.id], definition.priceKgs)
+      ) {
+        addCanonicalIssue(
+          'CANONICAL_MEDIA_INVALID',
+          `Носитель ${definition.code} не активен или имеет неверную цену`,
+          item?.id ?? definition.code,
+        );
+      }
+    }
     const hasSheets = activeMedia.some(
       (item) => item.kind === 'SEPARATE_SHEETS',
     );
@@ -500,21 +600,6 @@ export class CatalogReadinessService
         repairLabel: '📄 Добавить тетрадь',
       });
     }
-    if (rules !== null && rules.urgencyCoefficients?.EXPRESS === undefined) {
-      add({
-        code: 'EXPRESS_PRICING_MISSING',
-        severity: CatalogIssueSeverity.WARNING,
-        title: 'Срочная обработка не опубликована',
-        explanation:
-          'Обычный срок работает. Для Express владелец должен задать коэффициент не меньше 1 и опубликовать прайс.',
-        affectedClientFlow: 'Выбор срочности',
-        repairAction: 'admin:pricing:urgency',
-        repairLabel: '⚡ Настроить цену Express',
-        group: 'SYSTEM',
-        scope: 'STANDARD_ORDER',
-      });
-    }
-
     const activeTools = tools.filter((tool) => tool.isActive);
     if (activeTools.length === 0) {
       add({
@@ -565,7 +650,29 @@ export class CatalogReadinessService
         }
       }
     }
-    if (rules !== null) {
+    const canonicalTool = tools.find(
+      (tool) => tool.code === CATALOG_BOOTSTRAP_MANIFEST.tools[0].code,
+    );
+    if (
+      canonicalTool === undefined ||
+      !canonicalTool.isActive ||
+      SUPPORTED_TOOL_PRICING_CATEGORIES.some(
+        (category) =>
+          !this.decimalEquals(
+            rules?.toolChargesByToolAndCategory?.[
+              `${canonicalTool.id}:${category}`
+            ],
+            '0',
+          ),
+      )
+    ) {
+      addCanonicalIssue(
+        'CANONICAL_TOOL_INVALID',
+        'BLUE_PEN должна быть активна с нулевой ценой для всех пяти категорий',
+        canonicalTool?.id,
+      );
+    }
+    if (rules !== null && rules.schemaVersion !== 3) {
       for (const type of ['SKETCH', 'DRAWING']) {
         for (const complexity of ['SIMPLE', 'MEDIUM', 'COMPLEX']) {
           const key = `${type}:${complexity}`;
@@ -614,6 +721,10 @@ export class CatalogReadinessService
       checkedAt: at,
       issues,
     };
+  }
+
+  private decimalEquals(left: unknown, right: string): boolean {
+    return typeof left === 'string' && new Prisma.Decimal(left).equals(right);
   }
 
   async reconcile(): Promise<CatalogReadinessReport> {

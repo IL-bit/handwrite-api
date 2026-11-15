@@ -407,6 +407,7 @@ enum TariffCode {
 enum IncludedDrawingType {
   SKETCH
   DRAWING
+  ANY
 }
 
 model Tariff {

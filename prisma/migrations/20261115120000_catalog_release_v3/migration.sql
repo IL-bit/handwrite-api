@@ -1,0 +1,1 @@
+ALTER TYPE "IncludedDrawingType" ADD VALUE IF NOT EXISTS 'ANY';

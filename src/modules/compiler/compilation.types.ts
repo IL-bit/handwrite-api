@@ -1,5 +1,5 @@
-export type ContentCategory =
-  'MAIN_TEXT' | 'HEADINGS' | 'LABELS' | 'EMPHASIS' | 'DRAWINGS';
+export type { ContentCategory } from '../../generated/prisma/enums.js';
+import type { ContentCategory } from '../../generated/prisma/enums.js';
 
 export interface CompilationWarning {
   code: string;

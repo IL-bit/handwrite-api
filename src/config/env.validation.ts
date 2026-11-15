@@ -44,19 +44,6 @@ export const ENVIRONMENT_VARIABLE_NAMES = [
   'PAYMENT_CARD_NUMBER',
   'PAYMENT_CARD_RECIPIENT',
   'USDT_TRC20_WALLET',
-  'CATALOG_INITIAL_TOOL_CODE',
-  'CATALOG_INITIAL_TOOL_DISPLAY_NAME',
-  'CATALOG_INITIAL_TOOL_TYPE',
-  'CATALOG_INITIAL_TOOL_COLOR',
-  'CATALOG_INITIAL_TOOL_VARIANT',
-  'CATALOG_INITIAL_TOOL_MAIN_TEXT_PRICE_KGS',
-  'CATALOG_INITIAL_TOOL_HEADINGS_PRICE_KGS',
-  'CATALOG_INITIAL_TOOL_LABELS_PRICE_KGS',
-  'CATALOG_INITIAL_TOOL_EMPHASIS_PRICE_KGS',
-  'CATALOG_INITIAL_TOOL_DRAWINGS_PRICE_KGS',
-  'CATALOG_INITIAL_MEDIA_CODE',
-  'CATALOG_INITIAL_MEDIA_DISPLAY_NAME',
-  'CATALOG_INITIAL_MEDIA_PRICE_KGS',
   'INVOICE_PAYMENT_WINDOW_SECONDS',
   'PAYMENT_RECEIPT_MAX_SIZE_BYTES',
   'PAYMENT_RECEIPT_RETENTION_DAYS',
@@ -232,12 +219,6 @@ function readOptionalString(value: unknown): string | undefined {
 
   const normalizedValue = value.trim();
   return normalizedValue.length > 0 ? normalizedValue : undefined;
-}
-
-function readOptionalToolType(value: unknown): 'PEN' | 'PENCIL' | undefined {
-  const type = readOptionalString(value);
-  if (type === undefined || type === 'PEN' || type === 'PENCIL') return type;
-  throw new Error('CATALOG_INITIAL_TOOL_TYPE must be PEN or PENCIL');
 }
 
 function readTimezone(value: unknown): string {
@@ -631,45 +612,6 @@ export function validateEnvironment(
     PAYMENT_CARD_NUMBER: paymentCardNumber,
     PAYMENT_CARD_RECIPIENT: paymentCardRecipient,
     USDT_TRC20_WALLET: usdtTrc20Wallet,
-    CATALOG_INITIAL_TOOL_CODE: readOptionalString(
-      values.CATALOG_INITIAL_TOOL_CODE,
-    ),
-    CATALOG_INITIAL_TOOL_DISPLAY_NAME: readOptionalString(
-      values.CATALOG_INITIAL_TOOL_DISPLAY_NAME,
-    ),
-    CATALOG_INITIAL_TOOL_TYPE: readOptionalToolType(
-      values.CATALOG_INITIAL_TOOL_TYPE,
-    ),
-    CATALOG_INITIAL_TOOL_COLOR: readOptionalString(
-      values.CATALOG_INITIAL_TOOL_COLOR,
-    ),
-    CATALOG_INITIAL_TOOL_VARIANT: readOptionalString(
-      values.CATALOG_INITIAL_TOOL_VARIANT,
-    ),
-    CATALOG_INITIAL_TOOL_MAIN_TEXT_PRICE_KGS: readOptionalString(
-      values.CATALOG_INITIAL_TOOL_MAIN_TEXT_PRICE_KGS,
-    ),
-    CATALOG_INITIAL_TOOL_HEADINGS_PRICE_KGS: readOptionalString(
-      values.CATALOG_INITIAL_TOOL_HEADINGS_PRICE_KGS,
-    ),
-    CATALOG_INITIAL_TOOL_LABELS_PRICE_KGS: readOptionalString(
-      values.CATALOG_INITIAL_TOOL_LABELS_PRICE_KGS,
-    ),
-    CATALOG_INITIAL_TOOL_EMPHASIS_PRICE_KGS: readOptionalString(
-      values.CATALOG_INITIAL_TOOL_EMPHASIS_PRICE_KGS,
-    ),
-    CATALOG_INITIAL_TOOL_DRAWINGS_PRICE_KGS: readOptionalString(
-      values.CATALOG_INITIAL_TOOL_DRAWINGS_PRICE_KGS,
-    ),
-    CATALOG_INITIAL_MEDIA_CODE: readOptionalString(
-      values.CATALOG_INITIAL_MEDIA_CODE,
-    ),
-    CATALOG_INITIAL_MEDIA_DISPLAY_NAME: readOptionalString(
-      values.CATALOG_INITIAL_MEDIA_DISPLAY_NAME,
-    ),
-    CATALOG_INITIAL_MEDIA_PRICE_KGS: readOptionalString(
-      values.CATALOG_INITIAL_MEDIA_PRICE_KGS,
-    ),
     INVOICE_PAYMENT_WINDOW_SECONDS: readInteger(
       'INVOICE_PAYMENT_WINDOW_SECONDS',
       values.INVOICE_PAYMENT_WINDOW_SECONDS,

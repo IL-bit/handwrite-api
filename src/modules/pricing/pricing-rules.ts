@@ -12,6 +12,7 @@ const ROOT_KEYS = new Set([
   'quoteValidityMinutes',
   'tariffPricesByVersion',
   'drawingPricesByTypeAndComplexity',
+  'drawingPricePerExtraByTariffVersion',
   'toolChargesByToolAndCategory',
   'mediaPrices',
   'handwritingCoefficients',
@@ -133,6 +134,7 @@ export function validatePricingRules(value: unknown): PricingRules {
   assertExactKeys(source, ROOT_KEYS, 'rules');
   if (
     source.schemaVersion !== 1 &&
+    source.schemaVersion !== 2 &&
     source.schemaVersion !== PRICING_SCHEMA_VERSION
   ) {
     throw new BadRequestException('unsupported pricing schemaVersion');
@@ -166,10 +168,40 @@ export function validatePricingRules(value: unknown): PricingRules {
     throw new BadRequestException('at least one tariff price is required');
   }
   if (source.drawingPricesByTypeAndComplexity !== undefined) {
+    if (source.schemaVersion === PRICING_SCHEMA_VERSION) {
+      throw new BadRequestException(
+        'drawingPricesByTypeAndComplexity is not supported by schemaVersion 3',
+      );
+    }
     rules.drawingPricesByTypeAndComplexity = decimalMap(
       source.drawingPricesByTypeAndComplexity,
       'drawingPricesByTypeAndComplexity',
     );
+  }
+  if (source.drawingPricePerExtraByTariffVersion !== undefined) {
+    if (source.schemaVersion !== PRICING_SCHEMA_VERSION) {
+      throw new BadRequestException(
+        'drawingPricePerExtraByTariffVersion requires schemaVersion 3',
+      );
+    }
+    rules.drawingPricePerExtraByTariffVersion = decimalMap(
+      source.drawingPricePerExtraByTariffVersion,
+      'drawingPricePerExtraByTariffVersion',
+    );
+  }
+  if (source.schemaVersion === PRICING_SCHEMA_VERSION) {
+    const tariffIds = Object.keys(rules.tariffPricesByVersion).sort();
+    const drawingTariffIds = Object.keys(
+      rules.drawingPricePerExtraByTariffVersion ?? {},
+    ).sort();
+    if (
+      tariffIds.length !== drawingTariffIds.length ||
+      tariffIds.some((id, index) => id !== drawingTariffIds[index])
+    ) {
+      throw new BadRequestException(
+        'drawing tariff pricing mapping must exactly match tariff versions',
+      );
+    }
   }
   if (source.toolChargesByToolAndCategory !== undefined) {
     rules.toolChargesByToolAndCategory = decimalMap(
@@ -214,18 +246,28 @@ export function validatePricingRules(value: unknown): PricingRules {
       ) ||
       coefficients.STANDARD === undefined ||
       !new Prisma.Decimal(coefficients.STANDARD).equals(1) ||
-      coefficients.EXPRESS === undefined ||
-      new Prisma.Decimal(coefficients.EXPRESS).lessThan(1)
+      (source.schemaVersion === 2 &&
+        (coefficients.EXPRESS === undefined ||
+          new Prisma.Decimal(coefficients.EXPRESS).lessThan(1))) ||
+      (source.schemaVersion === PRICING_SCHEMA_VERSION &&
+        coefficients.EXPRESS !== undefined)
     ) {
       throw new BadRequestException(
-        'urgency coefficients require STANDARD=1 and EXPRESS>=1',
+        source.schemaVersion === PRICING_SCHEMA_VERSION
+          ? 'schemaVersion 3 supports STANDARD urgency only'
+          : 'urgency coefficients require STANDARD=1 and EXPRESS>=1',
       );
     }
     rules.urgencyCoefficients = {
       STANDARD: coefficients.STANDARD,
-      EXPRESS: coefficients.EXPRESS,
+      ...(coefficients.EXPRESS === undefined
+        ? {}
+        : { EXPRESS: coefficients.EXPRESS }),
     };
-  } else if (source.schemaVersion === PRICING_SCHEMA_VERSION) {
+  } else if (
+    source.schemaVersion === 2 ||
+    source.schemaVersion === PRICING_SCHEMA_VERSION
+  ) {
     throw new BadRequestException('urgencyCoefficients are required');
   }
   if (source.volumeDiscounts !== undefined) {

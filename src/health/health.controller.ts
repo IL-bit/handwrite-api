@@ -12,7 +12,7 @@ import {
   type StoragePort,
 } from '../modules/storage/storage.port.js';
 
-export const REQUIRED_MIGRATION = '20261114100000_order_creation_end_to_end';
+export const REQUIRED_MIGRATION = '20261115120000_catalog_release_v3';
 
 interface ReadinessResponse {
   status: 'ok' | 'error';
@@ -113,21 +113,18 @@ export class HealthController {
     }
 
     try {
+      const expectedBootstrap = this.bootstrap.releaseIdentity();
       const metadata = await this.prisma.systemMetadata.findUnique({
-        where: { key: 'catalog-bootstrap' },
+        where: { key: `catalog-release:${expectedBootstrap.release}` },
         select: { value: true },
       });
-      const expectedBootstrap = this.bootstrap.releaseIdentity();
       if (
         metadata === null ||
         typeof metadata.value !== 'object' ||
         metadata.value === null ||
         Array.isArray(metadata.value) ||
         metadata.value.release !== expectedBootstrap.release ||
-        metadata.value.manifestChecksum !==
-          expectedBootstrap.manifestChecksum ||
-        metadata.value.initialCatalogChecksum !==
-          expectedBootstrap.initialCatalogChecksum
+        metadata.value.manifestChecksum !== expectedBootstrap.manifestChecksum
       ) {
         return this.unavailable(response, result);
       }

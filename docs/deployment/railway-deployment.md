@@ -3,14 +3,21 @@
 ## Contract
 
 - Runtime: Node.js `24.15.0` from `.nvmrc`; one replica only while in-process workers and in-memory rate limits are used.
-- Build: `npm ci && npm run prisma:generate && npm run build`.
-- Pre-deploy: `npm run config:validate && npm run prisma:migrate:deploy`.
-- Pre-deploy timeout: set an explicit value after measuring staging; never leave it unlimited.
+- Build Command: `npm run build:railway`.
+- Pre-Deploy Command: `npm run db:deploy` (`prisma migrate deploy` → catalog release → catalog verify).
+- Pre-deploy timeout: `300` seconds initially; adjust only from measured staging data.
 - Start: `npm run start:prod`.
 - Healthcheck: `/health/ready`; liveness for external monitoring: `/health/live`.
 - Drain time: allow graceful shutdown; workers release only through their implemented shutdown hooks.
 
 Railway runs pre-deploy after build with service variables; a non-zero result blocks deployment. Its deployment healthcheck is not continuous monitoring. See the official [pre-deploy](https://docs.railway.com/deployments/pre-deploy-command) and [healthcheck](https://docs.railway.com/deployments/healthchecks) behavior.
+
+The catalog release is not part of `start:prod`. Before the first production run,
+confirm the target environment, take a Railway PostgreSQL snapshot and store a
+read-only inventory of tariffs, active catalog items, pricing versions, open
+orders/quotes/invoices and catalog release markers. Do not print `DATABASE_URL`.
+After a successful release and `/health/ready`, remove obsolete
+`CATALOG_INITIAL_*` Railway variables, redeploy, and verify again.
 
 ## First staging deployment
 

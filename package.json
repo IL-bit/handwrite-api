@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "nest build && node scripts/verify-build-assets.mjs",
+    "build:railway": "npm run prisma:generate && npm run build",
     "start": "node dist/main.js",
     "start:dev": "nest start --watch",
     "start:prod": "node dist/main.js",
@@ -24,6 +25,9 @@
     "prisma:generate": "prisma generate",
     "prisma:migrate:dev": "prisma migrate dev",
     "prisma:migrate:deploy": "prisma migrate deploy",
+    "catalog:release": "node dist/operations/catalog-release.js",
+    "catalog:verify": "node dist/operations/catalog-verify.js",
+    "db:deploy": "npm run prisma:migrate:deploy && npm run catalog:release && npm run catalog:verify",
     "config:validate": "node dist/config/validate-production-env.js",
     "security:secrets": "node scripts/check-secrets.mjs",
     "storage:reconcile": "node dist/operations/storage-reconciliation.js",

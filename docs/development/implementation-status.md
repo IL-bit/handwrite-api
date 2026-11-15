@@ -1,6 +1,6 @@
 # Статус реализации
 
-Обновлено: 2026-11-13.
+Обновлено: 2026-11-15.
 
 ## Выполнено
 
@@ -50,6 +50,9 @@
 - Миграция этапа 8 с Archive/Download/Job, Delivery/Proposal/Job и `OrderStatus.COMPLETED`.
 - Stage 9A `PlotterGatewayModule`: enrollment/rotation/revocation, heartbeat, preassigned claim, lease/fencing, dual start authorization, permanent execution lock, typed events, reconciliation и scoped artifacts.
 - Catalog readiness одновременно показывает published/draft, сохраняет явные нули, разделяет scope стандартных/рисуночных заказов и ведёт к отдельной публикации draft.
+- Catalog release `2026-11-15.1`: schema v3, тарифы `15/20/25`, allowance `ANY` `0/3/5`, тарифные доплаты `12/8/7`, четыре носителя, `BLUE_PEN`, коэффициенты Inter/Montserrat `1.1`, custom `1.0` и setup `0`.
+- Runtime bootstrap заменён на Railway pre-deploy `migrate → catalog:release → catalog:verify`; повторный release с тем же checksum является read-only no-op.
+- Создание tool/media в Telegram атомарно создаёт, активирует и публикует позицию с пятью категориями инструмента и operation-id idempotency.
 - Встроенная поддержка: durable `SupportTicket`/`SupportMessage`, ownership, rate limits, идемпотентность Telegram update, ответ/закрытие администратора и доставка через `BotNotification`.
 - Custom font fulfillment: versioned PDF template, bounded private client PDF, operator TTF validation/versioning и закрытый reviewed stroke-asset import. TTF сам по себе не активирует профиль.
 - Pending custom profile доступен только владельцу для quote/payment; `HANDWRITING_NOT_READY` устойчиво блокирует compilation/production и снимается после активации asset без автоматического запуска плоттера.
@@ -64,7 +67,7 @@
 - Prisma schema generation.
 - Offline production dependency audit: `npm audit --omit=dev --offline` reports 0; online advisory refresh remains required.
 - Pricing table/invariant unit suite с тестовыми decimal rules.
-- Backend unit suite: 162 теста в 45 suites. Agent simulator/journal/security suite проверяется отдельно.
+- Backend unit suite: 190 тестов в 52 suites. Agent simulator/journal/security suite проверяется отдельно.
 
 ## Ожидает внешней проверки
 
@@ -89,7 +92,7 @@
 - Production readiness NC: software generator реализован fail-closed, но ни один hardware profile не подтверждён реальными GRBL/workspace/Z/feed измерениями.
 - Production PlotterGateway transport: protocol/simulator 9A реализован, но Serial/TCP, firmware handshake и stages 9B–9E заблокированы hardware spike/acceptance.
 - Production quote: analyzer сохраняет поддержанные `MAIN_TEXT`, `HEADINGS` и `EMPHASIS`; правила автоматического определения `LABELS` и `DRAWINGS` остаются неутверждёнными.
-- Production bootstrap автоматически согласует утверждённые тарифы `15/22/28 KGS`, allowances `0/3/5`, drawing matrix `10/15/22`, коэффициенты Inter/Montserrat `1`, custom default `1.1` и setup `0`. Исторические immutable snapshots сохраняются; неутверждённые tool/media/discount/minimum rules не придумываются.
+- Единственный неутверждённый денежный параметр — будущая разовая цена подготовки собственного TTF; до решения опубликовано явное значение `0 KGS`.
 - Promo и urgency surcharge намеренно отсутствуют; express возвращает `UNAVAILABLE`/требует manual review.
 - Выбор S3-compatible provider, retention отменённых/заменённых файлов, renderer image и фиксированный набор шрифтов.
 - Payment card/wallet, exchange-rate provider/max age/rounding, TXID/evidence uniqueness, under/overpayment/refund, reissue и receipt/source retention.
