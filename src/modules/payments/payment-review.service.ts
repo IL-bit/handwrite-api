@@ -32,6 +32,35 @@ function validateRejectionMessage(
   return normalized.length === 0 ? null : normalized;
 }
 
+/**
+ * Machine code for the four-eyes rule: an administrator reviewing a payment
+ * for an order placed from their own account without an explicit opt-in.
+ */
+export const PAYMENT_SELF_REVIEW_FORBIDDEN = 'PAYMENT_SELF_REVIEW_FORBIDDEN';
+
+export interface PaymentReviewOptions {
+  /**
+   * Explicit opt-in to review a payment of an order the reviewer placed
+   * themselves. Only the bot passes it, after a second confirmation and only
+   * when `PAYMENT_SELF_REVIEW_POLICY=ALLOW_WITH_CONFIRMATION`.
+   */
+  allowSelfReview?: boolean;
+  reviewedAt?: Date;
+}
+
+/** Throws unless the reviewer is someone else or self-review is opted in. */
+function assertReviewAllowed(
+  orderUserId: string,
+  admin: User,
+  options: PaymentReviewOptions,
+): boolean {
+  const selfReview = orderUserId === admin.id;
+  if (selfReview && options.allowSelfReview !== true) {
+    throw new ForbiddenException(PAYMENT_SELF_REVIEW_FORBIDDEN);
+  }
+  return selfReview;
+}
+
 function isRetryableTransactionError(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -45,8 +74,13 @@ function isRetryableTransactionError(error: unknown): boolean {
 export class PaymentReviewService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async confirm(admin: User, attemptPublicId: string, reviewedAt = new Date()) {
+  async confirm(
+    admin: User,
+    attemptPublicId: string,
+    options: PaymentReviewOptions = {},
+  ) {
     this.assertAdmin(admin);
+    const reviewedAt = options.reviewedAt ?? new Date();
     return this.runSerializable(async (transaction) => {
       const attempt = await transaction.paymentAttempt.findUnique({
         where: { publicId: attemptPublicId },
@@ -54,9 +88,11 @@ export class PaymentReviewService {
       });
       if (attempt === null)
         throw new NotFoundException('Payment attempt not found');
-      if (attempt.invoice.order.userId === admin.id) {
-        throw new ForbiddenException('Own payment cannot be reviewed');
-      }
+      const selfReview = assertReviewAllowed(
+        attempt.invoice.order.userId,
+        admin,
+        options,
+      );
       if (attempt.status === PaymentAttemptStatus.CONFIRMED) return attempt;
       if (
         attempt.status !== PaymentAttemptStatus.UNDER_REVIEW ||
@@ -208,6 +244,7 @@ export class PaymentReviewService {
             metadata: {
               invoiceId: attempt.invoiceId,
               orderId: attempt.invoice.orderId,
+              ...(selfReview ? { selfReview: true } : {}),
             },
           },
         }),
@@ -257,9 +294,10 @@ export class PaymentReviewService {
     attemptPublicId: string,
     reason: PaymentRejectionReason,
     message?: string,
-    reviewedAt = new Date(),
+    options: PaymentReviewOptions = {},
   ) {
     this.assertAdmin(admin);
+    const reviewedAt = options.reviewedAt ?? new Date();
     const rejectionMessage = validateRejectionMessage(reason, message);
     return this.runSerializable(async (transaction) => {
       const attempt = await transaction.paymentAttempt.findUnique({
@@ -268,9 +306,11 @@ export class PaymentReviewService {
       });
       if (attempt === null)
         throw new NotFoundException('Payment attempt not found');
-      if (attempt.invoice.order.userId === admin.id) {
-        throw new ForbiddenException('Own payment cannot be reviewed');
-      }
+      const selfReview = assertReviewAllowed(
+        attempt.invoice.order.userId,
+        admin,
+        options,
+      );
       if (attempt.status === PaymentAttemptStatus.REJECTED) return attempt;
       if (attempt.status !== PaymentAttemptStatus.UNDER_REVIEW) {
         throw new ConflictException('Payment cannot be rejected');
@@ -317,7 +357,11 @@ export class PaymentReviewService {
             action: 'PAYMENT_REJECTED',
             entityType: 'PaymentAttempt',
             entityId: attempt.id,
-            metadata: { invoiceId: attempt.invoiceId, reason },
+            metadata: {
+              invoiceId: attempt.invoiceId,
+              reason,
+              ...(selfReview ? { selfReview: true } : {}),
+            },
           },
         }),
         transaction.paymentJob.create({

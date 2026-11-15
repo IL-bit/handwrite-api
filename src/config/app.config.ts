@@ -15,12 +15,19 @@ export const DELIVERY_COMPLETION_POLICY_VALUES = [
   'ADMIN_AND_CLIENT',
 ] as const;
 
+export const PAYMENT_SELF_REVIEW_POLICY_VALUES = [
+  'FORBID',
+  'ALLOW_WITH_CONFIRMATION',
+] as const;
+
 export type NodeEnvironment = (typeof NODE_ENV_VALUES)[number];
 export type LogLevel = (typeof LOG_LEVEL_VALUES)[number];
 export type TelegramTransport = (typeof TELEGRAM_TRANSPORT_VALUES)[number];
 export type StorageProvider = (typeof STORAGE_PROVIDER_VALUES)[number];
 export type DeliveryCompletionPolicy =
   (typeof DELIVERY_COMPLETION_POLICY_VALUES)[number];
+export type PaymentSelfReviewPolicy =
+  (typeof PAYMENT_SELF_REVIEW_POLICY_VALUES)[number];
 
 export interface EnvironmentVariables {
   NODE_ENV: NodeEnvironment;
@@ -52,6 +59,7 @@ export interface EnvironmentVariables {
   INVOICE_PAYMENT_WINDOW_SECONDS: number;
   PAYMENT_RECEIPT_MAX_SIZE_BYTES: number;
   PAYMENT_RECEIPT_RETENTION_DAYS?: number;
+  PAYMENT_SELF_REVIEW_POLICY: PaymentSelfReviewPolicy;
   HANDWRITING_ENGINE_ENABLED: boolean;
   HANDWRITING_PYTHON_PATH: string;
   HANDWRITING_ENGINE_SCRIPT_PATH: string;
