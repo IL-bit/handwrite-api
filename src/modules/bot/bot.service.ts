@@ -23,6 +23,7 @@ import {
   CatalogIssueSeverity,
   IncludedDrawingType,
   OrderMediaType,
+  OrderStatus,
   OrderUrgency,
   PaymentMethod,
   PaymentRejectionReason,
@@ -181,6 +182,46 @@ interface OrderFlowData {
 }
 
 class InvalidTelegramUpdateError extends Error {}
+
+type OrderSummaryView = Awaited<ReturnType<OrdersService['getSummary']>>;
+
+/**
+ * Diagnostic details for logs: exception class, Prisma/driver code and a
+ * shortened message with obvious personal data (emails, long numbers such as
+ * Telegram ids or phones) masked.
+ */
+function safeErrorDetails(error: unknown): {
+  errorClass: string;
+  errorMessage?: string;
+  prismaCode?: string;
+} {
+  const errorClass =
+    error instanceof Error
+      ? error.constructor.name || error.name
+      : typeof error;
+  const code =
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string'
+      ? error.code
+      : undefined;
+  const message =
+    error instanceof Error
+      ? (error.message.split('\n').find((line) => line.trim() !== '') ?? '')
+          .replace(/[\w.+-]+@[\w-]+\.[\w.]+/gu, '<email>')
+          .replace(/\d{6,}/gu, '<number>')
+          .trim()
+          .slice(0, 300)
+      : undefined;
+  return {
+    errorClass,
+    ...(message === undefined || message === ''
+      ? {}
+      : { errorMessage: message }),
+    ...(code === undefined ? {} : { prismaCode: code }),
+  };
+}
 
 const PRICING_RULE_LABELS: Record<string, string> = {
   tariffPricesByVersion: 'цены тарифов',
@@ -461,9 +502,11 @@ export class BotService {
       return null;
     }
 
+    let parsed: ParsedBotUpdate | null = null;
+    let user: User | null = null;
     try {
-      const parsed = parseUpdate(update);
-      const user = await this.users.upsertTelegramUser(parsed.profile);
+      parsed = parseUpdate(update);
+      user = await this.users.upsertTelegramUser(parsed.profile);
       let response: BotResponse;
       try {
         response = await this.createResponse(parsed, user);
@@ -481,13 +524,75 @@ export class BotService {
         return null;
       }
 
-      await this.markFailed(updateId, 'BOT_PROCESSING_FAILED');
+      await this.markFailed(updateId, 'BOT_PROCESSING_FAILED').catch(
+        () => undefined,
+      );
+      const requestId = this.requestId(updateId);
       this.logger.warn(
-        { updateId: updateId.toString(), errorCode: 'BOT_PROCESSING_FAILED' },
+        {
+          updateId: updateId.toString(),
+          errorCode: 'BOT_PROCESSING_FAILED',
+          requestId,
+          ...safeErrorDetails(error),
+        },
         'Telegram update processing failed',
       );
-      throw error;
+      if (parsed === null || user === null) throw error;
+      // Never leave an action without a visible answer: the transport can
+      // answer a callback only once, so the failure must be a screen.
+      return this.unexpectedErrorResponse(parsed, user, requestId);
     }
+  }
+
+  private requestId(updateId: bigint): string {
+    return `HW-${updateId.toString(36).toUpperCase().slice(-6)}`;
+  }
+
+  private async unexpectedErrorResponse(
+    update: ParsedBotUpdate,
+    user: User,
+    requestId: string,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id).catch(() => null);
+    const orderId =
+      session?.orderId ??
+      (await this.orders?.findActiveDraft(user.id).catch(() => null))?.id ??
+      null;
+    const callback =
+      update.action.kind === 'callback' ? update.action.data : null;
+    const rows: BotInlineKeyboard['inline_keyboard'] = [];
+    if (callback !== null && this.isSafeToRetry(callback)) {
+      rows.push([{ text: '🔄 Повторить', callback_data: callback }]);
+    }
+    rows.push([
+      {
+        text: '📦 Открыть заказ',
+        callback_data:
+          orderId === null ? BOT_CALLBACKS.MY_ORDERS : `order:v:${orderId}`,
+      },
+    ]);
+    rows.push([{ text: '📞 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT }]);
+    return {
+      ...this.screen(
+        update,
+        `<b>⚠️ Не удалось выполнить действие</b>\n\nДанные заказа сохранены. Повторите действие или откройте заказ — бот покажет актуальный шаг.\n\nКод обращения: <code>${requestId}</code>`,
+        navigationKeyboard(rows),
+      ),
+      presentation: 'new-screen',
+      callbackAnswer: 'Не удалось выполнить действие',
+    };
+  }
+
+  /** Callbacks whose repetition cannot create a second reservation, quote or payment. */
+  private isSafeToRetry(callback: string): boolean {
+    return (
+      callback === BOT_CALLBACKS.ORDER_URGENCY_STANDARD ||
+      callback === BOT_CALLBACKS.ORDER_URGENCY_EXPRESS ||
+      callback === BOT_CALLBACKS.ORDER_STATUS ||
+      callback === BOT_CALLBACKS.ORDER_CALCULATE ||
+      /^order:(?:continue|v):[a-z0-9-]{1,40}$/u.test(callback) ||
+      !this.isMutationCallback(callback)
+    );
   }
 
   async getActiveScreen(telegramId: bigint): Promise<number | null> {
@@ -512,15 +617,19 @@ export class BotService {
       create: {
         userId: user.id,
         state: BotSessionState.IDLE,
+        screenRevision: 1,
         expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
       },
+      // Only the screen revision moves here. The state `version` belongs to
+      // setSession()/workers; sharing it let any state write of the same or a
+      // parallel update discard the freshly delivered screen id (D3).
       update: {
-        version: { increment: 1 },
+        screenRevision: { increment: 1 },
         expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
       },
-      select: { version: true },
+      select: { screenRevision: true },
     });
-    return session.version;
+    return session.screenRevision;
   }
 
   async rememberReservedScreen(
@@ -529,7 +638,7 @@ export class BotService {
     revision: number,
   ): Promise<boolean> {
     const updated = await this.prisma.botSession.updateMany({
-      where: { user: { telegramId }, version: revision },
+      where: { user: { telegramId }, screenRevision: revision },
       data: {
         screenMessageId: messageId,
         expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
@@ -677,13 +786,31 @@ export class BotService {
         session?.screenMessageId !== null &&
         session?.screenMessageId !== undefined &&
         session.screenMessageId !== update.sourceMessageId;
-      if (staleScreen && this.isMutationCallback(callback)) {
+      const staleUrgency = staleScreen
+        ? this.urgencyFromCallback(callback)
+        : null;
+      const urgencyStillValid =
+        staleUrgency !== null &&
+        (await this.canApplyUrgencyFromStaleScreen(
+          user,
+          session,
+          staleUrgency,
+        ));
+      if (urgencyStillValid) {
+        // The urgency screen is a fresh message whose id may not have been
+        // recorded (lost screen race). The DB still expects exactly this
+        // choice, so the action is executed instead of resetting the flow.
+        this.logger.info(
+          { errorCode: 'STALE_URGENCY_ACCEPTED' },
+          'Urgency choice accepted from an unrecorded screen',
+        );
+      } else if (staleScreen && this.isMutationCallback(callback)) {
         this.logger.info(
           { errorCode: 'STALE_MUTATION_REJECTED' },
           'Stale Telegram mutation rejected',
         );
         const current = callback.startsWith('order:')
-          ? await this.startOrder(update, user)
+          ? await this.recoverOrderFlow(update, user)
           : this.screen(
               update,
               '<b>Данные обновлены</b>\n\nДействие со старого сообщения не выполнено. Открой актуальный раздел и подтверди его ещё раз.',
@@ -1212,7 +1339,14 @@ export class BotService {
       case BOT_CALLBACKS.ORDER_PAYMENT_USDT:
         return this.choosePaymentMethod(update, user, PaymentMethod.USDT_TRC20);
       case BOT_CALLBACKS.ORDER_STATUS:
+      case BOT_CALLBACKS.ORDER_CALCULATE:
         return this.showOrderStatus(update, user);
+      case BOT_CALLBACKS.ORDER_CHANGE_TARIFF:
+        return this.changeOrderTariff(update, user);
+      case BOT_CALLBACKS.ORDER_CHANGE_HANDWRITING:
+        return this.changeOrderSelection(update, user, 'handwriting');
+      case BOT_CALLBACKS.ORDER_CHANGE_TOOLS:
+        return this.changeOrderSelection(update, user, 'tools');
       case BOT_CALLBACKS.ORDER_A3_ACCEPT:
         return this.acceptA3(update, user);
       case BOT_CALLBACKS.ORDER_REPLACE_DOCUMENT:
@@ -1359,6 +1493,56 @@ export class BotService {
       default:
         return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
     }
+  }
+
+  private urgencyFromCallback(callback: string): OrderUrgency | null {
+    if (callback === BOT_CALLBACKS.ORDER_URGENCY_STANDARD)
+      return OrderUrgency.STANDARD;
+    if (callback === BOT_CALLBACKS.ORDER_URGENCY_EXPRESS)
+      return OrderUrgency.EXPRESS;
+    return null;
+  }
+
+  /**
+   * An urgency button is stale only when the DB moved on: another order is
+   * active, the deadline is gone, or a different urgency is already stored.
+   * A mismatching screenMessageId alone is not a reason to drop the choice.
+   */
+  private async canApplyUrgencyFromStaleScreen(
+    user: User,
+    session: { state: BotSessionState; orderId: string | null } | null,
+    urgency: OrderUrgency,
+  ): Promise<boolean> {
+    if (this.orders === undefined) return false;
+    const draft = await this.orders.findActiveDraft(user.id);
+    if (
+      draft === null ||
+      (draft.status !== OrderStatus.CREATED &&
+        draft.status !== OrderStatus.CONFIGURING)
+    ) {
+      return false;
+    }
+    if (
+      session?.state === BotSessionState.AWAITING_URGENCY &&
+      session.orderId === draft.id
+    ) {
+      return true;
+    }
+    return (
+      draft.requestedDeadline !== null &&
+      (draft.urgency === null || draft.urgency === urgency)
+    );
+  }
+
+  /** Stale order screens resume from DB facts instead of restarting the wizard. */
+  private async recoverOrderFlow(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const draft = await this.orders?.findActiveDraft(user.id);
+    return draft === null || draft === undefined
+      ? this.startOrder(update, user)
+      : this.resolveOrderStep(update, user, draft.id);
   }
 
   private isMutationCallback(callback: string): boolean {
@@ -2293,6 +2477,20 @@ export class BotService {
       paymentAttempt?.status === 'UNDER_REVIEW'
         ? 'Проверяем оплату'
         : this.orderStatus(summary.status);
+    const editable =
+      summary.status === 'CREATED' || summary.status === 'CONFIGURING';
+    const quote = editable ? await this.findOfferedQuote(user, orderId) : null;
+    const session = editable ? await this.getSession(user.id) : null;
+    const pricingStep = {
+      quote,
+      capacityReview:
+        session?.state === BotSessionState.AWAITING_CAPACITY_REVIEW &&
+        session.orderId === orderId,
+      readyForPricing:
+        editable &&
+        quote === null &&
+        (await this.isReadyForPricing(orderId, summary)),
+    };
     const text = [
       '<b>📦 Заказ</b>',
       '',
@@ -2306,22 +2504,29 @@ export class BotService {
       `Объём: ${summary.pageCount === null ? 'ещё не определён' : `${summary.pageCount} стр.`}`,
       `Срок: ${summary.requestedDeadline === null ? 'ещё не выбран' : formatBishkekDate(summary.requestedDeadline)}`,
       `Обработка: ${summary.urgency === null ? 'ещё не выбрана' : summary.urgency === 'EXPRESS' ? 'Express' : 'Standard'}`,
-      `Сумма: ${invoice === undefined ? 'ещё не рассчитана' : formatKgs(invoice.amountKgs)}`,
+      `Сумма: ${invoice !== undefined ? formatKgs(invoice.amountKgs) : quote !== null ? `${formatKgs(quote.totalKgs)} (расчёт действует до ${formatBishkekDate(quote.expiresAt)})` : 'ещё не рассчитана'}`,
       ...(invoice === undefined
         ? []
         : [`Счёт: <code>${escapeHtml(invoice.publicId)}</code>`]),
       '',
-      this.orderNextStep(summary),
+      this.orderNextStep(summary, pricingStep),
     ].join('\n');
     const actionRows: BotInlineKeyboard['inline_keyboard'] = [];
-    if (summary.status === 'CREATED' || summary.status === 'CONFIGURING') {
+    if (editable) {
+      // Every resume button goes through the DB-driven resolver.
       actionRows.push([
         {
           text:
             summary.analysisStatus === 'PENDING' ||
             summary.analysisStatus === 'PROCESSING'
               ? 'Проверить анализ'
-              : 'Продолжить оформление',
+              : pricingStep.capacityReview
+                ? '🔄 Проверить решение'
+                : quote !== null
+                  ? '🧾 Открыть расчёт'
+                  : pricingStep.readyForPricing
+                    ? '🧾 Рассчитать стоимость'
+                    : 'Продолжить оформление',
           callback_data: `order:continue:${orderId}`,
         },
       ]);
@@ -2405,6 +2610,60 @@ export class BotService {
     );
   }
 
+  /** All parameters are filled: only reserve + quote remain (resolver step 10). */
+  private async isReadyForPricing(
+    orderId: string,
+    summary: OrderSummaryView,
+  ): Promise<boolean> {
+    if (
+      summary.tariffVersionId === null ||
+      summary.mediaTypeId === null ||
+      summary.handwritingProfileId === null ||
+      summary.requestedDeadline === null ||
+      summary.urgency === null ||
+      summary.analysisStatus !== 'COMPLETED' ||
+      (summary.hasA3 && !summary.a3Accepted)
+    ) {
+      return false;
+    }
+    const analysis = await this.prisma.documentAnalysis.findFirst({
+      where: {
+        orderId,
+        status: 'COMPLETED',
+        orderFile: { isCurrent: true },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        contentSummary: true,
+        warnings: true,
+        drawingAssessments: { select: { status: true } },
+        toolSelections: { select: { category: true } },
+      },
+    });
+    if (analysis === null) return false;
+    if (Array.isArray(analysis.warnings) && analysis.warnings.length > 0) {
+      return false;
+    }
+    const content = this.record(analysis.contentSummary);
+    const categories = Array.isArray(content?.contentCategories)
+      ? content.contentCategories
+      : [];
+    const drawings =
+      typeof content?.embeddedImages === 'number' ? content.embeddedImages : 0;
+    const confirmed = analysis.drawingAssessments.filter(
+      ({ status }) => status === 'CONFIRMED',
+    ).length;
+    return (
+      categories.length > 0 &&
+      categories.every((category) =>
+        analysis.toolSelections.some(
+          (selection) => selection.category === category,
+        ),
+      ) &&
+      confirmed >= drawings
+    );
+  }
+
   private async continueOrder(
     update: ParsedBotUpdate,
     user: User,
@@ -2419,14 +2678,7 @@ export class BotService {
     if (summary.status !== 'CREATED' && summary.status !== 'CONFIGURING') {
       return this.showOrderCard(update, user, orderId);
     }
-    await this.setSession(
-      user.id,
-      BotSessionState.AWAITING_DOCUMENT,
-      orderId,
-      undefined,
-      {},
-    );
-    return this.showOrderStatus(update, user);
+    return this.resolveOrderStep(update, user, orderId, summary);
   }
 
   private async resumePayment(
@@ -8019,34 +8271,7 @@ export class BotService {
     if (summary.status === 'AWAITING_PAYMENT') {
       return this.showOrderCard(update, user, order.id);
     }
-    if (summary.tariffVersionId === null) {
-      await this.setSession(
-        user.id,
-        BotSessionState.AWAITING_TARIFF,
-        order.id,
-        undefined,
-        {},
-      );
-      return this.showTariffSelection(update);
-    }
-    if (summary.mediaTypeId === null) {
-      await this.setSession(
-        user.id,
-        BotSessionState.AWAITING_MEDIA,
-        order.id,
-        undefined,
-        {},
-      );
-      return this.mediaResponse(update);
-    }
-    await this.setSession(
-      user.id,
-      BotSessionState.AWAITING_DOCUMENT,
-      order.id,
-      undefined,
-      {},
-    );
-    return this.showOrderStatus(update, user);
+    return this.resolveOrderStep(update, user, order.id, summary);
   }
 
   private async showTariffSelection(
@@ -9100,26 +9325,85 @@ export class BotService {
     user: User,
     urgency: OrderUrgency,
   ): Promise<BotResponse> {
-    const session = await this.getSession(user.id);
-    if (
-      session?.state !== BotSessionState.AWAITING_URGENCY ||
-      session.orderId === null ||
-      this.orders === undefined
-    ) {
-      return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
+    if (this.orders === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
     }
-    await this.orders.configure(
-      user,
-      session.orderId,
-      { urgency },
-      `tg:${update.updateId.toString()}:urgency`,
-    );
-    return this.reserveCapacityAndContinue(
-      update,
-      user,
-      session.orderId,
-      this.orderFlowData(session.flowData),
-    );
+    const session = await this.getSession(user.id);
+    const orderId =
+      session?.orderId ??
+      (await this.orders.findActiveDraft(user.id))?.id ??
+      null;
+    if (orderId === null) {
+      return {
+        ...(await this.startOrder(update, user)),
+        presentation: 'new-screen',
+      };
+    }
+    const summary = await this.orders.getSummary(user, orderId);
+    if (
+      (summary.status !== 'CREATED' && summary.status !== 'CONFIGURING') ||
+      summary.requestedDeadline === null
+    ) {
+      // Nothing to apply the urgency to: show the step the DB is really at.
+      return {
+        ...(await this.resolveOrderStep(update, user, orderId, summary)),
+        presentation: 'new-screen',
+      };
+    }
+    // Re-pressing the same urgency must not invalidate the held reservation
+    // or the offered quote (configure() always bumps the order version).
+    if (summary.urgency !== urgency) {
+      await this.orders.configure(
+        user,
+        orderId,
+        { urgency },
+        `tg:${update.updateId.toString()}:urgency`,
+      );
+    }
+    if (
+      session?.state === BotSessionState.AWAITING_URGENCY &&
+      session.orderId === orderId
+    ) {
+      return this.priceOrder(
+        update,
+        user,
+        orderId,
+        this.orderFlowData(session.flowData),
+      );
+    }
+    // Session drifted (expired, overwritten, other state): rebuild it from DB.
+    return this.resolveOrderStep(update, user, orderId);
+  }
+
+  /** Resolver steps 9-10: show the offered quote or reserve capacity and price. */
+  private async priceOrder(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+    flow: OrderFlowData,
+  ): Promise<BotResponse> {
+    const quote = await this.findOfferedQuote(user, orderId);
+    if (quote !== null) {
+      return this.quoteResponse(update, user, orderId, flow, quote);
+    }
+    return this.reserveCapacityAndContinue(update, user, orderId, flow);
+  }
+
+  private async findOfferedQuote(user: User, orderId: string) {
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, userId: user.id },
+      select: { version: true },
+    });
+    if (order === null) return null;
+    return this.prisma.priceQuote.findFirst({
+      where: {
+        orderId,
+        orderVersion: order.version,
+        status: 'OFFERED',
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
   }
 
   private async reserveCapacityAndContinue(
@@ -9421,7 +9705,7 @@ export class BotService {
         );
         return this.urgencyResponse(update);
       }
-      return this.reserveCapacityAndContinue(update, user, orderId, flow);
+      return this.priceOrder(update, user, orderId, flow);
     }
     const category = categories[index];
     const tools =
@@ -9505,6 +9789,20 @@ export class BotService {
       return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
     }
     const quote = await this.pricingApplication.createQuote(user, orderId);
+    return this.quoteResponse(update, user, orderId, flow, quote);
+  }
+
+  private async quoteResponse(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+    flow: OrderFlowData,
+    quote: {
+      breakdown: unknown;
+      totalKgs: Prisma.Decimal;
+      expiresAt: Date;
+    },
+  ): Promise<BotResponse> {
     const breakdown = this.record(quote.breakdown);
     const lineItems = Array.isArray(breakdown?.lineItems)
       ? breakdown.lineItems
@@ -9986,7 +10284,71 @@ export class BotService {
     if (orderId === undefined || this.orders === undefined) {
       return this.reply(update, BOT_MESSAGES.UNKNOWN);
     }
-    const summary = await this.orders.getSummary(user, orderId);
+    return this.resolveOrderStep(update, user, orderId);
+  }
+
+  /**
+   * Single "next step" resolver (D4). The step is derived from DB facts only;
+   * the session (state + flowData) is rebuilt here and old flowData is never
+   * trusted. Order: tariff -> media -> DOCX -> analysis gates -> handwriting
+   * -> tools -> deadline -> urgency -> offered quote -> reserve + quote.
+   */
+  private async resolveOrderStep(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+    knownSummary?: OrderSummaryView,
+  ): Promise<BotResponse> {
+    if (this.orders === undefined) {
+      return this.reply(update, BOT_MESSAGES.UNKNOWN);
+    }
+    const summary =
+      knownSummary ?? (await this.orders.getSummary(user, orderId));
+    if (summary.status === 'AWAITING_PAYMENT') {
+      return this.resumePayment(update, user, orderId);
+    }
+    if (summary.status !== 'CREATED' && summary.status !== 'CONFIGURING') {
+      return this.showOrderCard(update, user, orderId);
+    }
+    if (summary.tariffVersionId === null) {
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_TARIFF,
+        orderId,
+        undefined,
+        {},
+      );
+      return this.showTariffSelection(update);
+    }
+    if (summary.mediaTypeId === null) {
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_MEDIA,
+        orderId,
+        undefined,
+        {},
+      );
+      return this.mediaResponse(update);
+    }
+    if (
+      summary.fileName === null ||
+      summary.analysisStatus === null ||
+      summary.analysisStatus === 'PENDING' ||
+      summary.analysisStatus === 'PROCESSING' ||
+      summary.analysisStatus === 'FAILED'
+    ) {
+      // A (replacement) DOCX may be sent at these steps.
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_DOCUMENT,
+        orderId,
+        undefined,
+        {},
+      );
+    }
+    if (summary.fileName === null) {
+      return this.documentUploadScreen(update);
+    }
     if (
       summary.analysisStatus === 'PENDING' ||
       summary.analysisStatus === 'PROCESSING'
@@ -10051,6 +10413,13 @@ export class BotService {
         `Заголовки: ${typeof content?.headings === 'number' && content.headings > 0 ? 'есть' : 'нет'}`,
       ].join('\n');
       if (warnings.length > 0) {
+        await this.setSession(
+          user.id,
+          BotSessionState.AWAITING_DOCUMENT,
+          orderId,
+          undefined,
+          {},
+        );
         return this.screen(
           update,
           `${text}\n\n<b>⚠️ Нужно исправить документ</b>\nАнализ обнаружил неподдерживаемое оформление: ${warnings.map(escapeHtml).join(', ')}. Удали отслеживаемые изменения или другие проблемные элементы и отправь исправленный DOCX.`,
@@ -10076,7 +10445,7 @@ export class BotService {
           BotSessionState.AWAITING_A3_CONFIRMATION,
           orderId,
           undefined,
-          this.orderFlowData(session?.flowData),
+          {},
         );
         return this.screen(
           update,
@@ -10177,6 +10546,98 @@ export class BotService {
       return this.showToolSelection(update, user, orderId, flow);
     }
     return this.reply(update, BOT_MESSAGES.ORDER_DOCUMENT);
+  }
+
+  private documentUploadScreen(update: ParsedBotUpdate): BotResponse {
+    return this.screen(
+      update,
+      `<b>Оформление · документ</b>\n\n${BOT_MESSAGES.ORDER_DOCUMENT}\n\nПроверь оформление, поля и размер страницы. После загрузки бот проверит структуру и количество страниц.`,
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '✖️ Отменить',
+              callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ORDER_BACK_MEDIA,
+      ),
+    );
+  }
+
+  /** Recovery action for ORDER_TARIFF_UNAVAILABLE: pick a published tariff again. */
+  private async changeOrderTariff(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    const draft = await this.orders?.findActiveDraft(user.id);
+    if (
+      draft === null ||
+      draft === undefined ||
+      draft.status === OrderStatus.AWAITING_PAYMENT
+    ) {
+      return this.recoverOrderFlow(update, user);
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_TARIFF,
+      draft.id,
+      undefined,
+      {},
+    );
+    return this.showTariffSelection(update);
+  }
+
+  /** Recovery actions for unavailable handwriting / tools. */
+  private async changeOrderSelection(
+    update: ParsedBotUpdate,
+    user: User,
+    kind: 'handwriting' | 'tools',
+  ): Promise<BotResponse> {
+    const draft = await this.orders?.findActiveDraft(user.id);
+    if (
+      draft === null ||
+      draft === undefined ||
+      draft.status === OrderStatus.AWAITING_PAYMENT
+    ) {
+      return this.recoverOrderFlow(update, user);
+    }
+    const analysis = await this.prisma.documentAnalysis.findFirst({
+      where: {
+        orderId: draft.id,
+        status: 'COMPLETED',
+        orderFile: { isCurrent: true },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true, contentSummary: true },
+    });
+    if (analysis === null) return this.resolveOrderStep(update, user, draft.id);
+    const content = this.record(analysis.contentSummary);
+    const categories = Array.isArray(content?.contentCategories)
+      ? content.contentCategories.filter(
+          (category): category is ContentCategory =>
+            Object.values(ContentCategory).includes(
+              category as ContentCategory,
+            ),
+        )
+      : [];
+    const flow: OrderFlowData = {
+      analysisId: analysis.id,
+      categories,
+      categoryIndex: 0,
+    };
+    if (kind === 'handwriting' || draft.handwritingProfileId === null) {
+      return this.showHandwritingSelection(update, user, draft.id, flow);
+    }
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_TOOL,
+      draft.id,
+      undefined,
+      flow,
+    );
+    return this.showToolSelection(update, user, draft.id, flow);
   }
 
   private async acceptA3(
@@ -10554,11 +11015,26 @@ export class BotService {
     );
   }
 
-  private orderNextStep(summary: {
-    status: string;
-    fileName: string | null;
-    analysisStatus: string | null;
-  }): string {
+  private orderNextStep(
+    summary: {
+      status: string;
+      fileName: string | null;
+      analysisStatus: string | null;
+    },
+    pricing: {
+      quote: { totalKgs: Prisma.Decimal; expiresAt: Date } | null;
+      capacityReview: boolean;
+      readyForPricing: boolean;
+    } = { quote: null, capacityReview: false, readyForPricing: false },
+  ): string {
+    if (summary.status === 'CREATED' || summary.status === 'CONFIGURING') {
+      if (pricing.capacityReview)
+        return 'Следующий шаг: срок на ручной проверке администратором. Мы сообщим решение.';
+      if (pricing.quote !== null)
+        return `Следующий шаг: подтвердить расчёт (${formatKgs(pricing.quote.totalKgs)}, действует до ${formatBishkekDate(pricing.quote.expiresAt)}).`;
+      if (pricing.readyForPricing)
+        return 'Следующий шаг: рассчитать стоимость — все параметры заданы.';
+    }
     if (summary.status === 'CANCELLED') return 'Заказ отменён.';
     if (summary.status === 'COMPLETED') return 'Заказ завершён.';
     if (summary.status === 'READY')
@@ -10695,8 +11171,115 @@ export class BotService {
         },
       },
     };
+    // Machine codes thrown by capacity.reserve()/pricingApplication.createQuote():
+    // each one gets a concrete reason and the action that resolves it.
+    const orderPricingErrors: Record<
+      string,
+      { title: string; description: string; action?: BotInlineButton }
+    > = {
+      ORDER_DEADLINE_REQUIRED: {
+        title: 'Не выбран срок или срочность',
+        description:
+          'Укажите желаемый срок — бот проверит очередь и рассчитает стоимость.',
+        action: {
+          text: '📅 Указать срок',
+          callback_data: BOT_CALLBACKS.ORDER_BACK_DEADLINE,
+        },
+      },
+      CAPACITY_RESERVATION_EXPIRED: {
+        title: 'Срок нужно перепроверить',
+        description:
+          'Резерв времени в очереди истёк или изменился. Проверьте срок ещё раз — параметры заказа сохранены.',
+        action: {
+          text: '🔄 Проверить срок',
+          callback_data: BOT_CALLBACKS.ORDER_CALCULATE,
+        },
+      },
+      CAPACITY_ESTIMATE_INCOMPLETE: {
+        title: 'Срок нужно перепроверить',
+        description:
+          'Не удалось завершить оценку загрузки. Проверьте срок ещё раз — параметры заказа сохранены.',
+        action: {
+          text: '🔄 Проверить срок',
+          callback_data: BOT_CALLBACKS.ORDER_CALCULATE,
+        },
+      },
+      PRICING_UNAVAILABLE: {
+        title: 'Расчёт временно недоступен',
+        description:
+          'Действующий прайс не опубликован. Мы сообщили владельцу сервиса; заказ сохранён.',
+        action: { text: '📞 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT },
+      },
+      EXPRESS_PRICING_UNAVAILABLE: {
+        title: 'Express недоступен',
+        description:
+          'Коэффициент Express не опубликован. Можно продолжить с обычным сроком.',
+        action: {
+          text: 'Продолжить с обычным сроком',
+          callback_data: BOT_CALLBACKS.ORDER_URGENCY_STANDARD,
+        },
+      },
+      DRAWING_ASSESSMENT_INCOMPLETE: {
+        title: 'Ждём оценку рисунков',
+        description:
+          'Расчёт появится, когда администратор подтвердит каждый рисунок.',
+        action: {
+          text: '🔄 Проверить оценку',
+          callback_data: BOT_CALLBACKS.ORDER_STATUS,
+        },
+      },
+      ORDER_TARIFF_UNAVAILABLE: {
+        title: 'Тариф больше недоступен',
+        description:
+          'Выбранная версия тарифа снята с публикации. Выберите актуальный тариф.',
+        action: {
+          text: '💳 Выбрать тариф',
+          callback_data: BOT_CALLBACKS.ORDER_CHANGE_TARIFF,
+        },
+      },
+      ORDER_MEDIA_UNAVAILABLE: {
+        title: 'Носитель больше недоступен',
+        description: 'Выбранный носитель отключён. Выберите доступный вариант.',
+        action: {
+          text: '📄 Выбрать носитель',
+          callback_data: BOT_CALLBACKS.ORDER_BACK_MEDIA,
+        },
+      },
+      ORDER_HANDWRITING_UNAVAILABLE: {
+        title: 'Шрифт больше недоступен',
+        description:
+          'Выбранный шрифт сейчас нельзя использовать. Выберите другой.',
+        action: {
+          text: '✍️ Выбрать шрифт',
+          callback_data: BOT_CALLBACKS.ORDER_CHANGE_HANDWRITING,
+        },
+      },
+      ORDER_TOOLS_UNAVAILABLE: {
+        title: 'Инструмент больше недоступен',
+        description:
+          'Один из выбранных инструментов отключён. Выберите инструменты заново.',
+        action: {
+          text: '🖊 Выбрать инструменты',
+          callback_data: BOT_CALLBACKS.ORDER_CHANGE_TOOLS,
+        },
+      },
+      ORDER_CHANGED: {
+        title: 'Заказ изменился',
+        description:
+          'Пока шёл расчёт, параметры заказа обновились. Откройте заказ — бот покажет актуальный шаг.',
+        action: {
+          text: '📦 Открыть заказ',
+          callback_data: BOT_CALLBACKS.ORDER_STATUS,
+        },
+      },
+    };
+    if (safeCode === 'PRICING_UNAVAILABLE') {
+      void this.catalogReadiness?.reconcile().catch(() => undefined);
+    }
     const catalogError =
-      safeCode === null ? undefined : catalogErrors[safeCode];
+      safeCode === null
+        ? undefined
+        : (catalogErrors[safeCode] ?? orderPricingErrors[safeCode]);
     if (catalogError !== undefined) {
       errorCode = safeCode ?? 'BOT_CATALOG_ERROR';
       title = catalogError.title;
@@ -10745,7 +11328,7 @@ export class BotService {
     } else {
       return null;
     }
-    const requestId = `HW-${update.updateId.toString(36).toUpperCase().slice(-6)}`;
+    const requestId = this.requestId(update.updateId);
     this.logger.warn(
       { updateId: update.updateId.toString(), errorCode, requestId },
       'Telegram action rejected',

@@ -224,9 +224,20 @@ export class TelegramTransport
 
     let response: BotResponse | null = null;
     const callbackId = getCallbackId(update);
-    if (callbackId !== null) {
-      await this.bot.telegram.answerCbQuery(callbackId).catch(() => undefined);
-    }
+    // Telegram accepts exactly one answer per callback query. Answering early
+    // with an empty text used to swallow every later toast and the error
+    // fallback, so the answer is sent once, after processing (D1).
+    let callbackAnswered = false;
+    const answerCallback = async (text?: string): Promise<void> => {
+      if (callbackId === null || callbackAnswered || this.bot === undefined)
+        return;
+      callbackAnswered = true;
+      await (
+        text === undefined || text === ''
+          ? this.bot.telegram.answerCbQuery(callbackId)
+          : this.bot.telegram.answerCbQuery(callbackId, text)
+      ).catch(() => undefined);
+    };
     const telegramId = getActorTelegramId(update);
     const previousScreenMessageId =
       telegramId === null ||
@@ -236,10 +247,23 @@ export class TelegramTransport
 
     try {
       response = await this.botService.process(update);
-    } catch {
+    } catch (error) {
+      this.logger.warn(
+        {
+          ...getSafeUpdateMetadata(update),
+          errorCode: 'TELEGRAM_PROCESS_FAILED',
+          errorClass:
+            error instanceof Error
+              ? error.constructor.name || error.name
+              : typeof error,
+        },
+        'Telegram update processing threw',
+      );
+      await answerCallback(BOT_MESSAGES.TEMPORARY_ERROR);
       await this.sendFailureResponse(update);
       return;
     }
+    await answerCallback(response?.callbackAnswer);
 
     try {
       const responseSourceMessageId = getSourceMessageId(update);
@@ -388,16 +412,8 @@ export class TelegramTransport
     }
 
     try {
-      const callbackId = getCallbackId(update);
-
-      if (callbackId !== null) {
-        await this.bot.telegram.answerCbQuery(
-          callbackId,
-          BOT_MESSAGES.TEMPORARY_ERROR,
-        );
-        return;
-      }
-
+      // The callback (if any) is already answered by deliver(); the failure
+      // is always shown as a message so it cannot disappear silently.
       const chatId = getFallbackChatId(update);
 
       if (chatId !== null) {

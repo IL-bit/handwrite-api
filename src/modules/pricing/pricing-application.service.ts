@@ -45,6 +45,15 @@ function contentCategories(value: unknown): ContentCategory[] {
   return [...new Set(categories as ContentCategory[])];
 }
 
+function isSerializationConflict(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'P2034'
+  );
+}
+
 function hasA3(value: unknown): boolean {
   return array(value).some(
     (paper) =>
@@ -145,7 +154,7 @@ export class PricingApplicationService {
       (order.tariffVersion.validTo !== null &&
         order.tariffVersion.validTo <= calculatedAt)
     ) {
-      throw new ConflictException('Tariff version is unavailable');
+      throw new ConflictException('ORDER_TARIFF_UNAVAILABLE');
     }
     const handwriting = order.handwritingProfile;
     const customReady =
@@ -177,16 +186,16 @@ export class PricingApplicationService {
           handwriting.status !== HandwritingProfileStatus.ACTIVE ||
           handwriting.assets.length === 0))
     ) {
-      throw new ConflictException('Handwriting profile is unavailable');
+      throw new ConflictException('ORDER_HANDWRITING_UNAVAILABLE');
     }
     if (
       order.selectedMediaType?.isActive !== true ||
       order.selectedMediaType.kind === null
     ) {
-      throw new ConflictException('Media type is unavailable');
+      throw new ConflictException('ORDER_MEDIA_UNAVAILABLE');
     }
     if (order.urgency === null || order.requestedDeadline === null) {
-      throw new ConflictException('Order deadline and urgency are required');
+      throw new ConflictException('ORDER_DEADLINE_REQUIRED');
     }
     const reservation = order.capacityReservations[0];
     if (
@@ -196,7 +205,7 @@ export class PricingApplicationService {
       reservation.requestedDeadline.getTime() !==
         order.requestedDeadline.getTime()
     ) {
-      throw new ConflictException('Capacity reservation is missing or expired');
+      throw new ConflictException('CAPACITY_RESERVATION_EXPIRED');
     }
     if (
       order.urgency === OrderUrgency.EXPRESS &&
@@ -215,9 +224,7 @@ export class PricingApplicationService {
           !categories.includes(selection.category) || !selection.tool.isActive,
       )
     ) {
-      throw new ConflictException(
-        'Tool selection is incomplete or unavailable',
-      );
+      throw new ConflictException('ORDER_TOOLS_UNAVAILABLE');
     }
     const embeddedImages =
       typeof analysis.contentSummary === 'object' &&
@@ -234,21 +241,21 @@ export class PricingApplicationService {
       (assessment) => assessment.status === DrawingAssessmentStatus.CONFIRMED,
     );
     if (confirmedDrawings.length !== embeddedImages) {
-      throw new ConflictException('Drawing assessment is incomplete');
+      throw new ConflictException('DRAWING_ASSESSMENT_INCOMPLETE');
     }
     const configuration =
       await this.prisma.pricingConfigurationVersion.findFirst({
         where: { status: PricingConfigurationStatus.PUBLISHED },
       });
     if (configuration === null) {
-      throw new ConflictException('Published pricing is unavailable');
+      throw new ConflictException('PRICING_UNAVAILABLE');
     }
     const rules = validatePricingRules(configuration.rules);
     const urgencyCoefficient =
       rules.urgencyCoefficients?.[order.urgency] ??
       (order.urgency === OrderUrgency.STANDARD ? '1' : undefined);
     if (urgencyCoefficient === undefined) {
-      throw new ConflictException('Express pricing is not published');
+      throw new ConflictException('EXPRESS_PRICING_UNAVAILABLE');
     }
     const [customHandwritingSetupAlreadyPaid, completedPaidOrderCount] =
       await Promise.all([
@@ -314,85 +321,96 @@ export class PricingApplicationService {
       calculatedAt.getTime() + rules.quoteValidityMinutes * 60_000,
     );
 
-    return this.prisma.$transaction(
-      async (transaction) => {
-        const current = await transaction.order.findFirst({
-          where: {
-            id: order.id,
-            userId: user.id,
-            status: OrderStatus.CONFIGURING,
-            version: order.version,
-            files: {
-              some: {
-                isCurrent: true,
-                analyses: { some: { id: analysis.id } },
+    const persistQuote = () =>
+      this.prisma.$transaction(
+        async (transaction) => {
+          const current = await transaction.order.findFirst({
+            where: {
+              id: order.id,
+              userId: user.id,
+              status: OrderStatus.CONFIGURING,
+              version: order.version,
+              files: {
+                some: {
+                  isCurrent: true,
+                  analyses: { some: { id: analysis.id } },
+                },
               },
             },
-          },
-        });
-        if (current === null) throw new ConflictException('Order was changed');
-        const existing = await transaction.priceQuote.findFirst({
-          where: {
-            orderId: order.id,
-            orderVersion: order.version,
-            documentAnalysisId: analysis.id,
-            pricingConfigurationVersionId: configuration.id,
-            status: PriceQuoteStatus.OFFERED,
-            expiresAt: { gt: calculatedAt },
-          },
-          orderBy: { createdAt: 'desc' },
-        });
-        if (existing !== null && existing.checksum === result.checksum) {
-          return existing;
-        }
-        await transaction.priceQuote.updateMany({
-          where: {
-            orderId: order.id,
-            status: {
-              in: [
-                PriceQuoteStatus.CALCULATED,
-                PriceQuoteStatus.REQUIRES_REVIEW,
-                PriceQuoteStatus.OFFERED,
-              ],
+          });
+          if (current === null) throw new ConflictException('ORDER_CHANGED');
+          const existing = await transaction.priceQuote.findFirst({
+            where: {
+              orderId: order.id,
+              orderVersion: order.version,
+              documentAnalysisId: analysis.id,
+              pricingConfigurationVersionId: configuration.id,
+              status: PriceQuoteStatus.OFFERED,
+              expiresAt: { gt: calculatedAt },
             },
-          },
-          data: { status: PriceQuoteStatus.SUPERSEDED },
-        });
-        const quote = await transaction.priceQuote.create({
-          data: {
-            orderId: order.id,
-            orderVersion: order.version,
-            documentAnalysisId: analysis.id,
-            pricingConfigurationVersionId: configuration.id,
-            tariffVersionId,
-            status: PriceQuoteStatus.OFFERED,
-            inputs: input as unknown as Prisma.InputJsonValue,
-            breakdown: result as unknown as Prisma.InputJsonValue,
-            subtotalKgs: new Prisma.Decimal(result.subtotalKgs),
-            discountKgs: new Prisma.Decimal(result.discountKgs),
-            totalKgs: new Prisma.Decimal(result.totalKgs),
-            calculatedAt,
-            offeredAt: calculatedAt,
-            expiresAt,
-            checksum: result.checksum,
-          },
-        });
-        await transaction.orderEvent.create({
-          data: {
-            orderId: order.id,
-            type: 'PRICE_QUOTE_OFFERED',
-            actorKind: OrderActorKind.SYSTEM,
-            metadata: {
-              quoteId: quote.id,
-              pricingVersion: configuration.version,
-              checksum: quote.checksum,
+            orderBy: { createdAt: 'desc' },
+          });
+          if (existing !== null && existing.checksum === result.checksum) {
+            return existing;
+          }
+          await transaction.priceQuote.updateMany({
+            where: {
+              orderId: order.id,
+              status: {
+                in: [
+                  PriceQuoteStatus.CALCULATED,
+                  PriceQuoteStatus.REQUIRES_REVIEW,
+                  PriceQuoteStatus.OFFERED,
+                ],
+              },
             },
-          },
-        });
-        return quote;
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-    );
+            data: { status: PriceQuoteStatus.SUPERSEDED },
+          });
+          const quote = await transaction.priceQuote.create({
+            data: {
+              orderId: order.id,
+              orderVersion: order.version,
+              documentAnalysisId: analysis.id,
+              pricingConfigurationVersionId: configuration.id,
+              tariffVersionId,
+              status: PriceQuoteStatus.OFFERED,
+              inputs: input as unknown as Prisma.InputJsonValue,
+              breakdown: result as unknown as Prisma.InputJsonValue,
+              subtotalKgs: new Prisma.Decimal(result.subtotalKgs),
+              discountKgs: new Prisma.Decimal(result.discountKgs),
+              totalKgs: new Prisma.Decimal(result.totalKgs),
+              calculatedAt,
+              offeredAt: calculatedAt,
+              expiresAt,
+              checksum: result.checksum,
+            },
+          });
+          await transaction.orderEvent.create({
+            data: {
+              orderId: order.id,
+              type: 'PRICE_QUOTE_OFFERED',
+              actorKind: OrderActorKind.SYSTEM,
+              metadata: {
+                quoteId: quote.id,
+                pricingVersion: configuration.version,
+                checksum: quote.checksum,
+              },
+            },
+          });
+          return quote;
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      );
+    // A serializable write conflict (P2034) is transient: the quote write is
+    // idempotent (same version + checksum returns the existing quote), so it
+    // is safe to retry instead of surfacing a raw Prisma error to the client.
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await persistQuote();
+      } catch (error) {
+        if (attempt >= 3 || !isSerializationConflict(error)) throw error;
+      }
+    }
   }
 
   private async hasPaidCustomHandwritingSetup(

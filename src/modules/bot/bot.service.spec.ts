@@ -153,6 +153,7 @@ describe('BotService', () => {
   it('does not execute a mutation from a stale screen', async () => {
     const orders = {
       configure: jest.fn(),
+      findActiveDraft: jest.fn().mockResolvedValue(null),
       createOrGetDraft: jest.fn().mockResolvedValue({ id: 'order-id' }),
       getSummary: jest.fn().mockResolvedValue({
         status: 'CREATED',

@@ -344,6 +344,9 @@ model BotSession {
   returnState     BotSessionState? @map("return_state")
   flowData        Json?            @map("flow_data")
   screenMessageId Int?             @map("screen_message_id")
+  /// Revision of the delivered screen. Separate from `version` so that state
+  /// writes (setSession, workers) cannot invalidate a reserved screen.
+  screenRevision  Int              @default(0) @map("screen_revision")
   expiresAt       DateTime         @map("expires_at")
   version         Int              @default(1)
   updatedAt       DateTime         @updatedAt @map("updated_at")

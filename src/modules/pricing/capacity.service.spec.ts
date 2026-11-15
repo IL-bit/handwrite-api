@@ -123,9 +123,14 @@ describe('CapacityService', () => {
       estimatedDurationSeconds: estimate.estimatedDurationSeconds,
       inputSnapshot: estimate.inputSnapshot,
     };
-    const lock = jest.fn().mockResolvedValue([{ pg_advisory_xact_lock: '' }]);
+    const lock = jest.fn().mockResolvedValue(1);
     const transaction = {
-      $queryRaw: lock,
+      $executeRaw: lock,
+      // The pg driver adapter rejects the `void` result column of
+      // pg_advisory_xact_lock() when it is read through $queryRaw.
+      $queryRaw: jest
+        .fn()
+        .mockRejectedValue(new Error('UnsupportedNativeDataType: void')),
       capacityReservation: {
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
         findFirst: jest.fn().mockResolvedValue(null),
