@@ -9,12 +9,14 @@ import {
   TELEGRAM_TRANSPORT_VALUES,
   STORAGE_PROVIDER_VALUES,
   DELIVERY_COMPLETION_POLICY_VALUES,
+  PAYMENT_SELF_REVIEW_POLICY_VALUES,
   type EnvironmentVariables,
   type LogLevel,
   type NodeEnvironment,
   type TelegramTransport,
   type StorageProvider,
   type DeliveryCompletionPolicy,
+  type PaymentSelfReviewPolicy,
 } from './app.config.js';
 
 const DEFAULT_HOST = '0.0.0.0';
@@ -50,6 +52,7 @@ export const ENVIRONMENT_VARIABLE_NAMES = [
   'INVOICE_PAYMENT_WINDOW_SECONDS',
   'PAYMENT_RECEIPT_MAX_SIZE_BYTES',
   'PAYMENT_RECEIPT_RETENTION_DAYS',
+  'PAYMENT_SELF_REVIEW_POLICY',
   'HANDWRITING_ENGINE_ENABLED',
   'HANDWRITING_PYTHON_PATH',
   'HANDWRITING_ENGINE_SCRIPT_PATH',
@@ -596,6 +599,12 @@ export function validateEnvironment(
       DEFAULT_PAYMENT_RECEIPT_RETENTION_DAYS,
       1,
       3650,
+    ),
+    PAYMENT_SELF_REVIEW_POLICY: readEnum<PaymentSelfReviewPolicy>(
+      'PAYMENT_SELF_REVIEW_POLICY',
+      emptyAsUndefined(values.PAYMENT_SELF_REVIEW_POLICY),
+      PAYMENT_SELF_REVIEW_POLICY_VALUES,
+      'ALLOW_WITH_CONFIRMATION',
     ),
     HANDWRITING_ENGINE_ENABLED: readBoolean(
       'HANDWRITING_ENGINE_ENABLED',

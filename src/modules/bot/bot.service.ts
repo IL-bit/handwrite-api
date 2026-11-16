@@ -82,7 +82,10 @@ import {
   isReceiptErrorCode,
   type ReceiptErrorCode,
 } from '../payments/receipt-validator.service.js';
-import { PaymentReviewService } from '../payments/payment-review.service.js';
+import {
+  PAYMENT_SELF_REVIEW_FORBIDDEN,
+  PaymentReviewService,
+} from '../payments/payment-review.service.js';
 import {
   TRANSACTION_ALREADY_SUBMITTED,
   TRANSACTION_HASH_INVALID,
@@ -122,7 +125,10 @@ import {
   type PaymentDetailsView,
 } from '../invoices/payment-details.provider.js';
 import * as paymentViews from './payment-settings.view.js';
-import type { EnvironmentVariables } from '../../config/app.config.js';
+import type {
+  EnvironmentVariables,
+  PaymentSelfReviewPolicy,
+} from '../../config/app.config.js';
 import type { TelegramProfileInput } from '../users/users.types.js';
 import {
   BOT_CALLBACKS,
@@ -675,9 +681,14 @@ export class BotService {
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
+    this.paymentSelfReviewPolicy =
+      config?.get('PAYMENT_SELF_REVIEW_POLICY', { infer: true }) ??
+      'ALLOW_WITH_CONFIRMATION';
   }
 
   private readonly documentMaxSize: number;
+  /** Whether the admin may review payments of orders they placed themselves. */
+  private readonly paymentSelfReviewPolicy: PaymentSelfReviewPolicy;
 
   async process(update: unknown): Promise<BotResponse | null> {
     const updateId = readUpdateId(update);
@@ -1400,7 +1411,9 @@ export class BotService {
       );
     }
     const paymentAction =
-      /^admin:pay:(view|confirm|receipt):([a-z0-9-]{1,40})$/u.exec(callback);
+      /^admin:pay:(view|confirm|sconfirm|receipt):([a-z0-9-]{1,40})$/u.exec(
+        callback,
+      );
     if (paymentAction !== null) {
       if (!(await this.adminGuard.canActivate(user.telegramId))) {
         return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
@@ -1408,12 +1421,12 @@ export class BotService {
       return this.handleAdminPaymentAction(
         update,
         user,
-        paymentAction[1] as 'view' | 'confirm' | 'receipt',
+        paymentAction[1] as 'view' | 'confirm' | 'sconfirm' | 'receipt',
         paymentAction[2] ?? '',
       );
     }
     const paymentRejection =
-      /^admin:pay:reject:([uapnt]):([a-z0-9-]{1,40})$/u.exec(callback);
+      /^admin:pay:(s?)reject:([uapnt]):([a-z0-9-]{1,40})$/u.exec(callback);
     if (paymentRejection !== null) {
       if (!(await this.adminGuard.canActivate(user.telegramId))) {
         return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
@@ -1421,8 +1434,9 @@ export class BotService {
       return this.rejectAdminPayment(
         update,
         user,
+        paymentRejection[3] ?? '',
         paymentRejection[2] ?? '',
-        paymentRejection[1] ?? '',
+        paymentRejection[1] === 's',
       );
     }
     const drawingReview =
@@ -1790,7 +1804,9 @@ export class BotService {
       callback.startsWith('handwriting:confirm:') ||
       callback.startsWith('handwriting:disable:confirm:') ||
       callback.startsWith('admin:pay:confirm:') ||
+      callback.startsWith('admin:pay:sconfirm:') ||
       callback.startsWith('admin:pay:reject:') ||
+      callback.startsWith('admin:pay:sreject:') ||
       callback.startsWith('admin:support:close:') ||
       callback.startsWith('admin:draw:') ||
       callback.startsWith('admin:cap:') ||
@@ -4954,7 +4970,7 @@ export class BotService {
   private async handleAdminPaymentAction(
     update: ParsedBotUpdate,
     user: User,
-    action: 'view' | 'confirm' | 'receipt',
+    action: 'view' | 'confirm' | 'sconfirm' | 'receipt',
     attemptId: string,
   ): Promise<BotResponse> {
     const attempt = await this.prisma.paymentAttempt.findUnique({
@@ -4971,11 +4987,33 @@ export class BotService {
       },
     });
     if (attempt === null) throw new NotFoundException();
-    if (action === 'confirm') {
+    const ownOrder = attempt.invoice.order.userId === user.id;
+    if (action === 'confirm' || action === 'sconfirm') {
       if (this.paymentReview === undefined) {
         return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
       }
-      await this.paymentReview.confirm(user, attempt.publicId);
+      if (
+        action === 'confirm' &&
+        ownOrder &&
+        this.paymentSelfReviewPolicy === 'ALLOW_WITH_CONFIRMATION'
+      ) {
+        return this.selfReviewConfirmationScreen(
+          update,
+          attempt.invoice.order.publicId,
+          attempt.id,
+          {
+            text: '✅ Да, подтвердить',
+            callback_data: `admin:pay:sconfirm:${attempt.id}`,
+          },
+        );
+      }
+      // Under FORBID the domain service refuses an own payment with
+      // PAYMENT_SELF_REVIEW_FORBIDDEN; the error handler explains why.
+      await this.paymentReview.confirm(user, attempt.publicId, {
+        allowSelfReview:
+          action === 'sconfirm' &&
+          this.paymentSelfReviewPolicy === 'ALLOW_WITH_CONFIRMATION',
+      });
       return this.screen(
         update,
         '<b>✅ Оплата подтверждена</b>\n\nЗаказ переведён в оплаченный статус доменным сервисом. Повторное подтверждение безопасно и не создаст вторую оплату.',
@@ -5056,13 +5094,17 @@ export class BotService {
         },
       ]);
     }
-    rows.push([
-      {
-        text: '✅ Подтвердить',
-        callback_data: `admin:pay:confirm:${attempt.id}`,
-      },
-    ]);
-    rows.push(
+    const decisionsHidden =
+      ownOrder && this.paymentSelfReviewPolicy === 'FORBID';
+    if (!decisionsHidden) {
+      rows.push([
+        {
+          text: '✅ Подтвердить',
+          callback_data: `admin:pay:confirm:${attempt.id}`,
+        },
+      ]);
+    }
+    const rejectionRows: BotInlineKeyboard['inline_keyboard'] = [
       [
         {
           text: '❌ Нечитаемый чек',
@@ -5093,7 +5135,19 @@ export class BotService {
           callback_data: `admin:pay:reject:t:${attempt.id}`,
         },
       ],
-    );
+    ];
+    if (!decisionsHidden) rows.push(...rejectionRows);
+    const ownOrderNotice = !ownOrder
+      ? []
+      : decisionsHidden
+        ? [
+            '',
+            '⚠️ Это оплата вашего заказа — её должен проверить другой администратор.',
+          ]
+        : [
+            '',
+            '⚠️ Это оплата вашего собственного заказа: решение потребует дополнительного подтверждения.',
+          ];
     return this.screen(
       update,
       [
@@ -5110,6 +5164,7 @@ export class BotService {
         ...evidence,
         '',
         '<b>Подтверждай только после ручной сверки суммы и получателя.</b>',
+        ...ownOrderNotice,
       ].join('\n'),
       navigationKeyboard(rows, BOT_CALLBACKS.ADMIN_PAYMENTS),
     );
@@ -5120,13 +5175,20 @@ export class BotService {
     user: User,
     attemptId: string,
     reasonCode: string,
+    selfReviewConfirmed = false,
   ): Promise<BotResponse> {
     if (this.paymentReview === undefined) {
       return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
     }
     const attempt = await this.prisma.paymentAttempt.findUnique({
       where: { id: attemptId },
-      select: { publicId: true },
+      select: {
+        id: true,
+        publicId: true,
+        invoice: {
+          select: { order: { select: { userId: true, publicId: true } } },
+        },
+      },
     });
     if (attempt === null) throw new NotFoundException();
     const reasons: Record<string, PaymentRejectionReason> = {
@@ -5138,11 +5200,57 @@ export class BotService {
     };
     const reason = reasons[reasonCode];
     if (reason === undefined) throw new BadRequestException();
-    await this.paymentReview.reject(user, attempt.publicId, reason);
+    const selfReviewAllowed =
+      this.paymentSelfReviewPolicy === 'ALLOW_WITH_CONFIRMATION';
+    if (
+      !selfReviewConfirmed &&
+      selfReviewAllowed &&
+      attempt.invoice.order.userId === user.id
+    ) {
+      return this.selfReviewConfirmationScreen(
+        update,
+        attempt.invoice.order.publicId,
+        attempt.id,
+        {
+          text: '❌ Да, отклонить',
+          callback_data: `admin:pay:sreject:${reasonCode}:${attempt.id}`,
+        },
+      );
+    }
+    await this.paymentReview.reject(user, attempt.publicId, reason, undefined, {
+      allowSelfReview: selfReviewConfirmed && selfReviewAllowed,
+    });
     return this.screen(
       update,
       '<b>❌ Оплата отклонена</b>\n\nПричина сохранена. Клиент получит результат через очередь уведомлений.',
       navigationKeyboard([], BOT_CALLBACKS.ADMIN_PAYMENTS),
+    );
+  }
+
+  /**
+   * Second step for a payment of the admin's own order: with a single admin
+   * there is no second reviewer, so the decision is taken only after an
+   * explicit confirmation and is audited as a self-review.
+   */
+  private selfReviewConfirmationScreen(
+    update: ParsedBotUpdate,
+    orderPublicId: string,
+    attemptId: string,
+    confirm: BotInlineButton,
+  ): BotResponse {
+    return this.screen(
+      update,
+      [
+        `<b>⚠️ Это оплата вашего собственного заказа <code>#${escapeHtml(orderPublicId)}</code>.</b>`,
+        '',
+        'Второго проверяющего нет, поэтому решение будет принято вами и отмечено в журнале как самопроверка.',
+      ].join('\n'),
+      {
+        inline_keyboard: [
+          [confirm],
+          [{ text: '↩️ Назад', callback_data: `admin:pay:view:${attemptId}` }],
+        ],
+      },
     );
   }
 
@@ -13601,13 +13709,31 @@ export class BotService {
         },
       },
     };
+    const paymentReviewErrors: Record<
+      string,
+      { title: string; description: string; action?: BotInlineButton }
+    > = {
+      [PAYMENT_SELF_REVIEW_FORBIDDEN]: {
+        title: 'Нельзя проверить свою оплату',
+        description:
+          this.paymentSelfReviewPolicy === 'FORBID'
+            ? 'Этот заказ создан с вашего аккаунта. Самопроверка оплат отключена настройкой <code>PAYMENT_SELF_REVIEW_POLICY=FORBID</code>.'
+            : 'Этот заказ создан с вашего аккаунта. Откройте платёж заново и подтвердите решение на экране самопроверки.',
+        action: {
+          text: '💳 Проверка оплат',
+          callback_data: BOT_CALLBACKS.ADMIN_PAYMENTS,
+        },
+      },
+    };
     if (safeCode === 'PRICING_UNAVAILABLE') {
       void this.catalogReadiness?.reconcile().catch(() => undefined);
     }
     const catalogError =
       safeCode === null
         ? undefined
-        : (catalogErrors[safeCode] ?? orderPricingErrors[safeCode]);
+        : (catalogErrors[safeCode] ??
+          orderPricingErrors[safeCode] ??
+          paymentReviewErrors[safeCode]);
     if (catalogError !== undefined) {
       errorCode = safeCode ?? 'BOT_CATALOG_ERROR';
       title = catalogError.title;
@@ -13662,9 +13788,11 @@ export class BotService {
         updateId: update.updateId.toString(),
         errorCode,
         requestId,
-        // Conflict messages are fixed service strings: the only way to tell
-        // which branch fired from a support reference like HW-74TPLC.
-        ...(error instanceof ConflictException
+        // Conflict and forbidden messages are fixed service strings without
+        // personal data: the only way to tell which branch fired from a
+        // support reference like HW-74TPLC.
+        ...(error instanceof ConflictException ||
+        error instanceof ForbiddenException
           ? { errorMessage: error.message }
           : {}),
       },

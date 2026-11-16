@@ -467,6 +467,7 @@ Receipt содержит финансовые и персональные дан
 - используют version/idempotency key;
 - записывают reviewer и timestamp;
 - не позволяют администратору подтверждать собственным клиентским callback;
+- применяют правило «четырёх глаз» к заказам, созданным с аккаунта самого администратора: `PaymentReviewService.confirm/reject` без явного `allowSelfReview: true` отклоняют такую оплату с `ForbiddenException(PAYMENT_SELF_REVIEW_FORBIDDEN)`. Флаг передаёт только бот и только при `PAYMENT_SELF_REVIEW_POLICY=ALLOW_WITH_CONFIRMATION` (default, пока администратор один) после второго подтверждения на экране самопроверки; аудит получает `metadata.selfReview: true`. При `FORBID` кнопки решения для своей оплаты не показываются (см. `docs/operations/payments.md`);
 - не раскрывают receipt другим пользователям;
 - не выполняют переход только из-за видимости кнопки.
 
@@ -726,6 +727,7 @@ EXCHANGE_RATE_MAX_AGE_SECONDS=
 INVOICE_PAYMENT_WINDOW_SECONDS=600
 PAYMENT_RECEIPT_MAX_SIZE_BYTES=
 PAYMENT_RECEIPT_RETENTION_DAYS=
+PAYMENT_SELF_REVIEW_POLICY=ALLOW_WITH_CONFIRMATION
 ```
 
 Требования:
@@ -737,6 +739,7 @@ PAYMENT_RECEIPT_RETENTION_DAYS=
 - payment window можно конфигурировать для тестов через clock/config, но production default соответствует утверждённым 10 минутам;
 - бизнес-правила rounding/underpayment/refund предпочтительно версионируются в pricing/payment configuration, а не меняются молча через env;
 - `.env.example` содержит только placeholders.
+- `PAYMENT_SELF_REVIEW_POLICY` (`FORBID` | `ALLOW_WITH_CONFIRMATION`, default `ALLOW_WITH_CONFIRMATION`) решает, может ли единственный администратор проверить оплату заказа, созданного с его же аккаунта; неизвестное значение — ошибка валидации.
 
 Не хранить private key, seed phrase и секреты кошелька: backend должен знать только публичный receiving address.
 

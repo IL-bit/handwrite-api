@@ -37,6 +37,7 @@ describe('validateEnvironment', () => {
       INVOICE_PAYMENT_WINDOW_SECONDS: 600,
       PAYMENT_RECEIPT_MAX_SIZE_BYTES: 10_000_000,
       PAYMENT_RECEIPT_RETENTION_DAYS: 180,
+      PAYMENT_SELF_REVIEW_POLICY: 'ALLOW_WITH_CONFIRMATION',
       HANDWRITING_ENGINE_ENABLED: true,
       HANDWRITING_PYTHON_PATH: 'python',
       HANDWRITING_ENGINE_SCRIPT_PATH: 'handwriting-engine/worker.py',
@@ -298,6 +299,30 @@ describe('validateEnvironment', () => {
         DELIVERY_COMPLETION_POLICY: 'CLIENT_ONLY',
       }),
     ).toThrow('DELIVERY_COMPLETION_POLICY must be one of');
+  });
+
+  it('validates the payment self-review policy', () => {
+    expect(
+      validateEnvironment(VALID_ENVIRONMENT).PAYMENT_SELF_REVIEW_POLICY,
+    ).toBe('ALLOW_WITH_CONFIRMATION');
+    expect(
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        PAYMENT_SELF_REVIEW_POLICY: '',
+      }).PAYMENT_SELF_REVIEW_POLICY,
+    ).toBe('ALLOW_WITH_CONFIRMATION');
+    expect(
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        PAYMENT_SELF_REVIEW_POLICY: 'FORBID',
+      }).PAYMENT_SELF_REVIEW_POLICY,
+    ).toBe('FORBID');
+    expect(() =>
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        PAYMENT_SELF_REVIEW_POLICY: 'ALLOW',
+      }),
+    ).toThrow('PAYMENT_SELF_REVIEW_POLICY must be one of');
   });
 
   it('requires delivery business policy explicitly in production', () => {
