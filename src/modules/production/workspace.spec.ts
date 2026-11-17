@@ -1,8 +1,13 @@
 import {
+  createClippedSheetPlotterProfile,
   createNegativeYPlotterProfile,
   createTestPlotterProfile,
 } from '../../../test/fixtures/plotter-profile.js';
-import { placePoint, placedRectangle } from './workspace-placement.js';
+import {
+  placePoint,
+  placedRectangle,
+  reachableRectangle,
+} from './workspace-placement.js';
 import { WorkspaceValidator } from './workspace-validator.js';
 
 describe('workspace placement and validation', () => {
@@ -178,5 +183,53 @@ describe('sheet → machine transform with axis directions (X+ / Y−)', () => {
         negativePlacement,
       ),
     ).toThrow('FORBIDDEN_ZONE_INTERSECTION');
+  });
+
+  describe('sheet hanging over the workspace edge (clipped strip)', () => {
+    const profile = createClippedSheetPlotterProfile();
+    const clipped = profile.supportedMediaPlacements[0]!;
+
+    it('accepts the placement and reports only the reachable overlap', () => {
+      expect(() => validator.validatePlacement(clipped, profile)).not.toThrow();
+      expect(reachableRectangle(clipped, profile.workspace, axes)).toEqual({
+        minXmm: 0,
+        maxXmm: 190,
+        minYmm: -270,
+        maxYmm: 0,
+      });
+    });
+
+    it('draws in the reachable part and rejects the cut-off strip', () => {
+      // 20 mm from the left, 30 mm from the top of the sheet: reachable.
+      const reachable = placePoint({ xMm: 20, yMm: 30 }, clipped, axes);
+      expect(reachable).toEqual({ xMm: 5, yMm: -8 });
+      expect(() =>
+        validator.validatePath([reachable], profile, clipped),
+      ).not.toThrow();
+      // 10 mm from the left edge: inside the 15 mm strip the pen cannot reach.
+      expect(() =>
+        validator.validatePath(
+          [placePoint({ xMm: 10, yMm: 30 }, clipped, axes)],
+          profile,
+          clipped,
+        ),
+      ).toThrow(
+        'WORKSPACE_OUT_OF_BOUNDS: point X-5 Y-8 is outside the reachable X[0..190] Y[-270..0] (machine mm)',
+      );
+      // 15 mm from the top: inside the 22 mm strip.
+      expect(() =>
+        validator.validatePath(
+          [placePoint({ xMm: 50, yMm: 15 }, clipped, axes)],
+          profile,
+          clipped,
+        ),
+      ).toThrow('WORKSPACE_OUT_OF_BOUNDS');
+    });
+
+    it('still rejects a sheet that does not overlap the workspace at all', () => {
+      expect(() =>
+        validator.validatePlacement({ ...clipped, originXmm: 400 }, profile),
+      ).toThrow('WORKSPACE_OUT_OF_BOUNDS');
+    });
   });
 });

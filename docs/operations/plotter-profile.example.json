@@ -8,32 +8,51 @@
     "positioningMode": "ABSOLUTE",
     "workspace": {
       "minXmm": 0,
-      "maxXmm": 300,
-      "minYmm": -420,
+      "maxXmm": 195,
+      "minYmm": -278,
       "maxYmm": 0,
-      "minZmm": 0,
-      "maxZmm": 10
+      "minZmm": -2,
+      "maxZmm": 0
     },
-    "axisDirections": { "x": 1, "y": -1, "z": 1 },
-    "originDescription": "Machine zero is the far-left corner of the bed; the pen travels only X+ (right) and Y- (towards the operator). Sheet origin = top-left corner of the sheet.",
+    "axisDirections": {
+      "x": 1,
+      "y": -1,
+      "z": 1
+    },
+    "originDescription": "Machine zero = top-left reachable point (clamps cut 15 mm off the left and 22 mm off the top of the sheet); the pen travels only X+ (right) and Y- (towards the operator). Sheet origin = top-left corner of the sheet, outside the reachable field. Pen up Z0, pen down Z-2.",
     "homingPolicy": "MANUAL",
     "softLimitsEnabled": true,
     "forbiddenZones": [],
     "penControl": {
       "mode": "Z_AXIS",
-      "upPositionMm": 5,
-      "downPositionMm": 1,
+      "upPositionMm": 0,
+      "downPositionMm": -2,
       "feedMmPerMinute": 120
     },
-    "feeds": { "rapidMmPerMinute": 1200, "drawMmPerMinute": 600 },
+    "feeds": {
+      "rapidMmPerMinute": 1200,
+      "drawMmPerMinute": 600
+    },
     "axisLimits": {
       "maxXFeedMmPerMinute": 1500,
       "maxYFeedMmPerMinute": 1500,
       "maxZFeedMmPerMinute": 300
     },
-    "accelerationSnapshot": { "x": 50, "y": 50, "z": 20 },
-    "stepsPerMmSnapshot": { "x": 80, "y": 80, "z": 400 },
-    "travelLimitsSnapshot": { "x": 300, "y": 420, "z": 10 },
+    "accelerationSnapshot": {
+      "x": 50,
+      "y": 50,
+      "z": 20
+    },
+    "stepsPerMmSnapshot": {
+      "x": 80,
+      "y": 80,
+      "z": 400
+    },
+    "travelLimitsSnapshot": {
+      "x": 210,
+      "y": 300,
+      "z": 10
+    },
     "calibration": {
       "measuredAt": "2099-01-01T00:00:00.000Z",
       "penTransitionSeconds": 0.5,
@@ -54,8 +73,8 @@
         "paperWidthMm": 210,
         "paperHeightMm": 297,
         "orientation": "PORTRAIT",
-        "originXmm": 10,
-        "originYmm": -10,
+        "originXmm": -15,
+        "originYmm": 22,
         "rotationDegrees": 0,
         "printableMarginMm": 5,
         "clampForbiddenZones": [],

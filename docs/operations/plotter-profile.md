@@ -36,6 +36,16 @@ Y_mach = originY + axisDirections.y * p_rot.y
   `minYmm = −<ход Y>`, `maxYmm = 0`.
 - `origin` в `supportedMediaPlacements[]` — координата станка **верхнего левого угла
   листа**. Лист занимает `X[originX .. originX + ширина]`, `Y[originY − высота .. originY]`.
+- Лист **может выходить за рабочее поле**: если зажимы и ход «откусывают» полосу
+  листа, ноль станка ставится в первую достижимую точку, а `origin` становится
+  отрицательным по X и/или положительным по Y. Пример: поле 195×278 мм, у листа A4
+  недоступны 15 мм слева и 22 мм сверху → `originXmm = −15`, `originYmm = 22`.
+  Рисовать можно только в пересечении поля печати (`printableMarginMm`) и
+  `workspace`; любая точка текста в откусанной полосе даёт
+  `WORKSPACE_OUT_OF_BOUNDS: point X… Y… is outside the reachable X[…] Y[…]` —
+  увеличьте поля документа. Лист, совсем не пересекающийся с полем, отклоняется.
+- Перо: `upPositionMm = 0` (поднято), `downPositionMm = −2` (опущено) — тогда
+  `workspace.minZmm = −2`, `maxZmm = 0`.
 - `forbiddenZones` и `clampForbiddenZones` — тоже координаты станка (с отрицательными Y).
 - `penControl.upPositionMm / downPositionMm` — координаты Z станка как есть;
   `axisDirections.z` геометрию не меняет.

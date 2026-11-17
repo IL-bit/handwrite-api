@@ -96,6 +96,30 @@ export function placedRectangle(
   };
 }
 
+/**
+ * Part of the printable area the pen can actually reach: the sheet may hang
+ * over the workspace edge (clamps / limited travel cut off a strip), only the
+ * overlap is drawable. `null` when the sheet and the workspace do not overlap.
+ */
+export function reachableRectangle(
+  placement: MediaPlacement,
+  workspace: RectangleMm,
+  axes: AxisDirections = POSITIVE_AXES,
+): RectangleMm | null {
+  const printable = placedRectangle(
+    placement,
+    axes,
+    placement.printableMarginMm,
+  );
+  const area = {
+    minXmm: Math.max(printable.minXmm, workspace.minXmm),
+    maxXmm: Math.min(printable.maxXmm, workspace.maxXmm),
+    minYmm: Math.max(printable.minYmm, workspace.minYmm),
+    maxYmm: Math.min(printable.maxYmm, workspace.maxYmm),
+  };
+  return area.minXmm < area.maxXmm && area.minYmm < area.maxYmm ? area : null;
+}
+
 /** Human-readable axis convention shown in the manifest and the bot. */
 export function describeAxisConvention(axes: AxisDirections): string {
   return `Оси: X${axes.x === 1 ? '+' : '−'} / Y${axes.y === 1 ? '+' : '−'}, ноль — верхний левый угол листа`;

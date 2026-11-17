@@ -4,7 +4,7 @@ import type {
   PlotterProfileConfiguration,
   RectangleMm,
 } from './production.types.js';
-import { placedRectangle, placedSize } from './workspace-placement.js';
+import { placedSize, reachableRectangle } from './workspace-placement.js';
 
 const SAFE_COMMANDS = new Set(['G0', 'G1', 'G21', 'G90']);
 
@@ -389,8 +389,10 @@ export function parsePlotterProfileConfiguration(
     );
     // The sheet extends from origin in the direction of the machine axes:
     // with axisDirections.y = -1 the sheet covers [originY − h, originY].
+    // It may hang over the workspace edge (an unreachable strip); every pen
+    // point is still checked against the workspace during NC generation.
     ensure(
-      withinWorkspace(placedRectangle(placement, axes)),
+      reachableRectangle(placement, workspace, axes) !== null,
       `${path}.originYmm`,
     );
     placement.clampForbiddenZones.forEach((zone, zoneIndex) =>
