@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { ServiceUnavailableException } from '@nestjs/common';
 import { jest } from '@jest/globals';
 import {
   HandwritingPreparationStatus,
@@ -66,6 +67,7 @@ function harness(
     templateSentAt?: Date | null;
     paidAt?: Date | null;
     acceptedStatus?: HandwritingPreparationStatus;
+    engineEnabled?: boolean;
   } = {},
 ) {
   let session: Record<string, unknown> | null = null;
@@ -98,6 +100,7 @@ function harness(
   const templateSentAt =
     options.templateSentAt === undefined ? new Date() : options.templateSentAt;
   const customHandwriting = {
+    engineAvailable: jest.fn(() => options.engineEnabled ?? true),
     setupPrice: asyncFn(() =>
       options.setupPrice === undefined ? '1500.00' : options.setupPrice,
     ),
@@ -185,6 +188,38 @@ describe('custom handwriting wizard', () => {
       'Подготовка своего шрифта временно недоступна',
     );
     expect(h.customHandwriting.create).not.toHaveBeenCalled();
+  });
+
+  it('does not start a font while the handwriting engine is disabled', async () => {
+    const h = harness({ engineEnabled: false });
+
+    const response = await h.run(callback(BOT_CALLBACKS.HANDWRITING_CREATE));
+
+    expect(response.text).toContain('обработка почерка отключена');
+    expect(response.text).not.toContain('Функция пока недоступна');
+    expect(h.customHandwriting.create).not.toHaveBeenCalled();
+  });
+
+  it('shows a retry screen instead of a generic error when the template cannot be generated', async () => {
+    const h = harness({ templateSentAt: null });
+    h.customHandwriting.sendTemplate.mockRejectedValue(
+      new ServiceUnavailableException('Handwriting worker unavailable'),
+    );
+    await h.run(callback(BOT_CALLBACKS.HANDWRITING_CREATE));
+    await h.run(text('Мой почерк'));
+
+    // The client uploads a PDF although the template never reached them.
+    const response = await h.run(pdfDocument());
+
+    expect(h.customHandwriting.acceptSamples).not.toHaveBeenCalled();
+    expect(response.text).toContain('Не удалось подготовить шаблон');
+    expect(response.text).not.toContain('Функция пока недоступна');
+    expect(JSON.stringify(response.keyboard)).toContain(
+      BOT_CALLBACKS.HANDWRITING_TEMPLATE,
+    );
+    expect(h.session()).toMatchObject({
+      flowData: { step: 'template', profileId: 'profile-a' },
+    });
   });
 
   it('re-sends the template instead of accepting a PDF when it was never sent', async () => {

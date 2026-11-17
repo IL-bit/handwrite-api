@@ -51,6 +51,7 @@ import { PricingConfigurationService } from '../pricing/pricing-configuration.se
 import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
 import { CatalogQueryService } from '../catalog/catalog-query.service.js';
 import { AutomatedHandwritingService } from '../handwriting/automated-handwriting.service.js';
+import { HandwritingWorkerException } from '../handwriting/handwriting-processing.engine.js';
 import { CatalogReadinessService } from '../catalog/catalog-readiness.service.js';
 import { CatalogBootstrapService } from '../catalog/catalog-bootstrap.service.js';
 import { CATALOG_BOOTSTRAP_MANIFEST } from '../catalog/catalog-bootstrap.manifest.js';
@@ -2027,8 +2028,9 @@ export class BotService {
     if (this.customHandwriting === undefined) {
       return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
     }
-    if ((await this.customHandwriting.setupPrice()) === null) {
-      return this.handwritingSetupUnavailableScreen(update);
+    const blocker = await this.customHandwritingBlocker();
+    if (blocker !== null) {
+      return this.handwritingSetupUnavailableScreen(update, blocker);
     }
     await this.setSession(
       user.id,
@@ -2087,7 +2089,57 @@ export class BotService {
     if (this.customHandwriting === undefined) {
       return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
     }
-    const template = await this.customHandwriting.sendTemplate(user, profileId);
+    if (!this.customHandwriting.engineAvailable()) {
+      await this.clearSession(user.id);
+      return this.handwritingSetupUnavailableScreen(update, 'engine');
+    }
+    let template: Awaited<
+      ReturnType<AutomatedHandwritingService['sendTemplate']>
+    >;
+    try {
+      template = await this.customHandwriting.sendTemplate(user, profileId);
+    } catch (error) {
+      if (
+        !(error instanceof ServiceUnavailableException) &&
+        !(error instanceof HandwritingWorkerException)
+      ) {
+        throw error;
+      }
+      this.logger.warn(
+        {
+          updateId: update.updateId.toString(),
+          actorUserId: user.id,
+          profileId,
+          errorCode: 'HANDWRITING_TEMPLATE_GENERATION_FAILED',
+          ...safeErrorDetails(error),
+        },
+        'Handwriting template generation failed',
+      );
+      // Stay on step 2 so «Попробовать ещё раз» can resend the template.
+      await this.setSession(
+        user.id,
+        BotSessionState.CUSTOM_HANDWRITING_WIZARD,
+        undefined,
+        undefined,
+        { step: 'template', profileId },
+      );
+      return this.screen(
+        update,
+        '<b>✍️ Не удалось подготовить шаблон</b>\n\nШрифт сохранён, но персональный PDF-шаблон сейчас не сформировался. Попробуй ещё раз через пару минут или напиши в поддержку.',
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '📄 Попробовать ещё раз',
+                callback_data: BOT_CALLBACKS.HANDWRITING_TEMPLATE,
+              },
+            ],
+            [{ text: '💬 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT }],
+          ],
+          BOT_CALLBACKS.MY_HANDWRITINGS,
+        ),
+      );
+    }
     await this.setSession(
       user.id,
       BotSessionState.CUSTOM_HANDWRITING_WIZARD,
@@ -2162,12 +2214,21 @@ export class BotService {
     return this.handwritingUploadScreen(update);
   }
 
+  /** Why a new custom font cannot be started right now, or null. */
+  private async customHandwritingBlocker(): Promise<'engine' | 'price' | null> {
+    if (this.customHandwriting?.engineAvailable() !== true) return 'engine';
+    return (await this.customHandwriting.setupPrice()) === null
+      ? 'price'
+      : null;
+  }
+
   private handwritingSetupUnavailableScreen(
     update: ParsedBotUpdate,
+    reason: 'engine' | 'price' = 'price',
   ): BotResponse {
     return this.screen(
       update,
-      '<b>✍️ Подготовка своего шрифта временно недоступна</b>\n\nСейчас мы не принимаем образцы почерка: цена подготовки не опубликована. Попробуй позже или напиши в поддержку.',
+      `<b>✍️ Подготовка своего шрифта временно недоступна</b>\n\nСейчас мы не принимаем образцы почерка: ${reason === 'engine' ? 'обработка почерка отключена на сервере' : 'цена подготовки не опубликована'}. Попробуй позже или напиши в поддержку.`,
       navigationKeyboard(
         [[{ text: '💬 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT }]],
         BOT_CALLBACKS.MY_HANDWRITINGS,
@@ -10066,9 +10127,10 @@ export class BotService {
     const flow = this.record(flowData);
     const name = update.action.text.trim();
     if (flow?.step === 'name') {
-      if ((await this.customHandwriting.setupPrice()) === null) {
+      const blocker = await this.customHandwritingBlocker();
+      if (blocker !== null) {
         await this.clearSession(user.id);
-        return this.handwritingSetupUnavailableScreen(update);
+        return this.handwritingSetupUnavailableScreen(update, blocker);
       }
       const profile = await this.customHandwriting.create(user, name);
       // Step 2 of 5: the personal template is sent right away.
