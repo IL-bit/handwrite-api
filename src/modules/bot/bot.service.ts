@@ -78,6 +78,7 @@ import {
 } from '../production/plotter-profile.validation.js';
 import type { PlotterProfileConfiguration } from '../production/production.types.js';
 import { describeAxisConvention } from '../production/workspace-placement.js';
+import { describePageShifts, type PageShift } from '../production/page-fit.js';
 import {
   describeProductionFailure,
   productionErrorCode,
@@ -8044,13 +8045,15 @@ export class BotService {
     if (compilation === null) {
       throw new ConflictException('Completed compilation is required');
     }
+    let pageShifts: PageShift[] = [];
     try {
-      await this.productionCompiler.generate(
+      const generated = await this.productionCompiler.generate(
         user,
         jobId,
         compilation.id,
         profileId,
       );
+      pageShifts = generated.pageShifts;
     } catch (error) {
       if (error instanceof ForbiddenException) throw error;
       const code = productionErrorCode(error);
@@ -8070,7 +8073,12 @@ export class BotService {
         `<b>⚠️ NC не создан</b>\nКод: <code>${escapeHtml(code)}</code>${detail === null ? '' : `\n${escapeHtml(detail)}`}`,
       );
     }
-    return this.showProductionJob(update, user, jobId, '<b>✅ NC создан</b>');
+    return this.showProductionJob(
+      update,
+      user,
+      jobId,
+      ['<b>✅ NC создан</b>', ...describePageShifts(pageShifts)].join('\n'),
+    );
   }
 
   private async retryProductionGenerationFromUi(

@@ -61,7 +61,7 @@ function harness(options: {
   }));
   const generate: AnyMock = jest.fn(async () => {
     if (options.generateError !== undefined) throw options.generateError;
-    return {};
+    return { pageShifts: [] };
   });
   const worker = new ProductionOutboxWorker(
     prisma as never,

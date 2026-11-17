@@ -1225,7 +1225,16 @@ export class TelegramTransport
         } else {
           const autoNc =
             payload.autoNc === 'GENERATED'
-              ? '\nNC создан автоматически — проверьте файлы и запустите печать вручную.'
+              ? `\nNC создан автоматически — проверьте файлы и запустите печать вручную.${
+                  Array.isArray(payload.pageShiftNotes)
+                    ? payload.pageShiftNotes
+                        .filter(
+                          (note): note is string => typeof note === 'string',
+                        )
+                        .map((note) => `\n${escapeHtml(note)}`)
+                        .join('')
+                    : ''
+                }`
               : payload.autoNc === 'FAILED'
                 ? `\nАвтогенерация NC: ошибка${errorLine}`
                 : payload.autoNc === 'SKIPPED'

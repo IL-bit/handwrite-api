@@ -18,6 +18,7 @@ import {
   productionErrorCode,
   productionErrorDetail,
 } from './production-errors.js';
+import { describePageShifts } from './page-fit.js';
 import {
   describeWorkerError,
   WorkerFailureThrottle,
@@ -232,6 +233,7 @@ export class ProductionOutboxWorker
     let autoNc: 'DISABLED' | 'GENERATED' | 'SKIPPED' | 'FAILED' = 'DISABLED';
     let errorCode: string | null = null;
     let errorDetail: string | null = null;
+    let pageShiftNotes: string[] = [];
     if (
       this.config.get('PRODUCTION_AUTO_NC_ENABLED', { infer: true }) === true &&
       this.productionCompiler !== undefined
@@ -268,7 +270,7 @@ export class ProductionOutboxWorker
               : 'MULTIPLE_MATCHING_PROFILES';
       } else {
         try {
-          await this.productionCompiler.generate(
+          const generated = await this.productionCompiler.generate(
             admin,
             job.id,
             compilationId,
@@ -276,6 +278,7 @@ export class ProductionOutboxWorker
             { automatic: true },
           );
           autoNc = 'GENERATED';
+          pageShiftNotes = describePageShifts(generated.pageShifts);
         } catch (error) {
           autoNc = 'FAILED';
           errorCode = productionErrorCode(error);
@@ -300,6 +303,7 @@ export class ProductionOutboxWorker
         autoNc,
         errorCode,
         errorDetail,
+        ...(pageShiftNotes.length > 0 ? { pageShiftNotes } : {}),
       },
     );
   }

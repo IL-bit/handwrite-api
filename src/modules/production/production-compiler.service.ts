@@ -36,7 +36,13 @@ import {
   POSITIVE_AXES,
   describeAxisConvention,
   placePoint,
+  reachableRectangle,
 } from './workspace-placement.js';
+import {
+  applyPageShifts,
+  computePageShifts,
+  type PageShift,
+} from './page-fit.js';
 import { WorkspaceValidator } from './workspace-validator.js';
 import {
   productionErrorCode,
@@ -273,7 +279,9 @@ export class ProductionCompilerService {
       },
     });
     if (job === null) throw new NotFoundException('Production job not found');
-    if (job.status === ProductionJobStatus.READY_TO_PRINT) return job;
+    if (job.status === ProductionJobStatus.READY_TO_PRINT) {
+      return { ...job, pageShifts: [] as PageShift[] };
+    }
     if (
       job.status !== ProductionJobStatus.QUEUED ||
       job.paymentHold ||
@@ -353,15 +361,31 @@ export class ProductionCompilerService {
     const pageSizes = parsePageSizes(
       JSON.parse(pageLayoutBody.toString('utf8')),
     );
-    const layers = groupLayers(
+    const placedLayers = groupLayers(
       commands,
       placement,
       job.kind === 'REPRINT_PAGE' ? job.reprintPageNumber : null,
       configuration.axisDirections,
     );
-    if (layers.length === 0) {
+    if (placedLayers.length === 0) {
       throw new ConflictException('Compilation has no printable layers');
     }
+    // Clamps hide a strip of the sheet; nudge a page whose content only
+    // slightly overlaps it back into the reachable area (bounded shift).
+    const reachable = reachableRectangle(
+      placement,
+      configuration.workspace,
+      configuration.axisDirections,
+    );
+    const pageShifts =
+      reachable === null
+        ? []
+        : computePageShifts(
+            placedLayers,
+            reachable,
+            configuration.axisDirections,
+          );
+    const layers = applyPageShifts(placedLayers, pageShifts);
     for (const layer of layers) {
       const size = pageSizes.get(layer.pageNumber);
       if (size === undefined || !pageSizeMatchesPlacement(size, placement)) {
@@ -470,6 +494,7 @@ export class ProductionCompilerService {
         compilerVersion: compilation.compilerVersion,
         generatorVersion: GCODE_GENERATOR_VERSION,
         mediaPlacement: placement,
+        pageShiftsMm: pageShifts,
         axisConvention: {
           axisDirections: configuration.axisDirections,
           origin: 'SHEET_TOP_LEFT',
@@ -605,14 +630,24 @@ export class ProductionCompilerService {
               profileChecksum: profile.configurationChecksum,
               artifactChecksums: stored.map((artifact) => artifact.sha256),
               automatic,
+              ...(pageShifts.length > 0
+                ? {
+                    pageShifts: pageShifts.map((shift) => ({
+                      pageNumber: shift.pageNumber,
+                      dxMm: shift.dxMm,
+                      dyMm: shift.dyMm,
+                    })),
+                  }
+                : {}),
             },
           },
         });
       });
-      return this.prisma.productionJob.findUniqueOrThrow({
+      const generated = await this.prisma.productionJob.findUniqueOrThrow({
         where: { id: job.id },
         include: { artifacts: true },
       });
+      return { ...generated, pageShifts };
     } catch (error) {
       await Promise.all(
         stored.map((artifact) =>
