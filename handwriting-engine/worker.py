@@ -183,10 +183,25 @@ def _order_points(points: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return ordered
 
 
-def _trace_skeleton(mask: Any, cv2: Any, np: Any, skeletonize: Any) -> list[dict[str, Any]]:
+def _trace_skeleton(
+    mask: Any,
+    cv2: Any,
+    np: Any,
+    skeletonize: Any,
+    frame: tuple[int, int, int] | None = None,
+    allow_dots: bool = False,
+) -> list[dict[str, Any]]:
+    """Vectorizes the ink mask into strokes in font units (0..1000).
+
+    ``frame`` = (y_offset_px, frame_height_px, frame_width_px) maps the mask
+    into the standard cell frame, so a glyph traced from a taller crop keeps
+    the same scale and baseline as every other glyph (parts above the
+    standard frame get negative Y). ``allow_dots`` turns ink blobs whose
+    skeleton is too short to trace (a full stop, a colon) into a tiny stroke.
+    """
     skeleton = skeletonize(mask > 0)
     coordinates = [tuple(map(int, point)) for point in np.argwhere(skeleton)]
-    if len(coordinates) < 8:
+    if len(coordinates) < 8 and not allow_dots:
         return []
     pixel_set = set(coordinates)
 
@@ -237,17 +252,35 @@ def _trace_skeleton(mask: Any, cv2: Any, np: Any, skeletonize: Any) -> list[dict
                     paths.append(path)
 
     strokes: list[dict[str, Any]] = []
-    height, width = mask.shape
+    y_offset, height, width = frame if frame is not None else (0, mask.shape[0], mask.shape[1])
+
+    def to_units(x: float, y: float) -> dict[str, float]:
+        return {
+            "x": round(float(x) / max(width - 1, 1) * UNITS_PER_EM, 3),
+            "y": round(float(y - y_offset) / max(height - 1, 1) * UNITS_PER_EM, 3),
+        }
+
     for path in paths:
         contour = np.array([[[x, y]] for y, x in path], dtype=np.int32)
         simplified = cv2.approxPolyDP(contour, 1.2, False).reshape(-1, 2)
         if len(simplified) < 2:
             continue
-        points = [
-            {"x": round(float(x) / max(width - 1, 1) * UNITS_PER_EM, 3), "y": round(float(y) / max(height - 1, 1) * UNITS_PER_EM, 3)}
-            for x, y in simplified
-        ]
+        points = [to_units(x, y) for x, y in simplified]
         strokes.append({"points": points, "closed": path[0] == path[-1]})
+    if allow_dots:
+        traced = {point for path in paths if len(path) >= 4 for point in path}
+        count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
+        for label in range(1, count):
+            if any(labels[y, x] == label for y, x in traced):
+                continue
+            centre_x, centre_y = centroids[label]
+            half = max(1.0, stats[label, cv2.CC_STAT_WIDTH] / 4)
+            strokes.append(
+                {
+                    "points": [to_units(centre_x - half, centre_y), to_units(centre_x + half, centre_y)],
+                    "closed": False,
+                }
+            )
     return strokes
 
 
@@ -309,11 +342,26 @@ def _decode_template_qr(gray: Any, detector: Any, cv2: Any) -> str:
     return ""
 
 
-def _cell_crop(aligned: Any, cell: Any) -> Any | None:
+# The standard crop starts below the light cell label. Tall capitals (Ж, К,
+# Н, У) often reach into that strip, so a glyph touching the top of the
+# standard crop is re-read from a crop that starts just under the cell frame.
+STANDARD_TOP_INSET_MM = 7.0
+EXTENDED_TOP_INSET_MM = 2.2
+# Cell label «Ж · U+0416»: 8 pt text whose baseline is 5 mm under the cell top.
+LABEL_BOTTOM_MM = 5.8
+LABEL_RIGHT_MM = 24.0
+
+# Characters that are small by nature: they get lenient size/ink thresholds
+# and a dot fallback instead of being rejected as empty or too small.
+SMALL_MARK_CHARACTERS = frozenset(
+    {".", ",", ":", ";", "'", '"', "-", "—", "−", "×", "÷", "_", "=", "+", "*", "«", "»", "°"}
+)
+
+
+def _cell_crop(aligned: Any, cell: Any, top_inset: float = STANDARD_TOP_INSET_MM) -> Any | None:
     pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
     pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
     inset_x = 2.2
-    top_inset = 7.0
     bottom_inset = 2.2
     x1 = int((cell.x_mm + inset_x) * pixels_per_mm_x)
     x2 = int((cell.x_mm + cell.width_mm - inset_x) * pixels_per_mm_x)
@@ -331,35 +379,76 @@ def _cell_ink(crop: Any, cv2: Any) -> Any:
     return ink
 
 
-def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any) -> tuple[dict[str, Any] | None, str | None]:
-    crop = _cell_crop(aligned, cell)
-    if crop is None:
-        return None, "CELL_OUTSIDE_PAGE"
+def _clean_ink(crop: Any, cv2: Any, np: Any, small: bool) -> tuple[Any, int]:
     ink = _cell_ink(crop, cv2)
     ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(ink, 8)
-    minimum_area = max(12, int(crop.size * 0.00035))
+    minimum_area = max(6, int(crop.size * 0.00004)) if small else max(12, int(crop.size * 0.00035))
     clean = np.zeros_like(ink)
-    kept_components = 0
+    kept = 0
     for label in range(1, count):
         if stats[label, cv2.CC_STAT_AREA] >= minimum_area:
             clean[labels == label] = 255
-            kept_components += 1
+            kept += 1
+    return clean, kept
+
+
+def _drop_label_components(clean: Any, cv2: Any, pixels_per_mm_x: float, pixels_per_mm_y: float) -> tuple[Any, int]:
+    """Removes blobs lying entirely inside the cell label strip of an extended crop."""
+    band_bottom = (LABEL_BOTTOM_MM - EXTENDED_TOP_INSET_MM) * pixels_per_mm_y
+    band_right = (LABEL_RIGHT_MM - 2.2) * pixels_per_mm_x
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(clean, 8)
+    result = clean.copy()
+    kept = 0
+    for label in range(1, count):
+        bottom = stats[label, cv2.CC_STAT_TOP] + stats[label, cv2.CC_STAT_HEIGHT]
+        right = stats[label, cv2.CC_STAT_LEFT] + stats[label, cv2.CC_STAT_WIDTH]
+        if bottom <= band_bottom and right <= band_right:
+            result[labels == label] = 0
+        else:
+            kept += 1
+    return result, kept
+
+
+def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any) -> tuple[dict[str, Any] | None, str | None]:
+    small = cell.character in SMALL_MARK_CHARACTERS
+    crop = _cell_crop(aligned, cell)
+    if crop is None:
+        return None, "CELL_OUTSIDE_PAGE"
+    standard_height, standard_width = crop.shape
+    clean, kept_components = _clean_ink(crop, cv2, np, small)
+    frame: tuple[int, int, int] | None = None
+    ys, xs = np.nonzero(clean)
+    if xs.size > 0 and ys.min() == 0:
+        # The glyph runs into the label strip: read it again from a taller
+        # crop and express it in the standard frame (negative Y above it).
+        extended = _cell_crop(aligned, cell, EXTENDED_TOP_INSET_MM)
+        if extended is not None:
+            clean, _ = _clean_ink(extended, cv2, np, small)
+            clean, kept_components = _drop_label_components(
+                clean,
+                cv2,
+                aligned.shape[1] / PAGE_WIDTH_MM,
+                aligned.shape[0] / PAGE_HEIGHT_MM,
+            )
+            frame = (extended.shape[0] - standard_height, standard_height, standard_width)
+            ys, xs = np.nonzero(clean)
     if kept_components > 8:
         return None, "TOO_MANY_OBJECTS"
     ink_pixels = int(np.count_nonzero(clean))
-    if ink_pixels < crop.size * 0.003:
+    cell_area = standard_height * standard_width
+    if xs.size == 0 or ink_pixels < cell_area * (0.00015 if small else 0.003):
         return None, "EMPTY_CELL"
-    ys, xs = np.nonzero(clean)
-    if xs.size == 0:
-        return None, "EMPTY_CELL"
-    width_ratio = (xs.max() - xs.min() + 1) / crop.shape[1]
-    height_ratio = (ys.max() - ys.min() + 1) / crop.shape[0]
-    if width_ratio < 0.06 or height_ratio < 0.08:
+    width_ratio = (xs.max() - xs.min() + 1) / standard_width
+    height_ratio = (ys.max() - ys.min() + 1) / standard_height
+    if small:
+        if max(width_ratio, height_ratio) < 0.012:
+            return None, "GLYPH_TOO_SMALL"
+    elif width_ratio < 0.06 or height_ratio < 0.08:
         return None, "GLYPH_TOO_SMALL"
-    if width_ratio > 0.98 or height_ratio > 0.98 or xs.min() == 0 or ys.min() == 0:
+    if width_ratio > 0.98 or height_ratio > 1.2 or xs.min() == 0 or ys.min() == 0:
         return None, "GLYPH_TOUCHES_BORDER"
-    strokes = _trace_skeleton(clean, cv2, np, skeletonize)
+    strokes = _trace_skeleton(clean, cv2, np, skeletonize, frame, allow_dots=small)
     if not strokes:
         return None, "VECTORIZATION_FAILED"
     min_x = min(point["x"] for stroke in strokes for point in stroke["points"])

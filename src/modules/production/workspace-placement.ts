@@ -120,6 +120,65 @@ export function reachableRectangle(
   return area.minXmm < area.maxXmm && area.minYmm < area.maxYmm ? area : null;
 }
 
+/** Inverse of {@link placePoint}: machine point → point on the sheet. */
+export function unplacePoint(
+  point: Point,
+  placement: MediaPlacement,
+  axes: AxisDirections = POSITIVE_AXES,
+): Point {
+  const { paperWidthMm: width, paperHeightMm: height } = placement;
+  const x = (point.xMm - placement.originXmm) / axes.x;
+  const y = (point.yMm - placement.originYmm) / axes.y;
+  switch (placement.rotationDegrees) {
+    case 0:
+      return { xMm: x, yMm: y };
+    case 90:
+      return { xMm: y, yMm: height - x };
+    case 180:
+      return { xMm: width - x, yMm: height - y };
+    case 270:
+      return { xMm: width - y, yMm: x };
+  }
+}
+
+export interface SheetMarginsMm {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+/**
+ * Strip of the sheet the pen cannot reach on each side (clamps, limited
+ * travel, printable margin), measured from the sheet edges in the sheet
+ * coordinate system. Document margins and these strips overlap — the
+ * layout uses the larger of the two on every side, never their sum.
+ * `null` when the sheet and the workspace do not overlap at all.
+ */
+export function plotterSheetMarginsMm(
+  placement: MediaPlacement,
+  workspace: RectangleMm,
+  axes: AxisDirections = POSITIVE_AXES,
+): SheetMarginsMm | null {
+  const area = reachableRectangle(placement, workspace, axes);
+  if (area === null) return null;
+  const corners = [
+    { xMm: area.minXmm, yMm: area.minYmm },
+    { xMm: area.maxXmm, yMm: area.minYmm },
+    { xMm: area.minXmm, yMm: area.maxYmm },
+    { xMm: area.maxXmm, yMm: area.maxYmm },
+  ].map((corner) => unplacePoint(corner, placement, axes));
+  const xs = corners.map((corner) => corner.xMm);
+  const ys = corners.map((corner) => corner.yMm);
+  const ceil = (value: number) => Math.max(0, Math.ceil(value * 100) / 100);
+  return {
+    left: ceil(Math.min(...xs)),
+    top: ceil(Math.min(...ys)),
+    right: ceil(placement.paperWidthMm - Math.max(...xs)),
+    bottom: ceil(placement.paperHeightMm - Math.max(...ys)),
+  };
+}
+
 /** Human-readable axis convention shown in the manifest and the bot. */
 export function describeAxisConvention(axes: AxisDirections): string {
   return `Оси: X${axes.x === 1 ? '+' : '−'} / Y${axes.y === 1 ? '+' : '−'}, ноль — верхний левый угол листа`;

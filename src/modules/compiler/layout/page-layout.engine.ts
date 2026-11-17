@@ -8,10 +8,28 @@ import type {
   LayoutPage,
   NormalizedDocument,
   PageLayout,
+  PageMarginsMm,
 } from '../compilation.types.js';
 
 function almostEqual(left: number, right: number): boolean {
   return Math.abs(left - right) <= 0.5;
+}
+
+/**
+ * Document margins and the plotter's unreachable strips overlap: on each
+ * side the larger one wins (document 30 mm vs clamps 22 mm → 30 mm, not 52).
+ */
+export function effectiveMarginsMm(
+  document: PageMarginsMm,
+  plotter: PageMarginsMm | undefined,
+): PageMarginsMm {
+  if (plotter === undefined) return document;
+  return {
+    top: Math.max(document.top, plotter.top),
+    right: Math.max(document.right, plotter.right),
+    bottom: Math.max(document.bottom, plotter.bottom),
+    left: Math.max(document.left, plotter.left),
+  };
 }
 
 @Injectable()
@@ -45,11 +63,21 @@ export class PageLayoutEngine {
       asset.glyphs.map((glyph) => [glyph.unicodeSequence, glyph]),
     );
     const pages: LayoutPage[] = [];
+    const margins = effectiveMarginsMm(
+      section.marginsMm,
+      input.plotterMarginsMm,
+    );
+    if (
+      margins.left + margins.right >= section.paperSizeMm.width ||
+      margins.top + margins.bottom >= section.paperSizeMm.height
+    ) {
+      throw new CompilationError('INVALID_PAGE_MARGINS');
+    }
     const bounds = {
-      minX: section.marginsMm.left,
-      minY: section.marginsMm.top,
-      maxX: section.paperSizeMm.width - section.marginsMm.right,
-      maxY: section.paperSizeMm.height - section.marginsMm.bottom,
+      minX: margins.left,
+      minY: margins.top,
+      maxX: section.paperSizeMm.width - margins.right,
+      maxY: section.paperSizeMm.height - margins.bottom,
     };
     const createPage = (): LayoutPage => {
       const page: LayoutPage = {
