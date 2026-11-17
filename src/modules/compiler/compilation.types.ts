@@ -35,6 +35,12 @@ export interface CompilationInput {
     version: number;
     checksum: string;
   };
+  /**
+   * Unreachable strip of the sheet on each side for the verified plotter
+   * profile(s) of the order media. The layout margin on a side is
+   * max(document margin, plotter margin). Absent in older snapshots.
+   */
+  plotterMarginsMm?: PageMarginsMm;
   createdAt: string;
 }
 

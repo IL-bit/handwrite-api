@@ -83,6 +83,7 @@ function parseInput(value: Prisma.JsonValue): CompilationInput {
     'toolsByCategory',
     'density',
     'compilerConfiguration',
+    'plotterMarginsMm',
     'createdAt',
   ]);
   if (Object.keys(value).some((key) => !allowed.has(key))) {
@@ -128,7 +129,19 @@ function parseInput(value: Prisma.JsonValue): CompilationInput {
     !Number.isFinite(input.density?.glyphHeightMm) ||
     input.density.glyphHeightMm <= 0 ||
     !Number.isFinite(input.density?.letterSpacingMm) ||
-    input.density.letterSpacingMm < 0
+    input.density.letterSpacingMm < 0 ||
+    (input.plotterMarginsMm !== undefined &&
+      (typeof input.plotterMarginsMm !== 'object' ||
+        input.plotterMarginsMm === null ||
+        !exactKeys(input.plotterMarginsMm, [
+          'top',
+          'right',
+          'bottom',
+          'left',
+        ]) ||
+        Object.values(input.plotterMarginsMm).some(
+          (value) => !Number.isFinite(value) || value < 0 || value > 200,
+        )))
   ) {
     throw new CompilationError('INVALID_COMPILATION_INPUT');
   }

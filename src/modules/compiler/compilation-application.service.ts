@@ -29,7 +29,14 @@ import {
   sha256,
   stableJson,
 } from './compiler-configuration.js';
-import type { CompilationInput, ContentCategory } from './compilation.types.js';
+import type {
+  CompilationInput,
+  ContentCategory,
+  PageMarginsMm,
+} from './compilation.types.js';
+import { parsePlotterProfileConfiguration } from '../production/plotter-profile.validation.js';
+import type { PlotterProfileConfiguration } from '../production/production.types.js';
+import { plotterSheetMarginsMm } from '../production/workspace-placement.js';
 import { HandwritingFontProvider } from '../handwriting/handwriting-font.provider.js';
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -39,6 +46,52 @@ function isUniqueConstraintError(error: unknown): boolean {
     'code' in error &&
     error.code === 'P2002'
   );
+}
+
+/**
+ * Largest unreachable strip per sheet side across the verified plotter
+ * profiles that have a verified placement for the order media. The layout
+ * takes max(document margin, this) so text never lands under the clamps.
+ */
+async function plotterMarginsFor(
+  transaction: Prisma.TransactionClient,
+  mediaCode: string | null,
+): Promise<PageMarginsMm | null> {
+  if (mediaCode === null) return null;
+  const profiles = await transaction.plotterProfile.findMany({
+    where: { status: 'VERIFIED' },
+    select: { configuration: true },
+  });
+  let result: PageMarginsMm | null = null;
+  for (const profile of profiles) {
+    let configuration: PlotterProfileConfiguration;
+    try {
+      configuration = parsePlotterProfileConfiguration(profile.configuration);
+    } catch {
+      continue;
+    }
+    for (const placement of configuration.supportedMediaPlacements) {
+      if (placement.mediaTypeCode !== mediaCode || !placement.isVerified) {
+        continue;
+      }
+      const margins = plotterSheetMarginsMm(
+        placement,
+        configuration.workspace,
+        configuration.axisDirections,
+      );
+      if (margins === null) continue;
+      result =
+        result === null
+          ? margins
+          : {
+              top: Math.max(result.top, margins.top),
+              right: Math.max(result.right, margins.right),
+              bottom: Math.max(result.bottom, margins.bottom),
+              left: Math.max(result.left, margins.left),
+            };
+    }
+  }
+  return result;
 }
 
 function semanticInputChecksum(input: CompilationInput): string {
@@ -134,6 +187,7 @@ export class CompilationApplicationService {
           }
           const order = await transaction.order.findUnique({
             where: { id: orderId },
+            include: { selectedMediaType: { select: { code: true } } },
           });
           if (order === null) throw new NotFoundException('Order not found');
           if (order.productionHoldReason === 'HANDWRITING_NOT_READY') {
@@ -261,6 +315,10 @@ export class CompilationApplicationService {
               `Tool mapping is required for ${missingCategory}`,
             );
           }
+          const plotterMarginsMm = await plotterMarginsFor(
+            transaction,
+            order.selectedMediaType?.code ?? order.mediaType ?? null,
+          );
           const compilationId = randomUUID();
           const createdAt = new Date();
           const input: CompilationInput = {
@@ -293,6 +351,7 @@ export class CompilationApplicationService {
               version: configurationRecord.version,
               checksum: configurationRecord.checksum,
             },
+            ...(plotterMarginsMm === null ? {} : { plotterMarginsMm }),
             createdAt: createdAt.toISOString(),
           };
           const compilation = await transaction.compilation.create({
