@@ -1,4 +1,6 @@
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
 import {
   validateCardNumber,
   validateTrc20Address,
@@ -352,6 +354,21 @@ function emptyAsUndefined(value: unknown): unknown {
 export const DEFAULT_PAYMENT_RECEIPT_MAX_SIZE_BYTES = 10_000_000;
 export const DEFAULT_PAYMENT_RECEIPT_RETENTION_DAYS = 180;
 
+/**
+ * The Railway build installs the engine into handwriting-engine/.venv
+ * (scripts/install-handwriting-engine.mjs); use it when it is there.
+ */
+function defaultHandwritingPython(): string {
+  for (const candidate of [
+    'handwriting-engine/.venv/bin/python',
+    'handwriting-engine/.venv/Scripts/python.exe',
+  ]) {
+    const path = resolve(process.cwd(), candidate);
+    if (existsSync(path)) return path;
+  }
+  return 'python';
+}
+
 export function validateEnvironment(
   values: Record<string, unknown>,
 ): EnvironmentVariables {
@@ -615,7 +632,8 @@ export function validateEnvironment(
       true,
     ),
     HANDWRITING_PYTHON_PATH:
-      readOptionalString(values.HANDWRITING_PYTHON_PATH) ?? 'python',
+      readOptionalString(values.HANDWRITING_PYTHON_PATH) ??
+      defaultHandwritingPython(),
     HANDWRITING_ENGINE_SCRIPT_PATH:
       readOptionalString(values.HANDWRITING_ENGINE_SCRIPT_PATH) ??
       'handwriting-engine/worker.py',

@@ -18,3 +18,4 @@ temp/
 .DS_Store
 .idea/
 .vscode/
+handwriting-engine/.venv/

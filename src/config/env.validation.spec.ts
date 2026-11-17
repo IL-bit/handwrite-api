@@ -39,7 +39,10 @@ describe('validateEnvironment', () => {
       PAYMENT_RECEIPT_RETENTION_DAYS: 180,
       PAYMENT_SELF_REVIEW_POLICY: 'ALLOW_WITH_CONFIRMATION',
       HANDWRITING_ENGINE_ENABLED: true,
-      HANDWRITING_PYTHON_PATH: 'python',
+      // `python`, or handwriting-engine/.venv after the engine install script.
+      HANDWRITING_PYTHON_PATH: expect.stringMatching(
+        /^python$|handwriting-engine[\\/]\.venv[\\/]/,
+      ),
       HANDWRITING_ENGINE_SCRIPT_PATH: 'handwriting-engine/worker.py',
       HANDWRITING_TEMPLATE_FONT_PATH: undefined,
       HANDWRITING_MAX_PDF_SIZE_BYTES: 20_000_000,
