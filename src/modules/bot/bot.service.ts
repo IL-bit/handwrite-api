@@ -65,7 +65,10 @@ import { CompilerResourcesService } from '../compiler/compiler-resources.service
 import { ProductionQueueService } from '../production/production-queue.service.js';
 import { ProductionApplicationService } from '../production/production-application.service.js';
 import { ProductionCompilerService } from '../production/production-compiler.service.js';
-import { ProductionRunService } from '../production/production-run.service.js';
+import {
+  type MarkJobReadyResult,
+  ProductionRunService,
+} from '../production/production-run.service.js';
 import type { OperatorChecklist } from '../production/production.types.js';
 import {
   COMPLETE_HARDWARE_CHECKLIST,
@@ -80,6 +83,7 @@ import type { PlotterProfileConfiguration } from '../production/production.types
 import { describeAxisConvention } from '../production/workspace-placement.js';
 import { describePageShifts, type PageShift } from '../production/page-fit.js';
 import {
+  describeMarkReadyConflict,
   describeProductionFailure,
   productionErrorCode,
   productionErrorDetail,
@@ -1227,6 +1231,18 @@ export class BotService {
         user,
         productionOperation[2] ?? '',
         productionOperation[1] === 'c' ? 'COMPLETE' : 'START',
+      );
+    }
+    const productionReady = /^p:k:(c:)?([a-z0-9-]{1,40}):(\d{1,10})$/u.exec(
+      callback,
+    );
+    if (productionReady !== null) {
+      return this.markProductionReadyFromUi(
+        update,
+        user,
+        productionReady[2] ?? '',
+        Number(productionReady[3]),
+        productionReady[1] === 'c:',
       );
     }
     const productionFinish = /^p:f:([a-z0-9-]{1,40})$/u.exec(callback);
@@ -7916,47 +7932,23 @@ export class BotService {
         { text: '⬇️ manifest.json', callback_data: `p:d:${manifest.id}` },
       ]);
     }
+    // Order of steps: «▶️ В работу» → «✅ Готово» → delivery. «Готово» is
+    // offered only once the job is in work.
     if (job.status === 'READY_TO_PRINT') {
       rows.push([
         {
-          text: 'Начать производство',
+          text: '▶️ В работу',
           callback_data: `p:s:${job.id}`,
         },
       ]);
     }
-    const run = job.runs[0];
-    if (job.status === 'PRINTING' && run !== undefined) {
-      const running = run.operations.find(
-        (operation) => operation.status === 'RUNNING',
-      );
-      const ready = run.operations.find(
-        (operation) => operation.status === 'READY',
-      );
-      if (running !== undefined) {
-        rows.push([
-          {
-            text: `Завершить операцию ${running.sequenceNumber}`,
-            callback_data: `p:o:c:${running.id}`,
-          },
-        ]);
-      } else if (ready !== undefined) {
-        rows.push([
-          {
-            text: `Начать операцию ${ready.sequenceNumber}`,
-            callback_data: `p:o:s:${ready.id}`,
-          },
-        ]);
-      } else if (
-        run.operations.length > 0 &&
-        run.operations.every((operation) => operation.status === 'COMPLETED')
-      ) {
-        rows.push([
-          {
-            text: 'Завершить производство',
-            callback_data: `p:f:${run.id}`,
-          },
-        ]);
-      }
+    if (job.status === 'PRINTING' && job.runs[0] !== undefined) {
+      rows.push([
+        {
+          text: '✅ Готово',
+          callback_data: `p:k:${job.id}:${job.version}`,
+        },
+      ]);
     }
     rows.push([{ text: '🔄 Обновить', callback_data: `p:v:${job.id}` }]);
     const axisProfile =
@@ -8414,7 +8406,7 @@ export class BotService {
           [
             [
               {
-                text: '✅ Всё проверено, начать',
+                text: '✅ Всё проверено, в работу',
                 callback_data: `p:s:c:${jobId}`,
               },
             ],
@@ -8466,6 +8458,91 @@ export class BotService {
       update,
       user,
       operation.productionRun.productionJobId,
+    );
+  }
+
+  private async markProductionReadyFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    jobId: string,
+    expectedVersion: number,
+    confirmed: boolean,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionRuns === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    if (!confirmed) {
+      const job = await this.prisma.productionJob.findUnique({
+        where: { id: jobId },
+        select: { order: { select: { publicId: true } } },
+      });
+      if (job === null) {
+        throw new NotFoundException('Production job not found');
+      }
+      return this.screen(
+        update,
+        [
+          '<b>✅ Заказ готов?</b>',
+          '',
+          `Заказ <code>${escapeHtml(job.order.publicId)}</code> будет отмечен как готовый и передан в выдачу.`,
+          'Клиент получит уведомление о согласовании выдачи.',
+        ].join('\n'),
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '✅ Да, готово',
+                callback_data: `p:k:c:${jobId}:${expectedVersion}`,
+              },
+            ],
+            [{ text: '↩️ Отмена', callback_data: `p:v:${jobId}` }],
+          ],
+          `p:v:${jobId}`,
+        ),
+      );
+    }
+    let result: MarkJobReadyResult;
+    try {
+      result = await this.productionRuns.markJobReady(
+        user,
+        jobId,
+        expectedVersion,
+      );
+    } catch (error) {
+      if (!(error instanceof ConflictException)) throw error;
+      return this.showProductionJob(
+        update,
+        user,
+        jobId,
+        `⚠️ ${escapeHtml(describeMarkReadyConflict(error.message))}`,
+      );
+    }
+    if (result.remainingMandatoryJobs > 0) {
+      return this.showProductionJob(
+        update,
+        user,
+        jobId,
+        `✅ Задание готово. Осталось заданий по заказу: ${result.remainingMandatoryJobs}`,
+      );
+    }
+    return this.screen(
+      update,
+      '✅ <b>Заказ передан в выдачу</b>\n\nКлиенту будет предложено согласовать время получения.',
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '🤝 Открыть выдачу',
+              callback_data: BOT_CALLBACKS.ADMIN_DELIVERY,
+            },
+          ],
+          [{ text: '🏭 К заданию', callback_data: `p:v:${jobId}` }],
+        ],
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
     );
   }
 
