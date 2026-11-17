@@ -78,6 +78,8 @@ export interface EnvironmentVariables {
   COMPILER_TEMP_DIRECTORY: string;
   PRODUCTION_WORKER_ENABLED: boolean;
   PRODUCTION_WORKER_CONCURRENCY: number;
+  /** Generate NC automatically after compilation (printing stays manual). */
+  PRODUCTION_AUTO_NC_ENABLED: boolean;
   GCODE_MAX_LINES: number;
   GCODE_MAX_FILE_SIZE_BYTES: number;
   GCODE_GENERATION_TIMEOUT_MS: number;

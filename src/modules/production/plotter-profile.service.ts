@@ -28,13 +28,76 @@ export interface HardwareVerificationChecklist {
   acceptanceNcReviewed: boolean;
 }
 
+/** Operator-facing labels of the hardware acceptance checklist (bot). */
+export const HARDWARE_VERIFICATION_ITEMS: Record<
+  keyof HardwareVerificationChecklist,
+  string
+> = {
+  firmwareAndSettingsCaptured: 'Прошивка и настройки GRBL ($$) сохранены',
+  workspaceMeasured: 'Рабочее поле измерено',
+  axesAndOriginConfirmed: 'Направления осей (X+ / Y−) и ноль подтверждены',
+  homingAndLimitsConfirmed: 'Homing и концевики/soft limits проверены',
+  penPositionsMeasured: 'Положения пера (вверх/вниз) измерены',
+  feedsMeasured: 'Скорости подач измерены',
+  mediaPlacementsMeasured: 'Положения листов и зажимов измерены',
+  abortProcedureTested: 'Аварийная остановка проверена',
+  acceptanceNcReviewed: 'Тестовый NC проверен на листе',
+};
+
+export const COMPLETE_HARDWARE_CHECKLIST: HardwareVerificationChecklist =
+  Object.fromEntries(
+    Object.keys(HARDWARE_VERIFICATION_ITEMS).map((key) => [key, true]),
+  ) as unknown as HardwareVerificationChecklist;
+
 function complete(checklist: HardwareVerificationChecklist): boolean {
-  return Object.values(checklist).every((value) => value === true);
+  return (
+    Object.keys(HARDWARE_VERIFICATION_ITEMS).every(
+      (key) => checklist[key as keyof HardwareVerificationChecklist] === true,
+    ) && Object.values(checklist).every((value) => value === true)
+  );
+}
+
+/**
+ * Template placeholders must never become VERIFIED: a calibration date in
+ * the future is how `docs/operations/plotter-profile.example.json` marks
+ * values that still have to be measured.
+ */
+function placeholderField(
+  configuration: PlotterProfileConfiguration,
+  now: Date,
+): string | null {
+  if (Date.parse(configuration.calibration.measuredAt) > now.getTime()) {
+    return 'calibration.measuredAt';
+  }
+  const index = configuration.supportedMediaPlacements.findIndex(
+    (placement) => !placement.isVerified,
+  );
+  return index === -1 ? null : `supportedMediaPlacements[${index}].isVerified`;
 }
 
 @Injectable()
 export class PlotterProfileService {
   constructor(private readonly prisma: PrismaService) {}
+
+  async list(admin: User) {
+    this.assertAdmin(admin);
+    return this.prisma.plotterProfile.findMany({
+      orderBy: [{ plotterCode: 'asc' }, { version: 'desc' }],
+      take: 20,
+    });
+  }
+
+  async get(admin: User, profileId: string) {
+    this.assertAdmin(admin);
+    const profile = await this.prisma.plotterProfile.findUnique({
+      where: { id: profileId },
+    });
+    if (profile === null) throw new NotFoundException('Profile not found');
+    return {
+      profile,
+      configuration: parsePlotterProfileConfiguration(profile.configuration),
+    };
+  }
 
   async createDraft(
     admin: User,
@@ -78,7 +141,7 @@ export class PlotterProfileService {
             orderBy: { version: 'desc' },
             select: { version: true },
           });
-          return transaction.plotterProfile.create({
+          const created = await transaction.plotterProfile.create({
             data: {
               plotterCode: input.plotterCode,
               version: (latest?.version ?? 0) + 1,
@@ -88,6 +151,20 @@ export class PlotterProfileService {
               configurationChecksum: checksum,
             },
           });
+          await transaction.adminAuditEvent.create({
+            data: {
+              actorUserId: admin.id,
+              action: 'CREATE_PLOTTER_PROFILE',
+              entityType: 'PlotterProfile',
+              entityId: created.id,
+              metadata: {
+                plotterCode: created.plotterCode,
+                version: created.version,
+                checksum,
+              },
+            },
+          });
+          return created;
         },
         { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
       );
@@ -148,13 +225,15 @@ export class PlotterProfileService {
         profile.configuration,
       );
       if (
-        plotterProfileChecksum(configuration) !==
-          profile.configurationChecksum ||
-        configuration.supportedMediaPlacements.some(
-          (placement) => !placement.isVerified,
-        )
+        plotterProfileChecksum(configuration) !== profile.configurationChecksum
       ) {
-        throw new ConflictException('Profile configuration is not verified');
+        throw new ConflictException('Plotter profile checksum mismatch');
+      }
+      const placeholder = placeholderField(configuration, new Date());
+      if (placeholder !== null) {
+        throw new ConflictException(
+          `Profile configuration is not verified: ${placeholder} still holds a template placeholder`,
+        );
       }
       const verifiedAt = new Date();
       const updated = await transaction.plotterProfile.update({
@@ -184,13 +263,24 @@ export class PlotterProfileService {
 
   async retire(admin: User, profileId: string) {
     this.assertAdmin(admin);
-    const retired = await this.prisma.plotterProfile.updateMany({
-      where: { id: profileId, status: PlotterProfileStatus.VERIFIED },
-      data: { status: PlotterProfileStatus.RETIRED },
+    await this.prisma.$transaction(async (transaction) => {
+      const retired = await transaction.plotterProfile.updateMany({
+        where: { id: profileId, status: PlotterProfileStatus.VERIFIED },
+        data: { status: PlotterProfileStatus.RETIRED },
+      });
+      if (retired.count !== 1) {
+        throw new ConflictException('Verified profile is required');
+      }
+      await transaction.adminAuditEvent.create({
+        data: {
+          actorUserId: admin.id,
+          action: 'RETIRE_PLOTTER_PROFILE',
+          entityType: 'PlotterProfile',
+          entityId: profileId,
+          metadata: {},
+        },
+      });
     });
-    if (retired.count !== 1) {
-      throw new ConflictException('Verified profile is required');
-    }
   }
 
   private assertAdmin(user: User): void {

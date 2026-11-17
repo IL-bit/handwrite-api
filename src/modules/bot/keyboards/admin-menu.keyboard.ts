@@ -26,8 +26,14 @@ export function createAdminMenu(): BotInlineKeyboard {
       ],
       [
         {
-          text: '🖨 Производство',
+          text: '🏭 Производство',
           callback_data: BOT_CALLBACKS.ADMIN_PRODUCTION,
+        },
+      ],
+      [
+        {
+          text: '🖨 Профиль плоттера',
+          callback_data: BOT_CALLBACKS.ADMIN_PLOTTER,
         },
       ],
       [{ text: '🗄 Архивы', callback_data: BOT_CALLBACKS.ADMIN_ARCHIVE }],

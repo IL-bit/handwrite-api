@@ -22,6 +22,16 @@ Backend управляет заданиями и артефактами, но н
 
 До первого реального NC нужно снять и проверить `$100..$102`, `$110..$112`, `$120..$122`, `$130..$132`, units, homing, soft limits и фактическую механику Z. Заявленные 2000/700 мм/с считаются неподтверждёнными и не используются.
 
+### Система координат «лист → станок»
+
+```text
+p_rot  = rotate(point, rotationDegrees)   // в системе листа: X вправо, Y вниз
+X_mach = originX + axisDirections.x * p_rot.x
+Y_mach = originY + axisDirections.y * p_rot.y
+```
+
+`origin` в `MediaPlacement` — координата станка верхнего левого угла листа; `workspace`, `forbiddenZones` и зоны зажимов задаются в координатах станка. Для нашего станка (ход только X+ / Y−) `axisDirections = { x: 1, y: -1, z: 1 }`, `workspace = X[0..ход X], Y[−ход Y..0]`. Подробно — `docs/operations/plotter-profile.md`.
+
 ## Безопасность и recovery
 
 - Agent credential привязан к устройству, хранится вне исходников и ротируется.

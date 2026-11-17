@@ -3,13 +3,37 @@ import {
   Logger,
   OnApplicationBootstrap,
   OnApplicationShutdown,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { EnvironmentVariables } from '../../config/app.config.js';
+import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import { CompilationApplicationService } from '../compiler/compilation-application.service.js';
+import { parsePlotterProfileConfiguration } from './plotter-profile.validation.js';
 import { ProductionApplicationService } from './production-application.service.js';
+import { ProductionCompilerService } from './production-compiler.service.js';
+import {
+  isPreconditionFailure,
+  productionErrorCode,
+  productionErrorDetail,
+} from './production-errors.js';
 
 const POLL_INTERVAL_MS = 2_000;
+
+export const PRODUCTION_OUTBOX_EVENTS = [
+  'payment.confirmed.v1',
+  'order.production-hold-released.v1',
+  'production.job-queued.v1',
+  'compilation.completed.v1',
+] as const;
+
+function readString(payload: Prisma.JsonValue, key: string): string | null {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload))
+    return null;
+  const value = payload[key];
+  return typeof value === 'string' ? value : null;
+}
 
 @Injectable()
 export class ProductionOutboxWorker
@@ -23,6 +47,8 @@ export class ProductionOutboxWorker
     private readonly prisma: PrismaService,
     private readonly production: ProductionApplicationService,
     private readonly config: ConfigService<EnvironmentVariables, true>,
+    @Optional() private readonly compilations?: CompilationApplicationService,
+    @Optional() private readonly productionCompiler?: ProductionCompilerService,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -42,9 +68,7 @@ export class ProductionOutboxWorker
     try {
       const message = await this.prisma.outboxMessage.findFirst({
         where: {
-          eventType: {
-            in: ['payment.confirmed.v1', 'order.production-hold-released.v1'],
-          },
+          eventType: { in: [...PRODUCTION_OUTBOX_EVENTS] },
           processedAt: null,
           attempts: { lt: 10 },
           availableAt: { lte: new Date() },
@@ -56,21 +80,26 @@ export class ProductionOutboxWorker
         return;
       }
       try {
-        const payload = message.payload;
-        const orderId =
-          typeof payload === 'object' &&
-          payload !== null &&
-          !Array.isArray(payload) &&
-          typeof payload.orderId === 'string'
-            ? payload.orderId
-            : null;
-        if (orderId === null) throw new Error('INVALID_PAYMENT_EVENT');
-        const order = await this.prisma.order.findUnique({
-          where: { id: orderId },
-          select: { status: true, paymentHold: true },
-        });
-        if (order?.status === 'PAID' && !order.paymentHold) {
-          await this.production.ensureInitialForPaidOrder(orderId);
+        const orderId = readString(message.payload, 'orderId');
+        if (orderId === null) throw new Error('INVALID_PRODUCTION_EVENT');
+        if (message.eventType === 'production.job-queued.v1') {
+          await this.handleJobQueued(
+            orderId,
+            readString(message.payload, 'productionJobId'),
+          );
+        } else if (message.eventType === 'compilation.completed.v1') {
+          await this.handleCompilationCompleted(
+            orderId,
+            readString(message.payload, 'compilationId'),
+          );
+        } else {
+          const order = await this.prisma.order.findUnique({
+            where: { id: orderId },
+            select: { status: true, paymentHold: true },
+          });
+          if (order?.status === 'PAID' && !order.paymentHold) {
+            await this.production.ensureInitialForPaidOrder(orderId);
+          }
         }
         await this.prisma.outboxMessage.updateMany({
           where: { id: message.id, processedAt: null },
@@ -97,6 +126,181 @@ export class ProductionOutboxWorker
     } finally {
       this.running = false;
     }
+  }
+
+  /**
+   * production.job-queued.v1 → automatic compilation + admin notification.
+   * Precondition failures are recorded on the job and reported once; only
+   * transient errors are retried by the outbox.
+   */
+  private async handleJobQueued(
+    orderId: string,
+    jobId: string | null,
+  ): Promise<void> {
+    if (jobId === null) throw new Error('INVALID_PRODUCTION_EVENT');
+    const job = await this.prisma.productionJob.findUnique({
+      where: { id: jobId },
+      select: {
+        id: true,
+        status: true,
+        compilationId: true,
+        order: { select: { publicId: true } },
+      },
+    });
+    if (job === null || job.status !== 'QUEUED' || job.compilationId !== null) {
+      return;
+    }
+    let compilationStatus: 'STARTED' | 'FAILED' | 'DISABLED' = 'DISABLED';
+    let errorCode: string | null = null;
+    let errorDetail: string | null = null;
+    if (this.compilations !== undefined) {
+      try {
+        await this.compilations.startCompilationForSystem(
+          orderId,
+          `auto-compile:${job.id}`,
+        );
+        compilationStatus = 'STARTED';
+      } catch (error) {
+        if (!isPreconditionFailure(error)) throw error;
+        compilationStatus = 'FAILED';
+        errorCode = productionErrorCode(error);
+        errorDetail = productionErrorDetail(error);
+        await this.prisma.productionJob.updateMany({
+          where: { id: job.id, status: 'QUEUED' },
+          data: { failureCode: errorCode, failureReason: errorDetail },
+        });
+      }
+    }
+    await this.notifyAdmin(
+      `production-job-queued:${job.id}`,
+      'PRODUCTION_JOB_QUEUED',
+      {
+        productionJobId: job.id,
+        orderPublicId: job.order.publicId,
+        compilation: compilationStatus,
+        errorCode,
+        errorDetail,
+      },
+    );
+  }
+
+  /**
+   * compilation.completed.v1 → "compilation ready" notification and, behind
+   * PRODUCTION_AUTO_NC_ENABLED, NC generation when exactly one VERIFIED
+   * profile supports the order media. Printing is never started here.
+   */
+  private async handleCompilationCompleted(
+    orderId: string,
+    compilationId: string | null,
+  ): Promise<void> {
+    if (compilationId === null) throw new Error('INVALID_PRODUCTION_EVENT');
+    const job = await this.prisma.productionJob.findFirst({
+      where: { orderId, status: 'QUEUED' },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        failureCode: true,
+        order: {
+          select: {
+            publicId: true,
+            mediaType: true,
+            selectedMediaType: { select: { code: true } },
+          },
+        },
+      },
+    });
+    if (job === null) return;
+    if (job.failureCode !== null) {
+      // A compilation precondition failure was advisory; it is resolved now.
+      await this.prisma.productionJob.updateMany({
+        where: { id: job.id, status: 'QUEUED' },
+        data: { failureCode: null, failureReason: null },
+      });
+    }
+    let autoNc: 'DISABLED' | 'GENERATED' | 'SKIPPED' | 'FAILED' = 'DISABLED';
+    let errorCode: string | null = null;
+    let errorDetail: string | null = null;
+    if (
+      this.config.get('PRODUCTION_AUTO_NC_ENABLED', { infer: true }) === true &&
+      this.productionCompiler !== undefined
+    ) {
+      const mediaCode =
+        job.order.selectedMediaType?.code ?? job.order.mediaType ?? null;
+      const profiles = await this.prisma.plotterProfile.findMany({
+        where: { status: 'VERIFIED' },
+        select: { id: true, configuration: true },
+      });
+      const candidates = profiles.filter((profile) => {
+        try {
+          return parsePlotterProfileConfiguration(
+            profile.configuration,
+          ).supportedMediaPlacements.some(
+            (placement) =>
+              placement.mediaTypeCode === mediaCode && placement.isVerified,
+          );
+        } catch {
+          return false;
+        }
+      });
+      const admin = await this.prisma.user.findFirst({
+        where: { role: 'ADMIN', isBlocked: false },
+        orderBy: { createdAt: 'asc' },
+      });
+      if (candidates.length !== 1 || admin === null) {
+        autoNc = 'SKIPPED';
+        errorCode =
+          admin === null
+            ? 'ADMIN_USER_REQUIRED'
+            : candidates.length === 0
+              ? 'NO_MATCHING_VERIFIED_PROFILE'
+              : 'MULTIPLE_MATCHING_PROFILES';
+      } else {
+        try {
+          await this.productionCompiler.generate(
+            admin,
+            job.id,
+            compilationId,
+            candidates[0]!.id,
+            { automatic: true },
+          );
+          autoNc = 'GENERATED';
+        } catch (error) {
+          autoNc = 'FAILED';
+          errorCode = productionErrorCode(error);
+          errorDetail = productionErrorDetail(error);
+        }
+      }
+    }
+    await this.notifyAdmin(
+      `production-compilation-ready:${compilationId}`,
+      'PRODUCTION_COMPILATION_READY',
+      {
+        productionJobId: job.id,
+        orderPublicId: job.order.publicId,
+        compilationId,
+        autoNc,
+        errorCode,
+        errorDetail,
+      },
+    );
+  }
+
+  private async notifyAdmin(
+    idempotencyKey: string,
+    type: string,
+    payload: Prisma.InputJsonObject,
+  ): Promise<void> {
+    const admin = await this.prisma.user.findFirst({
+      where: { role: 'ADMIN', isBlocked: false },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+    if (admin === null) return;
+    await this.prisma.botNotification.upsert({
+      where: { idempotencyKey },
+      create: { userId: admin.id, type, idempotencyKey, payload },
+      update: {},
+    });
   }
 
   private async reconcileOne(): Promise<void> {

@@ -4,11 +4,49 @@ import type {
   PlotterProfileConfiguration,
   RectangleMm,
 } from './production.types.js';
+import { placedRectangle, placedSize } from './workspace-placement.js';
 
 const SAFE_COMMANDS = new Set(['G0', 'G1', 'G21', 'G90']);
 
-function exactKeys(value: object, expected: string[]): boolean {
-  return Object.keys(value).sort().join('|') === [...expected].sort().join('|');
+/**
+ * Validation failure that keeps the stable machine code in `message`
+ * (`INVALID_PLOTTER_PROFILE`, `DUPLICATE_MEDIA_PLACEMENT`) and names the first
+ * offending field in `field`, e.g. `supportedMediaPlacements[0].originYmm`.
+ */
+export class PlotterProfileValidationError extends Error {
+  constructor(
+    readonly field: string,
+    code = 'INVALID_PLOTTER_PROFILE',
+  ) {
+    super(code);
+    this.name = 'PlotterProfileValidationError';
+  }
+}
+
+function fail(field: string, code?: string): never {
+  throw new PlotterProfileValidationError(field, code);
+}
+
+function ensure(condition: boolean, field: string): void {
+  if (!condition) fail(field);
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Exact key set: reports the first unknown or the first missing key. */
+function requireKeys(value: unknown, expected: string[], path: string): void {
+  if (!isObject(value)) fail(path);
+  const actual = Object.keys(value);
+  const unknown = actual.find((key) => !expected.includes(key));
+  if (unknown !== undefined) fail(join(path, unknown));
+  const missing = expected.find((key) => !actual.includes(key));
+  if (missing !== undefined) fail(join(path, missing));
+}
+
+function join(path: string, key: string): string {
+  return path.length === 0 ? key : `${path}.${key}`;
 }
 
 function finite(value: unknown): value is number {
@@ -19,33 +57,32 @@ function positive(value: unknown): value is number {
   return finite(value) && value > 0;
 }
 
-function validRectangle(
-  value: unknown,
-  includeZ = false,
-): value is RectangleMm {
-  if (typeof value !== 'object' || value === null) return false;
-  const rectangle = value as Partial<RectangleMm>;
-  return (
-    exactKeys(
-      value,
-      includeZ
-        ? ['minXmm', 'maxXmm', 'minYmm', 'maxYmm', 'minZmm', 'maxZmm']
-        : ['minXmm', 'maxXmm', 'minYmm', 'maxYmm'],
-    ) &&
-    finite(rectangle.minXmm) &&
-    finite(rectangle.maxXmm) &&
-    finite(rectangle.minYmm) &&
-    finite(rectangle.maxYmm) &&
-    rectangle.minXmm < rectangle.maxXmm &&
-    rectangle.minYmm < rectangle.maxYmm
+function requireRectangle(value: unknown, path: string, includeZ = false) {
+  requireKeys(
+    value,
+    includeZ
+      ? ['minXmm', 'maxXmm', 'minYmm', 'maxYmm', 'minZmm', 'maxZmm']
+      : ['minXmm', 'maxXmm', 'minYmm', 'maxYmm'],
+    path,
+  );
+  const rectangle = value as Record<string, unknown>;
+  for (const key of ['minXmm', 'maxXmm', 'minYmm', 'maxYmm']) {
+    ensure(finite(rectangle[key]), join(path, key));
+  }
+  ensure(
+    (rectangle.minXmm as number) < (rectangle.maxXmm as number),
+    join(path, 'maxXmm'),
+  );
+  ensure(
+    (rectangle.minYmm as number) < (rectangle.maxYmm as number),
+    join(path, 'maxYmm'),
   );
 }
 
-function validPlacement(value: unknown): value is MediaPlacement {
-  if (typeof value !== 'object' || value === null) return false;
-  const placement = value as Partial<MediaPlacement>;
-  return (
-    exactKeys(value, [
+function requirePlacement(value: unknown, path: string): void {
+  requireKeys(
+    value,
+    [
       'mediaTypeCode',
       'paperWidthMm',
       'paperHeightMm',
@@ -56,38 +93,63 @@ function validPlacement(value: unknown): value is MediaPlacement {
       'printableMarginMm',
       'clampForbiddenZones',
       'isVerified',
-    ]) &&
-    typeof placement.mediaTypeCode === 'string' &&
-    /^[A-Z0-9_]{1,64}$/.test(placement.mediaTypeCode) &&
-    positive(placement.paperWidthMm) &&
-    positive(placement.paperHeightMm) &&
-    (placement.orientation === 'PORTRAIT' ||
-      placement.orientation === 'LANDSCAPE') &&
-    finite(placement.originXmm) &&
-    finite(placement.originYmm) &&
-    [0, 90, 180, 270].includes(placement.rotationDegrees ?? -1) &&
-    finite(placement.printableMarginMm) &&
-    placement.printableMarginMm >= 0 &&
-    Array.isArray(placement.clampForbiddenZones) &&
-    placement.clampForbiddenZones.every((zone) => validRectangle(zone)) &&
-    typeof placement.isVerified === 'boolean'
+    ],
+    path,
   );
+  const placement = value as Partial<MediaPlacement>;
+  ensure(
+    typeof placement.mediaTypeCode === 'string' &&
+      /^[A-Z0-9_]{1,64}$/.test(placement.mediaTypeCode),
+    join(path, 'mediaTypeCode'),
+  );
+  ensure(positive(placement.paperWidthMm), join(path, 'paperWidthMm'));
+  ensure(positive(placement.paperHeightMm), join(path, 'paperHeightMm'));
+  ensure(
+    placement.orientation === 'PORTRAIT' ||
+      placement.orientation === 'LANDSCAPE',
+    join(path, 'orientation'),
+  );
+  ensure(finite(placement.originXmm), join(path, 'originXmm'));
+  ensure(finite(placement.originYmm), join(path, 'originYmm'));
+  ensure(
+    [0, 90, 180, 270].includes(placement.rotationDegrees ?? -1),
+    join(path, 'rotationDegrees'),
+  );
+  ensure(
+    finite(placement.printableMarginMm) && placement.printableMarginMm >= 0,
+    join(path, 'printableMarginMm'),
+  );
+  ensure(
+    Array.isArray(placement.clampForbiddenZones),
+    join(path, 'clampForbiddenZones'),
+  );
+  placement.clampForbiddenZones!.forEach((zone, index) =>
+    requireRectangle(zone, `${join(path, 'clampForbiddenZones')}[${index}]`),
+  );
+  ensure(typeof placement.isVerified === 'boolean', join(path, 'isVerified'));
 }
 
+function requireTriple(value: unknown, path: string): void {
+  requireKeys(value, ['x', 'y', 'z'], path);
+  const triple = value as Record<string, unknown>;
+  for (const key of ['x', 'y', 'z']) {
+    ensure(positive(triple[key]), join(path, key));
+  }
+}
+
+/**
+ * Parses an untrusted plotter profile. Workspace, forbidden zones and clamp
+ * zones are machine coordinates; for an X+/Y− plotter the workspace is
+ * typically `X[0..travelX]`, `Y[−travelY..0]`. Pen Z positions are machine
+ * coordinates written as-is (`axisDirections.z` only documents how the
+ * firmware interprets them).
+ */
 export function parsePlotterProfileConfiguration(
   value: unknown,
 ): PlotterProfileConfiguration {
-  if (typeof value !== 'object' || value === null) {
-    throw new Error('INVALID_PLOTTER_PROFILE');
-  }
-  const profile = value as Partial<PlotterProfileConfiguration>;
-  const workspace = profile.workspace;
-  const pen = profile.penControl;
-  const feeds = profile.feeds;
-  const limits = profile.axisLimits;
-  const gcode = profile.gcode;
-  if (
-    !exactKeys(value, [
+  requireKeys(
+    value,
+    [
       'schemaVersion',
       'units',
       'positioningMode',
@@ -106,161 +168,238 @@ export function parsePlotterProfileConfiguration(
       'calibration',
       'gcode',
       'supportedMediaPlacements',
-    ]) ||
-    profile.schemaVersion !== 1 ||
-    profile.units !== 'MM' ||
-    profile.positioningMode !== 'ABSOLUTE' ||
-    workspace === undefined ||
-    !validRectangle(workspace, true) ||
-    !finite(workspace.minZmm) ||
-    !finite(workspace.maxZmm) ||
-    workspace.minZmm >= workspace.maxZmm ||
-    profile.axisDirections === undefined ||
-    !exactKeys(profile.axisDirections, ['x', 'y', 'z']) ||
-    ![1, -1].includes(profile.axisDirections.x) ||
-    ![1, -1].includes(profile.axisDirections.y) ||
-    ![1, -1].includes(profile.axisDirections.z) ||
-    typeof profile.originDescription !== 'string' ||
-    profile.originDescription.trim().length === 0 ||
-    profile.originDescription.length > 500 ||
-    (profile.homingPolicy !== 'MANUAL' &&
-      profile.homingPolicy !== 'BEFORE_RUN') ||
-    typeof profile.softLimitsEnabled !== 'boolean' ||
-    !Array.isArray(profile.forbiddenZones) ||
-    !profile.forbiddenZones.every((zone) => validRectangle(zone)) ||
-    pen === undefined ||
-    !exactKeys(pen, [
-      'mode',
-      'upPositionMm',
-      'downPositionMm',
-      'feedMmPerMinute',
-    ]) ||
-    pen.mode !== 'Z_AXIS' ||
-    !finite(pen.upPositionMm) ||
-    !finite(pen.downPositionMm) ||
-    pen.upPositionMm < workspace.minZmm ||
-    pen.upPositionMm > workspace.maxZmm ||
-    pen.downPositionMm < workspace.minZmm ||
-    pen.downPositionMm > workspace.maxZmm ||
-    pen.upPositionMm === pen.downPositionMm ||
-    !positive(pen.feedMmPerMinute) ||
-    feeds === undefined ||
-    !exactKeys(feeds, ['rapidMmPerMinute', 'drawMmPerMinute']) ||
-    !positive(feeds.rapidMmPerMinute) ||
-    !positive(feeds.drawMmPerMinute) ||
-    limits === undefined ||
-    !exactKeys(limits, [
-      'maxXFeedMmPerMinute',
-      'maxYFeedMmPerMinute',
-      'maxZFeedMmPerMinute',
-    ]) ||
-    !positive(limits.maxXFeedMmPerMinute) ||
-    !positive(limits.maxYFeedMmPerMinute) ||
-    !positive(limits.maxZFeedMmPerMinute) ||
-    feeds.rapidMmPerMinute >
-      Math.min(limits.maxXFeedMmPerMinute, limits.maxYFeedMmPerMinute) ||
-    feeds.drawMmPerMinute >
-      Math.min(limits.maxXFeedMmPerMinute, limits.maxYFeedMmPerMinute) ||
-    pen.feedMmPerMinute > limits.maxZFeedMmPerMinute ||
-    profile.accelerationSnapshot === undefined ||
-    !exactKeys(profile.accelerationSnapshot, ['x', 'y', 'z']) ||
-    !positive(profile.accelerationSnapshot.x) ||
-    !positive(profile.accelerationSnapshot.y) ||
-    !positive(profile.accelerationSnapshot.z) ||
-    profile.stepsPerMmSnapshot === undefined ||
-    !exactKeys(profile.stepsPerMmSnapshot, ['x', 'y', 'z']) ||
-    !positive(profile.stepsPerMmSnapshot.x) ||
-    !positive(profile.stepsPerMmSnapshot.y) ||
-    !positive(profile.stepsPerMmSnapshot.z) ||
-    profile.travelLimitsSnapshot === undefined ||
-    !exactKeys(profile.travelLimitsSnapshot, ['x', 'y', 'z']) ||
-    !positive(profile.travelLimitsSnapshot.x) ||
-    !positive(profile.travelLimitsSnapshot.y) ||
-    !positive(profile.travelLimitsSnapshot.z) ||
-    workspace.maxXmm - workspace.minXmm > profile.travelLimitsSnapshot.x ||
-    workspace.maxYmm - workspace.minYmm > profile.travelLimitsSnapshot.y ||
-    workspace.maxZmm - workspace.minZmm > profile.travelLimitsSnapshot.z ||
-    profile.calibration === undefined ||
-    !exactKeys(profile.calibration, [
+    ],
+    '',
+  );
+  const profile = value as Partial<PlotterProfileConfiguration>;
+  ensure(profile.schemaVersion === 1, 'schemaVersion');
+  ensure(profile.units === 'MM', 'units');
+  ensure(profile.positioningMode === 'ABSOLUTE', 'positioningMode');
+
+  requireRectangle(profile.workspace, 'workspace', true);
+  const workspace = profile.workspace!;
+  ensure(finite(workspace.minZmm), 'workspace.minZmm');
+  ensure(finite(workspace.maxZmm), 'workspace.maxZmm');
+  ensure(workspace.minZmm < workspace.maxZmm, 'workspace.maxZmm');
+
+  requireKeys(profile.axisDirections, ['x', 'y', 'z'], 'axisDirections');
+  const axes = profile.axisDirections!;
+  for (const key of ['x', 'y', 'z'] as const) {
+    ensure([1, -1].includes(axes[key]), `axisDirections.${key}`);
+  }
+  ensure(
+    typeof profile.originDescription === 'string' &&
+      profile.originDescription.trim().length > 0 &&
+      profile.originDescription.length <= 500,
+    'originDescription',
+  );
+  ensure(
+    profile.homingPolicy === 'MANUAL' || profile.homingPolicy === 'BEFORE_RUN',
+    'homingPolicy',
+  );
+  ensure(typeof profile.softLimitsEnabled === 'boolean', 'softLimitsEnabled');
+  ensure(Array.isArray(profile.forbiddenZones), 'forbiddenZones');
+  profile.forbiddenZones!.forEach((zone, index) =>
+    requireRectangle(zone, `forbiddenZones[${index}]`),
+  );
+
+  requireKeys(
+    profile.penControl,
+    ['mode', 'upPositionMm', 'downPositionMm', 'feedMmPerMinute'],
+    'penControl',
+  );
+  const pen = profile.penControl!;
+  ensure(pen.mode === 'Z_AXIS', 'penControl.mode');
+  ensure(
+    finite(pen.upPositionMm) &&
+      pen.upPositionMm >= workspace.minZmm &&
+      pen.upPositionMm <= workspace.maxZmm,
+    'penControl.upPositionMm',
+  );
+  ensure(
+    finite(pen.downPositionMm) &&
+      pen.downPositionMm >= workspace.minZmm &&
+      pen.downPositionMm <= workspace.maxZmm &&
+      pen.downPositionMm !== pen.upPositionMm,
+    'penControl.downPositionMm',
+  );
+  ensure(positive(pen.feedMmPerMinute), 'penControl.feedMmPerMinute');
+
+  requireKeys(profile.feeds, ['rapidMmPerMinute', 'drawMmPerMinute'], 'feeds');
+  const feeds = profile.feeds!;
+  ensure(positive(feeds.rapidMmPerMinute), 'feeds.rapidMmPerMinute');
+  ensure(positive(feeds.drawMmPerMinute), 'feeds.drawMmPerMinute');
+
+  requireKeys(
+    profile.axisLimits,
+    ['maxXFeedMmPerMinute', 'maxYFeedMmPerMinute', 'maxZFeedMmPerMinute'],
+    'axisLimits',
+  );
+  const limits = profile.axisLimits!;
+  ensure(
+    positive(limits.maxXFeedMmPerMinute),
+    'axisLimits.maxXFeedMmPerMinute',
+  );
+  ensure(
+    positive(limits.maxYFeedMmPerMinute),
+    'axisLimits.maxYFeedMmPerMinute',
+  );
+  ensure(
+    positive(limits.maxZFeedMmPerMinute),
+    'axisLimits.maxZFeedMmPerMinute',
+  );
+  const maxXyFeed = Math.min(
+    limits.maxXFeedMmPerMinute,
+    limits.maxYFeedMmPerMinute,
+  );
+  ensure(feeds.rapidMmPerMinute <= maxXyFeed, 'feeds.rapidMmPerMinute');
+  ensure(feeds.drawMmPerMinute <= maxXyFeed, 'feeds.drawMmPerMinute');
+  ensure(
+    pen.feedMmPerMinute <= limits.maxZFeedMmPerMinute,
+    'penControl.feedMmPerMinute',
+  );
+
+  requireTriple(profile.accelerationSnapshot, 'accelerationSnapshot');
+  requireTriple(profile.stepsPerMmSnapshot, 'stepsPerMmSnapshot');
+  requireTriple(profile.travelLimitsSnapshot, 'travelLimitsSnapshot');
+  const travel = profile.travelLimitsSnapshot!;
+  ensure(
+    workspace.maxXmm - workspace.minXmm <= travel.x,
+    'travelLimitsSnapshot.x',
+  );
+  ensure(
+    workspace.maxYmm - workspace.minYmm <= travel.y,
+    'travelLimitsSnapshot.y',
+  );
+  ensure(
+    workspace.maxZmm - workspace.minZmm <= travel.z,
+    'travelLimitsSnapshot.z',
+  );
+
+  requireKeys(
+    profile.calibration,
+    [
       'measuredAt',
       'penTransitionSeconds',
       'toolChangeSeconds',
       'pageChangeSeconds',
       'safetyOverheadPercent',
-    ]) ||
-    !Number.isFinite(Date.parse(profile.calibration.measuredAt)) ||
-    !positive(profile.calibration.penTransitionSeconds) ||
-    !positive(profile.calibration.toolChangeSeconds) ||
-    !positive(profile.calibration.pageChangeSeconds) ||
-    !finite(profile.calibration.safetyOverheadPercent) ||
-    profile.calibration.safetyOverheadPercent < 0 ||
-    profile.calibration.safetyOverheadPercent > 100 ||
-    gcode === undefined ||
-    !exactKeys(gcode, [
+    ],
+    'calibration',
+  );
+  const calibration = profile.calibration!;
+  ensure(
+    typeof calibration.measuredAt === 'string' &&
+      Number.isFinite(Date.parse(calibration.measuredAt)),
+    'calibration.measuredAt',
+  );
+  ensure(
+    positive(calibration.penTransitionSeconds),
+    'calibration.penTransitionSeconds',
+  );
+  ensure(
+    positive(calibration.toolChangeSeconds),
+    'calibration.toolChangeSeconds',
+  );
+  ensure(
+    positive(calibration.pageChangeSeconds),
+    'calibration.pageChangeSeconds',
+  );
+  ensure(
+    finite(calibration.safetyOverheadPercent) &&
+      calibration.safetyOverheadPercent >= 0 &&
+      calibration.safetyOverheadPercent <= 100,
+    'calibration.safetyOverheadPercent',
+  );
+
+  requireKeys(
+    profile.gcode,
+    [
       'dialect',
       'decimalPlaces',
       'allowedCommands',
       'startupSequence',
       'shutdownSequence',
-    ]) ||
-    gcode.dialect !== 'GRBL_1_1' ||
-    !Number.isInteger(gcode.decimalPlaces) ||
-    gcode.decimalPlaces < 0 ||
-    gcode.decimalPlaces > 6 ||
-    !Array.isArray(gcode.allowedCommands) ||
-    gcode.allowedCommands.length === 0 ||
-    new Set(gcode.allowedCommands).size !== gcode.allowedCommands.length ||
-    gcode.allowedCommands.some((command) => !SAFE_COMMANDS.has(command)) ||
-    !gcode.allowedCommands.includes('G0') ||
-    !gcode.allowedCommands.includes('G1') ||
-    !gcode.allowedCommands.includes('G21') ||
-    !gcode.allowedCommands.includes('G90') ||
-    !Array.isArray(gcode.startupSequence) ||
-    gcode.startupSequence.join('|') !== 'G21|G90' ||
-    !Array.isArray(gcode.shutdownSequence) ||
-    gcode.shutdownSequence.length !== 0 ||
-    !Array.isArray(profile.supportedMediaPlacements) ||
-    profile.supportedMediaPlacements.length === 0 ||
-    !profile.supportedMediaPlacements.every(validPlacement)
-  ) {
-    throw new Error('INVALID_PLOTTER_PROFILE');
-  }
-  const mediaCodes = profile.supportedMediaPlacements.map(
-    (placement) => placement.mediaTypeCode,
+    ],
+    'gcode',
   );
-  if (new Set(mediaCodes).size !== mediaCodes.length) {
-    throw new Error('DUPLICATE_MEDIA_PLACEMENT');
-  }
-  const withinWorkspace = (rectangle: RectangleMm) =>
-    rectangle.minXmm >= profile.workspace!.minXmm &&
-    rectangle.maxXmm <= profile.workspace!.maxXmm &&
-    rectangle.minYmm >= profile.workspace!.minYmm &&
-    rectangle.maxYmm <= profile.workspace!.maxYmm;
-  if (!profile.forbiddenZones.every(withinWorkspace)) {
-    throw new Error('INVALID_PLOTTER_PROFILE');
-  }
-  for (const placement of profile.supportedMediaPlacements) {
-    const placedWidth =
-      placement.rotationDegrees === 90 || placement.rotationDegrees === 270
-        ? placement.paperHeightMm
-        : placement.paperWidthMm;
-    const placedHeight =
-      placement.rotationDegrees === 90 || placement.rotationDegrees === 270
-        ? placement.paperWidthMm
-        : placement.paperHeightMm;
-    if (
-      placement.printableMarginMm * 2 >= Math.min(placedWidth, placedHeight) ||
-      !withinWorkspace({
-        minXmm: placement.originXmm,
-        maxXmm: placement.originXmm + placedWidth,
-        minYmm: placement.originYmm,
-        maxYmm: placement.originYmm + placedHeight,
-      }) ||
-      !placement.clampForbiddenZones.every(withinWorkspace)
-    ) {
-      throw new Error('INVALID_PLOTTER_PROFILE');
+  const gcode = profile.gcode!;
+  ensure(gcode.dialect === 'GRBL_1_1', 'gcode.dialect');
+  ensure(
+    Number.isInteger(gcode.decimalPlaces) &&
+      gcode.decimalPlaces >= 0 &&
+      gcode.decimalPlaces <= 6,
+    'gcode.decimalPlaces',
+  );
+  ensure(
+    Array.isArray(gcode.allowedCommands) &&
+      gcode.allowedCommands.length > 0 &&
+      new Set(gcode.allowedCommands).size === gcode.allowedCommands.length &&
+      gcode.allowedCommands.every((command) => SAFE_COMMANDS.has(command)) &&
+      ['G0', 'G1', 'G21', 'G90'].every((command) =>
+        gcode.allowedCommands.includes(command as 'G0'),
+      ),
+    'gcode.allowedCommands',
+  );
+  ensure(
+    Array.isArray(gcode.startupSequence) &&
+      gcode.startupSequence.join('|') === 'G21|G90',
+    'gcode.startupSequence',
+  );
+  ensure(
+    Array.isArray(gcode.shutdownSequence) &&
+      gcode.shutdownSequence.length === 0,
+    'gcode.shutdownSequence',
+  );
+
+  ensure(
+    Array.isArray(profile.supportedMediaPlacements) &&
+      profile.supportedMediaPlacements.length > 0,
+    'supportedMediaPlacements',
+  );
+  const placements = profile.supportedMediaPlacements!;
+  placements.forEach((placement, index) =>
+    requirePlacement(placement, `supportedMediaPlacements[${index}]`),
+  );
+  const seen = new Set<string>();
+  placements.forEach((placement, index) => {
+    if (seen.has(placement.mediaTypeCode)) {
+      fail(
+        `supportedMediaPlacements[${index}].mediaTypeCode`,
+        'DUPLICATE_MEDIA_PLACEMENT',
+      );
     }
-  }
+    seen.add(placement.mediaTypeCode);
+  });
+
+  const withinWorkspace = (rectangle: RectangleMm) =>
+    rectangle.minXmm >= workspace.minXmm &&
+    rectangle.maxXmm <= workspace.maxXmm &&
+    rectangle.minYmm >= workspace.minYmm &&
+    rectangle.maxYmm <= workspace.maxYmm;
+  profile.forbiddenZones!.forEach((zone, index) =>
+    ensure(withinWorkspace(zone), `forbiddenZones[${index}]`),
+  );
+  placements.forEach((placement, index) => {
+    const path = `supportedMediaPlacements[${index}]`;
+    const { widthMm, heightMm } = placedSize(placement);
+    ensure(
+      placement.printableMarginMm * 2 < Math.min(widthMm, heightMm),
+      `${path}.printableMarginMm`,
+    );
+    // The sheet extends from origin in the direction of the machine axes:
+    // with axisDirections.y = -1 the sheet covers [originY − h, originY].
+    ensure(
+      withinWorkspace(placedRectangle(placement, axes)),
+      `${path}.originYmm`,
+    );
+    placement.clampForbiddenZones.forEach((zone, zoneIndex) =>
+      ensure(
+        withinWorkspace(zone),
+        `${path}.clampForbiddenZones[${zoneIndex}]`,
+      ),
+    );
+  });
   return profile as PlotterProfileConfiguration;
 }
 

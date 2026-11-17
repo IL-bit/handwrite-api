@@ -5,6 +5,7 @@ import type {
   PlotterProfileConfiguration,
   RectangleMm,
 } from './production.types.js';
+import { placedRectangle } from './workspace-placement.js';
 
 const TOLERANCE_MM = 0.001;
 
@@ -68,19 +69,12 @@ export class WorkspaceValidator {
     profile: PlotterProfileConfiguration,
   ): void {
     if (!placement.isVerified) throw new Error('UNVERIFIED_MEDIA_PLACEMENT');
-    const width =
-      placement.rotationDegrees === 90 || placement.rotationDegrees === 270
-        ? placement.paperHeightMm
-        : placement.paperWidthMm;
-    const height =
-      placement.rotationDegrees === 90 || placement.rotationDegrees === 270
-        ? placement.paperWidthMm
-        : placement.paperHeightMm;
+    const sheet = placedRectangle(placement, profile.axisDirections);
     const corners: Point[] = [
-      { xMm: placement.originXmm, yMm: placement.originYmm },
-      { xMm: placement.originXmm + width, yMm: placement.originYmm },
-      { xMm: placement.originXmm + width, yMm: placement.originYmm + height },
-      { xMm: placement.originXmm, yMm: placement.originYmm + height },
+      { xMm: sheet.minXmm, yMm: sheet.minYmm },
+      { xMm: sheet.maxXmm, yMm: sheet.minYmm },
+      { xMm: sheet.maxXmm, yMm: sheet.maxYmm },
+      { xMm: sheet.minXmm, yMm: sheet.maxYmm },
     ];
     if (corners.some((corner) => !inside(corner, profile.workspace))) {
       throw new Error('WORKSPACE_OUT_OF_BOUNDS');
@@ -96,20 +90,11 @@ export class WorkspaceValidator {
       ...profile.forbiddenZones,
       ...placement.clampForbiddenZones,
     ];
-    const placedWidth =
-      placement.rotationDegrees === 90 || placement.rotationDegrees === 270
-        ? placement.paperHeightMm
-        : placement.paperWidthMm;
-    const placedHeight =
-      placement.rotationDegrees === 90 || placement.rotationDegrees === 270
-        ? placement.paperWidthMm
-        : placement.paperHeightMm;
-    const printable: RectangleMm = {
-      minXmm: placement.originXmm + placement.printableMarginMm,
-      maxXmm: placement.originXmm + placedWidth - placement.printableMarginMm,
-      minYmm: placement.originYmm + placement.printableMarginMm,
-      maxYmm: placement.originYmm + placedHeight - placement.printableMarginMm,
-    };
+    const printable = placedRectangle(
+      placement,
+      profile.axisDirections,
+      placement.printableMarginMm,
+    );
     for (let index = 0; index < points.length; index += 1) {
       const point = points[index];
       if (

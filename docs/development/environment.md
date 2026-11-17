@@ -46,6 +46,7 @@
 | `COMPILER_TEMP_DIRECTORY`                |                 нет | system temp           | Root уникальных временных каталогов                               |
 | `PRODUCTION_WORKER_ENABLED`              |                 нет | `true`                | Consumer подтверждённых payment events                            |
 | `PRODUCTION_WORKER_CONCURRENCY`          |                 нет | `1`                   | Зафиксировано в 1 для одного физического плоттера                 |
+| `PRODUCTION_AUTO_NC_ENABLED`             |                 нет | `false`               | Автогенерация NC после компиляции (ровно один подходящий VERIFIED-профиль); печать всегда вручную |
 | `GCODE_MAX_LINES`                        |                 нет | `1000000`             | Максимальное число строк одного NC                                |
 | `GCODE_MAX_FILE_SIZE_BYTES`              |                 нет | `50000000`            | Максимальный размер одного NC                                     |
 | `GCODE_GENERATION_TIMEOUT_MS`            |                 нет | `120000`              | Timeout генерации/валидации набора NC                             |

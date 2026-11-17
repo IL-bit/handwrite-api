@@ -610,6 +610,20 @@ export class CompilationWorkerService
             metadata: { compilationId: compilation.id, manifestChecksum },
           },
         });
+        // Production consumes this to notify the admin (and, behind
+        // PRODUCTION_AUTO_NC_ENABLED, to generate NC automatically).
+        await transaction.outboxMessage.create({
+          data: {
+            eventType: 'compilation.completed.v1',
+            aggregateType: 'Compilation',
+            aggregateId: compilation.id,
+            idempotencyKey: `outbox:compilation:completed:${compilation.id}`,
+            payload: {
+              orderId: compilation.orderId,
+              compilationId: compilation.id,
+            },
+          },
+        });
       });
     } catch (error) {
       await Promise.all(

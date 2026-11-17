@@ -61,6 +61,7 @@ Status means repository readiness, not that a Railway value already exists: `REA
 | `COMPILER_TEMP_DIRECTORY`                  | custom temp root           |       no | Railway/runtime                     | READY    |
 | `PRODUCTION_WORKER_ENABLED`                | production queue           |       no | owner feature flag                  | READY    |
 | `PRODUCTION_WORKER_CONCURRENCY`            | production queue           |       no | fixed to `1`                        | READY    |
+| `PRODUCTION_AUTO_NC_ENABLED`               | production NC              |       no | default `false`                     | READY    |
 | `GCODE_MAX_LINES`                          | NC generation              |       no | accepted hardware/load limit        | MISSING  |
 | `GCODE_MAX_FILE_SIZE_BYTES`                | NC generation              |       no | accepted hardware/load limit        | MISSING  |
 | `GCODE_GENERATION_TIMEOUT_MS`              | NC generation              |       no | load-test result                    | MISSING  |

@@ -1,5 +1,32 @@
 import type { PlotterProfileConfiguration } from '../../src/modules/production/production.types.js';
 
+/**
+ * Profile of a plotter that only travels X+ / Y− from machine zero
+ * (workspace X[0..300], Y[−420..0]); A4 sheet top-left corner at (5, 0).
+ */
+export function createNegativeYPlotterProfile(): PlotterProfileConfiguration {
+  const profile = createTestPlotterProfile();
+  profile.workspace = {
+    minXmm: 0,
+    maxXmm: 300,
+    minYmm: -420,
+    maxYmm: 0,
+    minZmm: 0,
+    maxZmm: 10,
+  };
+  profile.axisDirections = { x: 1, y: -1, z: 1 };
+  profile.originDescription = 'Top-left bed corner; travel X+ / Y−';
+  profile.travelLimitsSnapshot = { x: 300, y: 420, z: 10 };
+  profile.supportedMediaPlacements = [
+    {
+      ...profile.supportedMediaPlacements[0]!,
+      originXmm: 5,
+      originYmm: 0,
+    },
+  ];
+  return profile;
+}
+
 export function createTestPlotterProfile(): PlotterProfileConfiguration {
   return {
     schemaVersion: 1,
