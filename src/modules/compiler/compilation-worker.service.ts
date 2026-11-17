@@ -45,8 +45,13 @@ import { PageLayoutEngine } from './layout/page-layout.engine.js';
 import { PathOptimizer } from './toolpath/path-optimizer.js';
 import { ToolpathGenerator } from './toolpath/toolpath-generator.js';
 import { SvgPreviewGenerator } from './preview/svg-preview.generator.js';
+import {
+  describeWorkerError,
+  WorkerFailureThrottle,
+} from '../../common/errors/worker-error.js';
 
 const JOB_INTERVAL_MS = 2_000;
+const STUCK_ITERATION_WARNING_MS = 10 * 60 * 1000;
 const JOB_LEASE_MS = 5 * 60 * 1000;
 const MAX_JOB_ATTEMPTS = 3;
 
@@ -136,6 +141,11 @@ export class CompilationWorkerService
 {
   private timer?: NodeJS.Timeout;
   private running = false;
+  private runningSince = 0;
+  private readonly failureThrottle = new WorkerFailureThrottle();
+  private readonly stuckThrottle = new WorkerFailureThrottle(
+    STUCK_ITERATION_WARNING_MS,
+  );
   private readonly enabled: boolean;
   private readonly timeoutMs: number;
   private readonly maxPages: number;
@@ -174,7 +184,17 @@ export class CompilationWorkerService
   }
 
   onApplicationBootstrap(): void {
-    if (!this.enabled) return;
+    if (!this.enabled) {
+      this.logger.warn(
+        { errorCode: 'COMPILER_WORKER_DISABLED' },
+        'Compiler worker is disabled (COMPILER_WORKER_ENABLED=false): compilations stay QUEUED',
+      );
+      return;
+    }
+    this.logger.info(
+      { intervalMs: JOB_INTERVAL_MS, timeoutMs: this.timeoutMs },
+      'Compiler worker started',
+    );
     this.timer = setInterval(() => void this.runSafely(), JOB_INTERVAL_MS);
     this.timer.unref();
     void this.runSafely();
@@ -185,21 +205,44 @@ export class CompilationWorkerService
   }
 
   async runOnce(): Promise<void> {
-    if (this.running) return;
+    if (this.running) {
+      this.warnIfStuck();
+      return;
+    }
     this.running = true;
+    this.runningSince = Date.now();
     try {
       await this.processOne();
+      this.failureThrottle.reset();
     } finally {
       this.running = false;
     }
   }
 
+  /** A hung iteration blocks the whole queue (one job at a time). */
+  private warnIfStuck(): void {
+    const runningForMs = Date.now() - this.runningSince;
+    if (runningForMs < STUCK_ITERATION_WARNING_MS) return;
+    if (this.stuckThrottle.shouldLog('stuck') === null) return;
+    this.logger.warn(
+      { errorCode: 'COMPILER_WORKER_STUCK', runningForMs },
+      'Compiler worker iteration is still running; the compilation queue is blocked',
+    );
+  }
+
   private async runSafely(): Promise<void> {
     try {
       await this.runOnce();
-    } catch {
+    } catch (error) {
+      const details = describeWorkerError(error);
+      const suppressed = this.failureThrottle.shouldLog(details.errorMessage);
+      if (suppressed === null) return;
       this.logger.warn(
-        { errorCode: 'COMPILER_WORKER_FAILED' },
+        {
+          errorCode: 'COMPILER_WORKER_FAILED',
+          ...details,
+          ...(suppressed > 0 ? { suppressedRepeats: suppressed } : {}),
+        },
         'Compiler worker iteration failed',
       );
     }
@@ -626,6 +669,17 @@ export class CompilationWorkerService
         });
       });
     } catch (error) {
+      this.logger.warn(
+        {
+          errorCode: 'COMPILATION_FAILED',
+          compilationId: candidate.compilationId,
+          attempt: candidate.attempts + 1,
+          failureCode:
+            error instanceof CompilationError ? error.code : undefined,
+          ...describeWorkerError(error),
+        },
+        'Compilation failed',
+      );
       await Promise.all(
         storedKeys.map((key) =>
           this.storage.delete(key).catch(() => undefined),

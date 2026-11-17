@@ -18,6 +18,10 @@ import {
   productionErrorCode,
   productionErrorDetail,
 } from './production-errors.js';
+import {
+  describeWorkerError,
+  WorkerFailureThrottle,
+} from '../../common/errors/worker-error.js';
 
 const POLL_INTERVAL_MS = 2_000;
 
@@ -42,6 +46,7 @@ export class ProductionOutboxWorker
   private readonly logger = new Logger(ProductionOutboxWorker.name);
   private timer?: NodeJS.Timeout;
   private running = false;
+  private readonly failureThrottle = new WorkerFailureThrottle();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -52,7 +57,14 @@ export class ProductionOutboxWorker
   ) {}
 
   onApplicationBootstrap(): void {
-    if (!this.config.get('PRODUCTION_WORKER_ENABLED', { infer: true })) return;
+    if (!this.config.get('PRODUCTION_WORKER_ENABLED', { infer: true })) {
+      this.logger.warn(
+        { errorCode: 'PRODUCTION_WORKER_DISABLED' },
+        'Production outbox worker is disabled (PRODUCTION_WORKER_ENABLED=false)',
+      );
+      return;
+    }
+    this.logger.log('Production outbox worker started');
     this.timer = setInterval(() => void this.runSafely(), POLL_INTERVAL_MS);
     this.timer.unref();
     void this.runSafely();
@@ -333,9 +345,16 @@ export class ProductionOutboxWorker
   private async runSafely(): Promise<void> {
     try {
       await this.runOnce();
-    } catch {
+    } catch (error) {
+      const details = describeWorkerError(error);
+      const suppressed = this.failureThrottle.shouldLog(details.errorMessage);
+      if (suppressed === null) return;
       this.logger.warn(
-        { errorCode: 'PRODUCTION_OUTBOX_FAILED' },
+        {
+          errorCode: 'PRODUCTION_OUTBOX_FAILED',
+          ...details,
+          ...(suppressed > 0 ? { suppressedRepeats: suppressed } : {}),
+        },
         'Production outbox iteration failed',
       );
     }
