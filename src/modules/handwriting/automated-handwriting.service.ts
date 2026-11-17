@@ -188,6 +188,14 @@ export class AutomatedHandwritingService
    * Published setup price (personal or CUSTOM_DEFAULT) in KGS, or null when
    * custom handwriting cannot be sold right now.
    */
+  /**
+   * The personal template and the precheck are produced by the Python
+   * engine: without it a new font cannot be started at all.
+   */
+  engineAvailable(): boolean {
+    return this.engineEnabled;
+  }
+
   async setupPrice(profileId?: string): Promise<string | null> {
     const configuration =
       await this.prisma.pricingConfigurationVersion.findFirst({
