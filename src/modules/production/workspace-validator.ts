@@ -5,9 +5,35 @@ import type {
   PlotterProfileConfiguration,
   RectangleMm,
 } from './production.types.js';
-import { placedRectangle } from './workspace-placement.js';
+import { placedRectangle, reachableRectangle } from './workspace-placement.js';
 
 const TOLERANCE_MM = 0.001;
+
+const mm = (value: number) => String(Math.round(value * 1000) / 1000);
+
+function outOfBoundsMessage(
+  point: Point | undefined,
+  profile: PlotterProfileConfiguration,
+  placement: MediaPlacement,
+): string {
+  if (
+    point === undefined ||
+    !Number.isFinite(point.xMm) ||
+    !Number.isFinite(point.yMm)
+  ) {
+    return 'WORKSPACE_OUT_OF_BOUNDS';
+  }
+  const area = reachableRectangle(
+    placement,
+    profile.workspace,
+    profile.axisDirections,
+  );
+  const reach =
+    area === null
+      ? 'no reachable area'
+      : `reachable X[${mm(area.minXmm)}..${mm(area.maxXmm)}] Y[${mm(area.minYmm)}..${mm(area.maxYmm)}]`;
+  return `WORKSPACE_OUT_OF_BOUNDS: point X${mm(point.xMm)} Y${mm(point.yMm)} is outside the ${reach} (machine mm)`;
+}
 
 function inside(point: Point, rectangle: RectangleMm): boolean {
   return (
@@ -69,14 +95,15 @@ export class WorkspaceValidator {
     profile: PlotterProfileConfiguration,
   ): void {
     if (!placement.isVerified) throw new Error('UNVERIFIED_MEDIA_PLACEMENT');
-    const sheet = placedRectangle(placement, profile.axisDirections);
-    const corners: Point[] = [
-      { xMm: sheet.minXmm, yMm: sheet.minYmm },
-      { xMm: sheet.maxXmm, yMm: sheet.minYmm },
-      { xMm: sheet.maxXmm, yMm: sheet.maxYmm },
-      { xMm: sheet.minXmm, yMm: sheet.maxYmm },
-    ];
-    if (corners.some((corner) => !inside(corner, profile.workspace))) {
+    // The sheet may hang over the workspace edge; only the overlap is drawable
+    // and validatePath() rejects any pen point outside it.
+    if (
+      reachableRectangle(
+        placement,
+        profile.workspace,
+        profile.axisDirections,
+      ) === null
+    ) {
       throw new Error('WORKSPACE_OUT_OF_BOUNDS');
     }
   }
@@ -104,7 +131,7 @@ export class WorkspaceValidator {
         !inside(point, profile.workspace) ||
         !inside(point, printable)
       ) {
-        throw new Error('WORKSPACE_OUT_OF_BOUNDS');
+        throw new Error(outOfBoundsMessage(point, profile, placement));
       }
       if (forbidden.some((zone) => inside(point, zone))) {
         throw new Error('FORBIDDEN_ZONE_INTERSECTION');
