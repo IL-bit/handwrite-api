@@ -4,6 +4,7 @@
 
 - Runtime: Node.js `24.15.0` from `.nvmrc`; one replica only while in-process workers and in-memory rate limits are used.
 - Build Command: `npm run build:railway`.
+- Handwriting engine: `railpack.json` adds Python (mise), and `build:railway` runs `scripts/install-handwriting-engine.mjs`, which creates `handwriting-engine/.venv`, installs `handwriting-engine/requirements.txt` and runs `worker.py health`. The backend uses that venv automatically while `HANDWRITING_PYTHON_PATH` is empty. With `HANDWRITING_ENGINE_ENABLED=false` the install is skipped and custom handwriting is unavailable in the bot. The template font (Inter, SIL OFL) is bundled in `handwriting-engine/fonts`.
 - Pre-Deploy Command: `npm run db:deploy` (`prisma migrate deploy` → catalog release → catalog verify).
 - Pre-deploy timeout: `300` seconds initially; adjust only from measured staging data.
 - Start: `npm run start:prod`.

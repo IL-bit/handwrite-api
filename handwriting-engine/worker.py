@@ -59,6 +59,9 @@ def _font_path() -> Path:
     configured = os.getenv("HANDWRITING_TEMPLATE_FONT_PATH")
     candidates = [
         Path(configured) if configured else None,
+        # Bundled with the engine (SIL OFL), so the template never depends on
+        # the fonts of the host image.
+        Path(__file__).resolve().parent / "fonts" / "Inter-Regular.ttf",
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
         Path("C:/Windows/Fonts/arial.ttf"),
     ]
@@ -580,6 +583,7 @@ def main() -> int:
     try:
         if arguments.command == "health":
             _dependencies()
+            _font_path()
             result = {"status": "OK", "templateVersion": TEMPLATE_VERSION, "characterCount": len(all_characters())}
         elif arguments.command == "generate-template":
             result = generate_template(arguments.reference, arguments.output)
