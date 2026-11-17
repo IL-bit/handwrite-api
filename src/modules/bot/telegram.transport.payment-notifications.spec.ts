@@ -1,6 +1,9 @@
 import { jest } from '@jest/globals';
 import { BOT_MESSAGES } from './bot.constants.js';
-import { TelegramTransport } from './telegram.transport.js';
+import {
+  paymentConfirmedText,
+  TelegramTransport,
+} from './telegram.transport.js';
 
 function transportWith(prisma: Record<string, unknown>) {
   const values: Record<string, unknown> = {
@@ -105,5 +108,40 @@ describe('payment notifications', () => {
     expect(text).toContain('Действует до: сегодня 14:00');
     expect(JSON.stringify(options)).toContain('✅ Оставить 89.50');
     expect(JSON.stringify(options)).toContain('admin:paycfg:rate:keep');
+  });
+});
+
+describe('payment confirmed text', () => {
+  const order = {
+    status: 'PAID',
+    paymentHold: false,
+    productionHoldReason: null,
+  };
+
+  it('does not promise production while the order is partly unpaid', () => {
+    const text = paymentConfirmedText({
+      ...order,
+      status: 'AWAITING_PAYMENT',
+      paymentHold: true,
+    });
+
+    expect(text).toContain('после полной оплаты');
+    expect(text).not.toContain('готовится к производству');
+  });
+
+  it('keeps the handwriting wait message', () => {
+    expect(
+      paymentConfirmedText({
+        ...order,
+        status: 'WAITING_FOR_HANDWRITING',
+        productionHoldReason: 'HANDWRITING_NOT_READY',
+      }),
+    ).toContain('ожидает проверки вашего шрифта');
+  });
+
+  it('confirms a fully paid order without claiming it is already queued', () => {
+    expect(paymentConfirmedText(order)).toBe(
+      '✅ Оплата подтверждена. Заказ принят и готовится к производству.',
+    );
   });
 });

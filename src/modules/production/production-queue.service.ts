@@ -1,5 +1,8 @@
 import { Injectable } from '@nestjs/common';
-import { ProductionJobStatus } from '../../generated/prisma/enums.js';
+import {
+  OrderStatus,
+  ProductionJobStatus,
+} from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { QueueCandidate } from './production.types.js';
 
@@ -105,5 +108,73 @@ export class ProductionQueueService {
                 ? 'AT_RISK'
                 : 'SCHEDULED',
       }));
+  }
+
+  /**
+   * Jobs that left the queue because NC generation or printing failed and
+   * were not superseded by a later job of the same order (retry/reprint).
+   * The queue itself never shows FAILED, so without this list such orders
+   * silently disappear from the admin's «Производство» screen.
+   */
+  async listAttention(limit = 20) {
+    const failed = await this.prisma.productionJob.findMany({
+      where: {
+        status: ProductionJobStatus.FAILED,
+        order: {
+          status: { notIn: [OrderStatus.CANCELLED, OrderStatus.COMPLETED] },
+        },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: limit * 2,
+      include: {
+        order: {
+          select: {
+            publicId: true,
+            productionJobs: {
+              select: { id: true, status: true, createdAt: true },
+            },
+          },
+        },
+      },
+    });
+    return failed
+      .filter(
+        (job) =>
+          !job.order.productionJobs.some(
+            (other) =>
+              other.id !== job.id &&
+              other.createdAt > job.createdAt &&
+              other.status !== ProductionJobStatus.FAILED &&
+              other.status !== ProductionJobStatus.CANCELLED,
+          ),
+      )
+      .slice(0, limit)
+      .map(({ order, ...job }) => ({ ...job, orderPublicId: order.publicId }));
+  }
+
+  /**
+   * Fully paid orders that have no initial production job yet: either the
+   * production worker has not picked them up (or keeps failing on them),
+   * or they wait for the customer's handwriting to be verified.
+   */
+  async listPaidWithoutJob(limit = 20) {
+    return this.prisma.order.findMany({
+      where: {
+        status: {
+          in: [OrderStatus.PAID, OrderStatus.WAITING_FOR_HANDWRITING],
+        },
+        productionJobs: { none: { kind: 'INITIAL' } },
+      },
+      orderBy: { updatedAt: 'asc' },
+      take: limit,
+      select: {
+        id: true,
+        publicId: true,
+        status: true,
+        paymentHold: true,
+        productionHoldReason: true,
+        updatedAt: true,
+      },
+    });
   }
 }

@@ -48,3 +48,58 @@ export function productionErrorDetail(error: unknown): string | null {
 export function isPreconditionFailure(error: unknown): boolean {
   return error instanceof HttpException && error.getStatus() < 500;
 }
+
+const FAILURE_HINTS: ReadonlyArray<readonly [RegExp, string]> = [
+  [
+    /^WORKSPACE_OUT_OF_BOUNDS/u,
+    'Текст выходит за рабочее поле плоттера — проверьте workspace и размещение листа в профиле.',
+  ],
+  [
+    /^FORBIDDEN_ZONE_INTERSECTION/u,
+    'Текст попадает в запрещённую зону (зажимы) — проверьте поля документа и forbiddenZones профиля.',
+  ],
+  [
+    /^(UNSUPPORTED_MEDIA_PLACEMENT|UNVERIFIED_MEDIA_PLACEMENT)/u,
+    'В профиле плоттера нет проверенного размещения для носителя заказа.',
+  ],
+  [
+    /^MEDIA_PLACEMENT_DOES_NOT_MATCH_PAGE_SIZE/u,
+    'Размер страницы заказа не совпадает с размером листа в профиле плоттера.',
+  ],
+  [
+    /^(VERIFIED_PLOTTER_PROFILE_IS_REQUIRED|NO_MATCHING_VERIFIED_PROFILE)/u,
+    'Нет проверенного профиля плоттера для этого носителя.',
+  ],
+  [
+    /^MULTIPLE_MATCHING_PROFILES/u,
+    'Подходит несколько профилей — создайте NC вручную, выбрав профиль.',
+  ],
+  [
+    /^PLOTTER_PROFILE_CHECKSUM_MISMATCH/u,
+    'Профиль плоттера изменился — создайте NC заново.',
+  ],
+  [
+    /^(TOOL_MAPPING_IS_REQUIRED|TOOL_METADATA_IS_INCOMPLETE|INVALID_TOOL_CODE)/u,
+    'Не настроены инструменты (ручки) для слоёв документа — проверьте каталог инструментов.',
+  ],
+  [
+    /^HANDWRITING_NOT_READY/u,
+    'Почерк заказа ещё не проверен — производство начнётся после активации шрифта.',
+  ],
+  [
+    /^(COMPLETED_COMPILATION_IS_REQUIRED|COMPILATION_HAS_NO_PRINTABLE_LAYERS)/u,
+    'Нет готовой компиляции документа — запустите компиляцию заново.',
+  ],
+  [
+    /^(GCODE_|INVALID_GCODE|FINAL_PEN_NOT_UP|INVALID_TOOLPATH)/u,
+    'Сгенерированный G-code не прошёл проверку — нужна помощь разработчика.',
+  ],
+];
+
+/** Short Russian explanation of a production failure code for the admin. */
+export function describeProductionFailure(
+  code: string | null | undefined,
+): string | null {
+  if (code === null || code === undefined) return null;
+  return FAILURE_HINTS.find(([pattern]) => pattern.test(code))?.[1] ?? null;
+}

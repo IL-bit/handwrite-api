@@ -12,6 +12,8 @@ function harness(options: {
   attempts?: number;
   autoNc?: boolean;
   profiles?: Array<{ id: string; configuration: unknown }>;
+  admins?: Array<{ id: string }>;
+  generateError?: Error;
 }) {
   const outboxUpdate: AnyMock = jest.fn(async () => ({ count: 1 }));
   const jobUpdate: AnyMock = jest.fn(async () => ({ count: 1 }));
@@ -48,13 +50,19 @@ function harness(options: {
     plotterProfile: {
       findMany: jest.fn(async () => options.profiles ?? []),
     },
-    user: { findFirst: jest.fn(async () => admin) },
+    user: {
+      findFirst: jest.fn(async () => admin),
+      findMany: jest.fn(async () => options.admins ?? [{ id: admin.id }]),
+    },
     botNotification: { upsert: notificationUpsert },
   };
   const startCompilationForSystem: AnyMock = jest.fn(async () => ({
     id: 'compilation-id',
   }));
-  const generate: AnyMock = jest.fn(async () => ({}));
+  const generate: AnyMock = jest.fn(async () => {
+    if (options.generateError !== undefined) throw options.generateError;
+    return {};
+  });
   const worker = new ProductionOutboxWorker(
     prisma as never,
     { ensureInitialForPaidOrder: jest.fn() } as never,
@@ -232,6 +240,41 @@ describe('ProductionOutboxWorker automation', () => {
     expect(notificationPayload(h.notificationUpsert)).toMatchObject({
       autoNc: 'SKIPPED',
       errorCode: 'NO_MATCHING_VERIFIED_PROFILE',
+    });
+  });
+
+  it('records an automatic NC failure on the job and tells every admin', async () => {
+    const h = harness({
+      eventType: 'compilation.completed.v1',
+      payload: { orderId: 'order-id', compilationId: 'compilation-id' },
+      autoNc: true,
+      profiles: [
+        { id: 'profile-id', configuration: createNegativeYPlotterProfile() },
+      ],
+      admins: [{ id: 'admin-a' }, { id: 'admin-b' }],
+      generateError: new ConflictException(
+        'Unsupported media placement: profile HW v1 does not support media A4',
+      ),
+    });
+
+    await h.worker.runOnce();
+
+    expect(h.jobUpdate).toHaveBeenCalledWith({
+      where: { id: 'job-id', status: 'QUEUED' },
+      data: {
+        failureCode: 'UNSUPPORTED_MEDIA_PLACEMENT',
+        failureReason:
+          'Unsupported media placement: profile HW v1 does not support media A4',
+      },
+    });
+    expect(h.notificationUpsert).toHaveBeenCalledTimes(2);
+    const recipients = h.notificationUpsert.mock.calls.map(
+      (call) => (call[0] as { create: { userId: string } }).create.userId,
+    );
+    expect(recipients).toEqual(['admin-a', 'admin-b']);
+    expect(notificationPayload(h.notificationUpsert)).toMatchObject({
+      autoNc: 'FAILED',
+      errorCode: 'UNSUPPORTED_MEDIA_PLACEMENT',
     });
   });
 });

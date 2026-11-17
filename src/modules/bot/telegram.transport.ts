@@ -143,6 +143,28 @@ function getSafeUpdateMetadata(update: unknown): {
   return { updateId, updateType };
 }
 
+/**
+ * Customer text for a confirmed payment. It must not promise production
+ * while the order is still partly unpaid: the payment notification is sent
+ * independently of the production job, which is created asynchronously.
+ */
+export function paymentConfirmedText(order: {
+  status: string;
+  paymentHold: boolean;
+  productionHoldReason: string | null;
+}): string {
+  if (order.status === 'AWAITING_PAYMENT' || order.paymentHold) {
+    return '✅ Платёж подтверждён. Заказ будет передан в производство после полной оплаты.';
+  }
+  if (
+    order.status === 'WAITING_FOR_HANDWRITING' ||
+    order.productionHoldReason === 'HANDWRITING_NOT_READY'
+  ) {
+    return '✅ Оплата подтверждена. Заказ сохранён и ожидает проверки вашего шрифта; производство пока не начнётся.';
+  }
+  return '✅ Оплата подтверждена. Заказ принят и готовится к производству.';
+}
+
 @Injectable()
 export class TelegramTransport
   implements OnApplicationBootstrap, OnApplicationShutdown
@@ -1364,10 +1386,7 @@ export class TelegramTransport
         await this.bot.telegram.sendMessage(
           attempt.invoice.order.user.telegramId.toString(),
           confirmed
-            ? attempt.invoice.order.productionHoldReason ===
-              'HANDWRITING_NOT_READY'
-              ? '✅ Оплата подтверждена. Заказ сохранён и ожидает проверки вашего шрифта; производство пока не начнётся.'
-              : '✅ Оплата подтверждена. Заказ передан в подготовку производства.'
+            ? paymentConfirmedText(attempt.invoice.order)
             : `❌ Оплата отклонена.${attempt.rejectionMessage === null ? '' : ` ${attempt.rejectionMessage}`}`,
           {
             reply_markup: {
