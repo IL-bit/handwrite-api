@@ -70,6 +70,42 @@ export class CompilationApplicationService {
 
   async startCompilation(admin: User, orderId: string, idempotencyKey: string) {
     this.assertAdmin(admin);
+    return this.start(
+      { userId: admin.id, automatic: false },
+      orderId,
+      idempotencyKey,
+    );
+  }
+
+  /**
+   * Automatic compilation after payment (production.job-queued.v1). There is
+   * no interactive actor: the compilation is attributed to the active
+   * administrator as requester, and the order event is recorded as SYSTEM.
+   */
+  async startCompilationForSystem(orderId: string, idempotencyKey: string) {
+    const admin = await this.prisma.user.findFirst({
+      where: { role: UserRole.ADMIN, isBlocked: false },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+    if (admin === null) {
+      throw new ConflictException({
+        code: 'ADMIN_USER_REQUIRED',
+        message: 'An active administrator is required for compilation',
+      });
+    }
+    return this.start(
+      { userId: admin.id, automatic: true },
+      orderId,
+      idempotencyKey,
+    );
+  }
+
+  private async start(
+    actor: { userId: string; automatic: boolean },
+    orderId: string,
+    idempotencyKey: string,
+  ) {
     if (idempotencyKey.length === 0 || idempotencyKey.length > 191) {
       throw new ConflictException('Invalid idempotency key');
     }
@@ -268,7 +304,7 @@ export class CompilationApplicationService {
               handwritingProfileId: order.handwritingProfileId,
               handwritingAssetId: handwritingFont.id,
               compilerConfigurationId: configurationRecord.id,
-              requestedByUserId: admin.id,
+              requestedByUserId: actor.userId,
               inputSnapshot: input as unknown as Prisma.InputJsonValue,
               inputChecksum: semanticInputChecksum(input),
               compilerVersion: COMPILER_VERSION,
@@ -283,19 +319,21 @@ export class CompilationApplicationService {
             data: {
               orderId,
               type: 'COMPILATION_QUEUED',
-              actorKind: 'ADMIN',
-              actorUserId: admin.id,
+              actorKind: actor.automatic ? 'SYSTEM' : 'ADMIN',
+              actorUserId: actor.automatic ? null : actor.userId,
               idempotencyKey: `compilation:${compilationId}:queued`,
               metadata: { compilationId },
             },
           });
           await transaction.adminAuditEvent.create({
             data: {
-              actorUserId: admin.id,
-              action: 'START_COMPILATION',
+              actorUserId: actor.userId,
+              action: actor.automatic
+                ? 'START_COMPILATION_AUTOMATIC'
+                : 'START_COMPILATION',
               entityType: 'Compilation',
               entityId: compilationId,
-              metadata: { orderId },
+              metadata: { orderId, automatic: actor.automatic },
             },
           });
           return compilation;

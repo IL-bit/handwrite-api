@@ -312,13 +312,20 @@ MediaPlacement
 - isVerified
 ```
 
-Преобразование:
+Преобразование (единственная реализация — `workspace-placement.ts`, `placePoint` / `placedRectangle`):
 
 ```text
-page coordinates (X right, Y down)
--> rotation/translation
--> machine coordinates
+p_rot  = rotate(point, rotationDegrees)   // в системе листа: X вправо, Y вниз
+X_mach = originX + axisDirections.x * p_rot.x
+Y_mach = originY + axisDirections.y * p_rot.y
 ```
+
+- `origin` — координата станка **верхнего левого угла листа** (как оператор его кладёт).
+- `axisDirections` — в какую сторону растут оси станка относительно листа. Для станка, который ездит только по X+ и Y− от нуля, `axisDirections = { x: 1, y: -1, z: 1 }`: верх листа лежит на `originY`, низ — на `originY − height`. Зеркала нет: «вниз по листу» = движение станка в Y−.
+- Прямоугольник листа и печатной области на станке = `[min(origin, origin + dir·size), max(origin, origin + dir·size)]` по каждой оси; так же проверяются границы workspace в `WorkspaceValidator` и в `parsePlotterProfileConfiguration`.
+- `axisDirections.z` на геометрию не влияет: `penControl.upPositionMm/downPositionMm` пишутся в координатах станка как есть.
+- G-code остаётся `G21 G90` с абсолютными координатами; отрицательные Y — норма. Смена геометрии подняла `GCODE_GENERATOR_VERSION` до `grbl-lines-v2`; при `axisDirections = { x: 1, y: 1 }` вывод совпадает с v1.
+- Manifest содержит `axisConvention` (`axisDirections`, `origin: SHEET_TOP_LEFT`, текст «Оси: X+ / Y−, ноль — верхний левый угол листа»).
 
 Требования:
 

@@ -10,7 +10,8 @@ const JOB_TRANSITIONS: Record<ProductionJobStatus, ProductionJobStatus[]> = {
   READY_TO_PRINT: ['PRINTING', 'FAILED', 'CANCELLED'],
   PRINTING: ['FINISHED', 'FAILED'],
   FINISHED: [],
-  FAILED: [],
+  // Only a generation failure (no run started) may return to the queue.
+  FAILED: ['QUEUED'],
   CANCELLED: [],
 };
 

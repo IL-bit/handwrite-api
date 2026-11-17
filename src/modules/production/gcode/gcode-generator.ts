@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { ToolpathCommand } from '../../compiler/compilation.types.js';
 import type { PlotterProfileConfiguration } from '../production.types.js';
 
-export const GCODE_GENERATOR_VERSION = 'grbl-lines-v1';
+export const GCODE_GENERATOR_VERSION = 'grbl-lines-v2';
 
 function formatNumber(value: number, decimalPlaces: number): string {
   if (!Number.isFinite(value)) throw new Error('INVALID_GCODE_NUMBER');

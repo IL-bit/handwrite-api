@@ -19,6 +19,7 @@ export const BOT_CALLBACKS = {
   ADMIN_ORDERS: 'admin:orders',
   ADMIN_COMPILER: 'admin:compiler',
   ADMIN_PRODUCTION: 'admin:production',
+  ADMIN_PLOTTER: 'admin:plotter',
   ADMIN_ARCHIVE: 'admin:archive',
   ADMIN_DELIVERY: 'admin:delivery',
   ADMIN_SUPPORT: 'admin:support',

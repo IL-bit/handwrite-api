@@ -66,6 +66,21 @@ import { ProductionApplicationService } from '../production/production-applicati
 import { ProductionCompilerService } from '../production/production-compiler.service.js';
 import { ProductionRunService } from '../production/production-run.service.js';
 import type { OperatorChecklist } from '../production/production.types.js';
+import {
+  COMPLETE_HARDWARE_CHECKLIST,
+  HARDWARE_VERIFICATION_ITEMS,
+  PlotterProfileService,
+} from '../production/plotter-profile.service.js';
+import {
+  PlotterProfileValidationError,
+  parsePlotterProfileConfiguration,
+} from '../production/plotter-profile.validation.js';
+import type { PlotterProfileConfiguration } from '../production/production.types.js';
+import { describeAxisConvention } from '../production/workspace-placement.js';
+import {
+  productionErrorCode,
+  productionErrorDetail,
+} from '../production/production-errors.js';
 import { ArchiveApplicationService } from '../archive/archive-application.service.js';
 import { DeliveryApplicationService } from '../delivery/delivery-application.service.js';
 import { PricingApplicationService } from '../pricing/pricing-application.service.js';
@@ -167,6 +182,8 @@ type IncomingBotAction =
       fileName: string;
       mimeType: string;
       fileSize: number;
+      /** Message caption, e.g. `/plotter_profile` for a profile upload. */
+      caption?: string;
     }
   | { kind: 'photo'; fileId: string; fileSize: number }
   | { kind: 'callback'; data: string };
@@ -527,6 +544,7 @@ function parseUpdate(update: unknown): ParsedBotUpdate {
         fileName: document.file_name ?? '',
         mimeType: document.mime_type ?? '',
         fileSize: readSafeInteger(document.file_size, 'document size'),
+        caption: readOptionalString(message.caption) ?? '',
       };
     } else if (Array.isArray(message.photo) && message.photo.length > 0) {
       // Telegram sends several sizes; the last one is the largest.
@@ -678,6 +696,7 @@ export class BotService {
     private readonly paymentConfigs?: PaymentMethodConfigService,
     @Optional()
     private readonly exchangeRates?: ManualExchangeRateService,
+    @Optional() private readonly plotterProfiles?: PlotterProfileService,
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
@@ -936,6 +955,9 @@ export class BotService {
         return this.abortProductionRun(update, user);
       case '/production_download':
         return this.downloadProductionArtifact(update, user);
+      case '/plotter_profiles':
+      case '/plotter_profile':
+        return this.showPlotterProfiles(update, user);
       case '/production_reprint':
         return this.createProductionReprint(update, user);
       case '/archive_list':
@@ -1122,6 +1144,42 @@ export class BotService {
     const productionCard = /^p:v:([a-z0-9-]{1,40})$/u.exec(callback);
     if (productionCard !== null) {
       return this.showProductionJob(update, user, productionCard[1] ?? '');
+    }
+    const eventProductionJob = /^event:pjob:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (eventProductionJob !== null) {
+      const response = await this.showProductionJob(
+        update,
+        user,
+        eventProductionJob[1] ?? '',
+      );
+      return { ...response, presentation: 'new-screen' };
+    }
+    const productionDownload = /^p:d:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (productionDownload !== null) {
+      return this.sendProductionArtifact(
+        update,
+        user,
+        productionDownload[1] ?? '',
+      );
+    }
+    const productionRetry = /^p:r:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (productionRetry !== null) {
+      return this.retryProductionGenerationFromUi(
+        update,
+        user,
+        productionRetry[1] ?? '',
+      );
+    }
+    const plotterProfileAction = /^pp:(v|k|kc|r|rc):([a-z0-9-]{1,40})$/u.exec(
+      callback,
+    );
+    if (plotterProfileAction !== null) {
+      return this.handlePlotterProfileAction(
+        update,
+        user,
+        plotterProfileAction[1] as 'v' | 'k' | 'kc' | 'r' | 'rc',
+        plotterProfileAction[2] ?? '',
+      );
     }
     const productionCompile = /^p:c:([a-z0-9-]{1,40})$/u.exec(callback);
     if (productionCompile !== null) {
@@ -1717,6 +1775,11 @@ export class BotService {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
         return this.showProductionQueue(update, user);
+      case BOT_CALLBACKS.ADMIN_PLOTTER:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.showPlotterProfiles(update, user);
       case BOT_CALLBACKS.ADMIN_ARCHIVE:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
@@ -1801,6 +1864,8 @@ export class BotService {
       callback.startsWith('order:deadline:') ||
       callback.startsWith('order:pay:') ||
       callback.startsWith('p:') ||
+      callback.startsWith('pp:kc:') ||
+      callback.startsWith('pp:rc:') ||
       callback.startsWith('handwriting:confirm:') ||
       callback.startsWith('handwriting:disable:confirm:') ||
       callback.startsWith('admin:pay:confirm:') ||
@@ -7295,6 +7360,7 @@ export class BotService {
     update: ParsedBotUpdate,
     user: User,
     jobId: string,
+    notice?: string,
   ): Promise<BotResponse> {
     if (!(await this.adminGuard.canActivate(user.telegramId))) {
       return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
@@ -7302,16 +7368,32 @@ export class BotService {
     const job = await this.prisma.productionJob.findUnique({
       where: { id: jobId },
       include: {
-        order: { select: { publicId: true } },
+        order: {
+          select: {
+            publicId: true,
+            mediaType: true,
+            selectedMediaType: { select: { code: true } },
+          },
+        },
+        artifacts: {
+          orderBy: [
+            { kind: 'asc' },
+            { pageNumber: 'asc' },
+            { storageKey: 'asc' },
+          ],
+        },
         runs: {
           orderBy: { attemptNumber: 'desc' },
           take: 1,
           include: { operations: { orderBy: { sequenceNumber: 'asc' } } },
         },
+        _count: { select: { runs: true } },
       },
     });
     if (job === null) throw new NotFoundException('Production job not found');
-    const [compilation, profiles] = await Promise.all([
+    const mediaCode =
+      job.order.selectedMediaType?.code ?? job.order.mediaType ?? '—';
+    const [compilation, profileRecords] = await Promise.all([
       this.prisma.compilation.findFirst({
         where: { orderId: job.orderId },
         orderBy: { createdAt: 'desc' },
@@ -7322,8 +7404,56 @@ export class BotService {
         take: 8,
       }),
     ]);
+    const profiles = profileRecords.map((profile) => {
+      let configuration: PlotterProfileConfiguration | null = null;
+      try {
+        configuration = parsePlotterProfileConfiguration(profile.configuration);
+      } catch {
+        configuration = null;
+      }
+      return {
+        profile,
+        configuration,
+        supportsMedia:
+          configuration?.supportedMediaPlacements.some(
+            (placement) =>
+              placement.mediaTypeCode === mediaCode && placement.isVerified,
+          ) ?? false,
+      };
+    });
+    const ncArtifacts = job.artifacts.filter(
+      (artifact) => artifact.kind === 'NC',
+    );
+    const manifest = job.artifacts.find(
+      (artifact) => artifact.kind === 'MANIFEST',
+    );
+    const tools =
+      ncArtifacts.length === 0
+        ? []
+        : await this.prisma.tool.findMany({
+            where: {
+              id: {
+                in: [
+                  ...new Set(
+                    ncArtifacts.flatMap((artifact) =>
+                      artifact.toolId === null ? [] : [artifact.toolId],
+                    ),
+                  ),
+                ],
+              },
+            },
+            select: { id: true, code: true },
+          });
+    const toolCodes = new Map(tools.map((tool) => [tool.id, tool.code]));
+
     const rows: BotInlineKeyboard['inline_keyboard'] = [];
+    const diagnostics: string[] = [];
     if (compilation === null || compilation.status !== 'COMPLETED') {
+      if (job.failureCode !== null && job.status === 'QUEUED') {
+        diagnostics.push(
+          `⛔ Автокомпиляция не запущена: <code>${escapeHtml(job.failureCode)}</code>${job.failureReason === null ? '' : `\n${escapeHtml(job.failureReason)}`}`,
+        );
+      }
       rows.push([
         {
           text: compilation === null ? 'Скомпилировать' : 'Обновить компиляцию',
@@ -7331,18 +7461,64 @@ export class BotService {
         },
       ]);
     } else if (
-      job.status === 'QUEUED' ||
-      job.status === 'COMPILING' ||
-      job.status === 'READY_TO_PRINT'
+      ncArtifacts.length === 0 &&
+      (job.status === 'QUEUED' || job.status === 'COMPILING')
     ) {
-      rows.push(
-        ...profiles.map((profile) => [
+      if (profiles.length === 0) {
+        diagnostics.push(
+          '⛔ Нет проверенного профиля плоттера — NC создать нельзя',
+        );
+        rows.push([
           {
-            text: `Создать/обновить NC · ${profile.plotterCode} v${profile.version}`,
+            text: '🖨 Профиль плоттера',
+            callback_data: BOT_CALLBACKS.ADMIN_PLOTTER,
+          },
+        ]);
+      }
+      for (const { profile, supportsMedia } of profiles) {
+        if (!supportsMedia) {
+          diagnostics.push(
+            `⛔ Профиль <code>${escapeHtml(profile.plotterCode)} v${profile.version}</code> не поддерживает носитель <code>${escapeHtml(mediaCode)}</code>`,
+          );
+          continue;
+        }
+        rows.push([
+          {
+            text: `Создать NC · ${profile.plotterCode} v${profile.version}`,
             callback_data: `p:n:${job.id}:${profile.id}`,
           },
-        ]),
+        ]);
+      }
+    }
+    if (job.status === 'FAILED') {
+      diagnostics.push(
+        `❌ Ошибка: <code>${escapeHtml(job.failureCode ?? 'UNKNOWN')}</code>${job.failureReason === null ? '' : `\n${escapeHtml(job.failureReason)}`}`,
       );
+      if (job._count.runs === 0 && job.artifacts.length === 0) {
+        rows.push([
+          {
+            text: '🔁 Повторить генерацию',
+            callback_data: `p:r:${job.id}`,
+          },
+        ]);
+      }
+    }
+    for (const artifact of ncArtifacts.slice(0, 40)) {
+      const tool =
+        artifact.toolId === null
+          ? 'tool'
+          : (toolCodes.get(artifact.toolId) ?? 'tool').toLowerCase();
+      rows.push([
+        {
+          text: `⬇️ Страница ${artifact.pageNumber ?? '—'} · ${tool}.nc`,
+          callback_data: `p:d:${artifact.id}`,
+        },
+      ]);
+    }
+    if (manifest !== undefined) {
+      rows.push([
+        { text: '⬇️ manifest.json', callback_data: `p:d:${manifest.id}` },
+      ]);
     }
     if (job.status === 'READY_TO_PRINT') {
       rows.push([
@@ -7387,16 +7563,36 @@ export class BotService {
       }
     }
     rows.push([{ text: '🔄 Обновить', callback_data: `p:v:${job.id}` }]);
+    const axisProfile =
+      profiles.find(({ profile }) => profile.id === job.plotterProfileId) ??
+      profiles.find(({ supportsMedia }) => supportsMedia);
     return this.screen(
       update,
       [
+        ...(notice === undefined ? [] : [notice, '']),
         '<b>🏭 Производственное задание</b>',
         '',
         `Заказ: <code>${escapeHtml(job.order.publicId)}</code>`,
         `Статус: ${escapeHtml(job.status)}`,
         `Класс: ${escapeHtml(job.serviceClass)}`,
+        `Носитель: <code>${escapeHtml(mediaCode)}</code> · принят: ${job.mediaAvailable ? 'да' : 'нет'}`,
         `Компиляция: ${compilation === null ? 'не создана' : escapeHtml(compilation.status)}`,
-        `Носитель принят: ${job.mediaAvailable ? 'да' : 'нет'}`,
+        ...(job.plotterProfileVersion === null
+          ? []
+          : [`Профиль NC: v${job.plotterProfileVersion}`]),
+        ...(axisProfile?.configuration == null
+          ? []
+          : [
+              escapeHtml(
+                describeAxisConvention(
+                  axisProfile.configuration.axisDirections,
+                ),
+              ),
+            ]),
+        ...(ncArtifacts.length === 0
+          ? []
+          : [`NC-файлов: ${ncArtifacts.length}`]),
+        ...(diagnostics.length === 0 ? [] : ['', ...diagnostics]),
         '',
         'Запуск остаётся ручным и требует подтверждения контрольного списка.',
       ].join('\n'),
@@ -7453,13 +7649,340 @@ export class BotService {
     if (compilation === null) {
       throw new ConflictException('Completed compilation is required');
     }
-    await this.productionCompiler.generate(
+    try {
+      await this.productionCompiler.generate(
+        user,
+        jobId,
+        compilation.id,
+        profileId,
+      );
+    } catch (error) {
+      if (error instanceof ForbiddenException) throw error;
+      const code = productionErrorCode(error);
+      const detail = productionErrorDetail(error);
+      this.logger.warn(
+        {
+          errorCode: 'PRODUCTION_NC_GENERATION_FAILED',
+          failureCode: code,
+          errorMessage: error instanceof Error ? error.message : undefined,
+        },
+        'Production NC generation failed',
+      );
+      return this.showProductionJob(
+        update,
+        user,
+        jobId,
+        `<b>⚠️ NC не создан</b>\nКод: <code>${escapeHtml(code)}</code>${detail === null ? '' : `\n${escapeHtml(detail)}`}`,
+      );
+    }
+    return this.showProductionJob(update, user, jobId, '<b>✅ NC создан</b>');
+  }
+
+  private async retryProductionGenerationFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    jobId: string,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionApplication === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    await this.productionApplication.retryFailedGeneration(user, jobId);
+    return this.showProductionJob(
+      update,
       user,
       jobId,
-      compilation.id,
+      '<b>🔁 Задание возвращено в очередь</b>\nМожно снова создать NC.',
+    );
+  }
+
+  private async sendProductionArtifact(
+    update: ParsedBotUpdate,
+    user: User,
+    artifactId: string,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionCompiler === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const artifact = await this.productionCompiler.getArtifact(
+      user,
+      artifactId,
+    );
+    return {
+      chatId: update.chatId,
+      text: `${artifact.filename}\nSHA-256: ${artifact.sha256}`,
+      document: { body: artifact.body, filename: artifact.filename },
+      callbackAnswer: '',
+    };
+  }
+
+  private async showPlotterProfiles(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.plotterProfiles === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const profiles = await this.plotterProfiles.list(user);
+    const statusIcon = (status: string) =>
+      status === 'VERIFIED' ? '✅' : status === 'DRAFT' ? '📝' : '🗄';
+    return this.screen(
+      update,
+      [
+        '<b>🖨 Профиль плоттера</b>',
+        '',
+        profiles.length === 0
+          ? 'Профилей нет — NC для производства создать нельзя.'
+          : profiles
+              .map(
+                (profile) =>
+                  `${statusIcon(profile.status)} <code>${escapeHtml(profile.plotterCode)}</code> v${profile.version} · ${escapeHtml(profile.status)}`,
+              )
+              .join('\n'),
+        '',
+        'Чтобы загрузить черновик, отправьте <code>.json</code>-файл с подписью <code>/plotter_profile</code>. Шаблон: <code>docs/operations/plotter-profile.example.json</code>.',
+        'Черновик становится рабочим только после верификации по чек-листу.',
+      ].join('\n'),
+      navigationKeyboard(
+        profiles.map((profile) => [
+          {
+            text: `${statusIcon(profile.status)} ${profile.plotterCode} v${profile.version}`,
+            callback_data: `pp:v:${profile.id}`,
+          },
+        ]),
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
+    );
+  }
+
+  private async uploadPlotterProfile(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.plotterProfiles === undefined ||
+      this.telegramFiles === undefined ||
+      update.action.kind !== 'document'
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const back = navigationKeyboard([], BOT_CALLBACKS.ADMIN_PLOTTER);
+    if (update.action.fileSize > 256_000) {
+      return this.screen(
+        update,
+        '<b>⚠️ Файл слишком большой</b>\n\nПрофиль плоттера — JSON до 256 КБ.',
+        back,
+      );
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of await this.telegramFiles.download(
+      update.action.fileId,
+    )) {
+      const buffer = Buffer.isBuffer(chunk)
+        ? chunk
+        : Buffer.from(String(chunk));
+      size += buffer.length;
+      if (size > 256_000) {
+        return this.screen(
+          update,
+          '<b>⚠️ Файл слишком большой</b>\n\nПрофиль плоттера — JSON до 256 КБ.',
+          back,
+        );
+      }
+      chunks.push(buffer);
+    }
+    let input: unknown;
+    try {
+      input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      return this.screen(
+        update,
+        '<b>⚠️ Это не JSON</b>\n\nПроверьте файл по шаблону <code>docs/operations/plotter-profile.example.json</code>.',
+        back,
+      );
+    }
+    const record = this.record(input);
+    const missing = ['plotterCode', 'firmwareName', 'firmwareVersion'].find(
+      (key) => typeof record?.[key] !== 'string',
+    );
+    if (
+      record === null ||
+      missing !== undefined ||
+      record.configuration === undefined
+    ) {
+      return this.screen(
+        update,
+        `<b>⚠️ Профиль не принят</b>\n\nПоле: <code>${escapeHtml(missing ?? 'configuration')}</code>\nФайл должен содержать plotterCode, firmwareName, firmwareVersion и configuration.`,
+        back,
+      );
+    }
+    try {
+      const profile = await this.plotterProfiles.createDraft(user, {
+        plotterCode: record.plotterCode as string,
+        firmwareName: record.firmwareName as string,
+        firmwareVersion: record.firmwareVersion as string,
+        configuration:
+          record.configuration as unknown as PlotterProfileConfiguration,
+      });
+      return this.showPlotterProfile(
+        update,
+        user,
+        profile.id,
+        '<b>✅ Черновик профиля сохранён</b>',
+      );
+    } catch (error) {
+      if (error instanceof PlotterProfileValidationError) {
+        return this.screen(
+          update,
+          `<b>⚠️ Профиль не принят</b>\n\nКод: <code>${escapeHtml(error.message)}</code>\nПоле: <code>configuration.${escapeHtml(error.field)}</code>`,
+          back,
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async handlePlotterProfileAction(
+    update: ParsedBotUpdate,
+    user: User,
+    action: 'v' | 'k' | 'kc' | 'r' | 'rc',
+    profileId: string,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.plotterProfiles === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    if (action === 'k') {
+      const { profile } = await this.plotterProfiles.get(user, profileId);
+      return this.screen(
+        update,
+        [
+          `<b>✅ Верификация ${escapeHtml(profile.plotterCode)} v${profile.version}</b>`,
+          '',
+          'Подтвердите, что на станке проверено:',
+          ...Object.values(HARDWARE_VERIFICATION_ITEMS).map(
+            (label, index) => `${index + 1}. ${escapeHtml(label)}`,
+          ),
+          '',
+          `Checksum: <code>${escapeHtml(profile.configurationChecksum.slice(0, 16))}…</code>`,
+          'После подтверждения профиль станет рабочим для генерации NC.',
+        ].join('\n'),
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '✅ Всё проверено',
+                callback_data: `pp:kc:${profile.id}`,
+              },
+            ],
+          ],
+          `pp:v:${profile.id}`,
+        ),
+      );
+    }
+    if (action === 'kc') {
+      await this.plotterProfiles.verify(
+        user,
+        profileId,
+        COMPLETE_HARDWARE_CHECKLIST,
+      );
+      return this.showPlotterProfile(
+        update,
+        user,
+        profileId,
+        '<b>✅ Профиль верифицирован</b>',
+      );
+    }
+    if (action === 'r') {
+      return this.screen(
+        update,
+        '<b>Снять профиль с производства?</b>\n\nНовые NC по нему создать будет нельзя. Уже созданные файлы останутся в истории.',
+        navigationKeyboard(
+          [
+            [
+              {
+                text: '🗄 Снять с производства',
+                callback_data: `pp:rc:${profileId}`,
+              },
+            ],
+          ],
+          `pp:v:${profileId}`,
+        ),
+      );
+    }
+    if (action === 'rc') {
+      await this.plotterProfiles.retire(user, profileId);
+      return this.showPlotterProfile(
+        update,
+        user,
+        profileId,
+        '<b>🗄 Профиль снят с производства</b>',
+      );
+    }
+    return this.showPlotterProfile(update, user, profileId);
+  }
+
+  private async showPlotterProfile(
+    update: ParsedBotUpdate,
+    user: User,
+    profileId: string,
+    notice?: string,
+  ): Promise<BotResponse> {
+    if (this.plotterProfiles === undefined) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const { profile, configuration } = await this.plotterProfiles.get(
+      user,
       profileId,
     );
-    return this.showProductionJob(update, user, jobId);
+    const w = configuration.workspace;
+    const rows: BotInlineKeyboard['inline_keyboard'] = [];
+    if (profile.status === 'DRAFT') {
+      rows.push([
+        { text: '✅ Верифицировать', callback_data: `pp:k:${profile.id}` },
+      ]);
+    }
+    if (profile.status === 'VERIFIED') {
+      rows.push([
+        { text: '🗄 Снять с производства', callback_data: `pp:r:${profile.id}` },
+      ]);
+    }
+    return this.screen(
+      update,
+      [
+        ...(notice === undefined ? [] : [notice, '']),
+        `<b>🖨 ${escapeHtml(profile.plotterCode)} v${profile.version}</b> · ${escapeHtml(profile.status)}`,
+        '',
+        `Прошивка: ${escapeHtml(profile.firmwareName)} ${escapeHtml(profile.firmwareVersion)}`,
+        `Рабочее поле: X[${w.minXmm}..${w.maxXmm}] Y[${w.minYmm}..${w.maxYmm}] Z[${w.minZmm}..${w.maxZmm}] мм`,
+        escapeHtml(describeAxisConvention(configuration.axisDirections)),
+        `Ноль: ${escapeHtml(configuration.originDescription)}`,
+        `Перо: вверх Z${configuration.penControl.upPositionMm} / вниз Z${configuration.penControl.downPositionMm}`,
+        `Подачи: рисование ${configuration.feeds.drawMmPerMinute}, холостые ${configuration.feeds.rapidMmPerMinute} мм/мин`,
+        `Замеры: ${escapeHtml(configuration.calibration.measuredAt)}`,
+        '',
+        '<b>Носители</b>',
+        ...configuration.supportedMediaPlacements.map(
+          (placement) =>
+            `${placement.isVerified ? '✅' : '⚠️'} <code>${escapeHtml(placement.mediaTypeCode)}</code> ${placement.paperWidthMm}×${placement.paperHeightMm} мм · origin (${placement.originXmm}; ${placement.originYmm}) · ${placement.rotationDegrees}° · поле ${placement.printableMarginMm} мм`,
+        ),
+        '',
+        `Checksum: <code>${escapeHtml(profile.configurationChecksum.slice(0, 16))}…</code>`,
+      ].join('\n'),
+      navigationKeyboard(rows, BOT_CALLBACKS.ADMIN_PLOTTER),
+    );
   }
 
   private async startProductionFromUi(
@@ -7832,10 +8355,7 @@ export class BotService {
     return {
       chatId: update.chatId,
       text: `SHA-256: ${artifact.sha256}`,
-      document: {
-        body: artifact.body,
-        filename: `production-${artifactId}.${artifact.mediaType === 'application/x-gcode' ? 'nc' : 'json'}`,
-      },
+      document: { body: artifact.body, filename: artifact.filename },
     };
   }
 
@@ -10269,6 +10789,12 @@ export class BotService {
     update: ParsedBotUpdate,
     user: User,
   ): Promise<BotResponse> {
+    if (
+      update.action.kind === 'document' &&
+      /^\/plotter_profile(?:@\w+)?(?:\s|$)/u.test(update.action.caption ?? '')
+    ) {
+      return this.uploadPlotterProfile(update, user);
+    }
     const session = await this.getSession(user.id);
     if (
       (session?.state === BotSessionState.ADMIN_HANDWRITING_TTF_UPLOAD ||
@@ -13770,6 +14296,11 @@ export class BotService {
       title = 'Состояние изменилось';
       description =
         'Действие не выполнено. Обновите экран и проверьте актуальные данные.';
+      if (user.role === UserRole.ADMIN) {
+        // Fixed service strings without personal data: show the reason and
+        // its code so the administrator knows what to fix.
+        description += `\n\nПричина: <code>${escapeHtml(productionErrorCode(error))}</code>\n${escapeHtml(error.message)}`;
+      }
     } else if (error instanceof ForbiddenException) {
       errorCode = 'BOT_ACCESS_DENIED';
       title = 'Недостаточно прав';

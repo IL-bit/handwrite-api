@@ -31,7 +31,12 @@ import type {
   MediaPlacement,
   PlotterProfileConfiguration,
 } from './production.types.js';
-import { placePoint } from './workspace-placement.js';
+import {
+  type AxisDirections,
+  POSITIVE_AXES,
+  describeAxisConvention,
+  placePoint,
+} from './workspace-placement.js';
 import { WorkspaceValidator } from './workspace-validator.js';
 import {
   GCODE_GENERATOR_VERSION,
@@ -151,6 +156,7 @@ function groupLayers(
   commands: ToolpathCommand[],
   placement: MediaPlacement,
   pageFilter: number | null,
+  axes: AxisDirections = POSITIVE_AXES,
 ): MachineToolpathLayer[] {
   const layers = new Map<string, MachineToolpathLayer>();
   for (const command of commands) {
@@ -170,7 +176,7 @@ function groupLayers(
     };
     const transformed =
       command.kind === 'MOVE_RAPID' || command.kind === 'MOVE_DRAW'
-        ? { ...command, point: placePoint(command.point, placement) }
+        ? { ...command, point: placePoint(command.point, placement, axes) }
         : command;
     layer.commands.push(transformed);
     layers.set(key, layer);
@@ -221,13 +227,20 @@ export class ProductionCompilerService {
     });
   }
 
+  /**
+   * @param options.automatic NC generation triggered by the system
+   *   (`PRODUCTION_AUTO_NC_ENABLED`) on behalf of the administrator: recorded
+   *   with `actorKind: SYSTEM` and `automatic: true` in the audit trail.
+   */
   async generate(
     admin: User,
     jobId: string,
     compilationId: string,
     profileId: string,
+    options: { automatic?: boolean } = {},
   ) {
     this.assertAdmin(admin);
+    const automatic = options.automatic === true;
     const job = await this.prisma.productionJob.findUnique({
       where: { id: jobId },
       include: {
@@ -295,7 +308,9 @@ export class ProductionCompilerService {
       (candidate) => candidate.mediaTypeCode === mediaCode,
     );
     if (placement === undefined || !placement.isVerified) {
-      throw new ConflictException('Unsupported media placement');
+      throw new ConflictException(
+        `Unsupported media placement: profile ${profile.plotterCode} v${profile.version} does not support media ${mediaCode ?? '—'}`,
+      );
     }
     this.workspace.validatePlacement(placement, configuration);
     const [toolpathBody, pageLayoutBody] = await Promise.all([
@@ -318,6 +333,7 @@ export class ProductionCompilerService {
       commands,
       placement,
       job.kind === 'REPRINT_PAGE' ? job.reprintPageNumber : null,
+      configuration.axisDirections,
     );
     if (layers.length === 0) {
       throw new ConflictException('Compilation has no printable layers');
@@ -329,7 +345,9 @@ export class ProductionCompilerService {
         Math.abs(size.widthMm - placement.paperWidthMm) > 0.001 ||
         Math.abs(size.heightMm - placement.paperHeightMm) > 0.001
       ) {
-        throw new ConflictException('Media placement does not match page size');
+        throw new ConflictException(
+          `Media placement does not match page size: page ${layer.pageNumber} is ${size === undefined ? 'unknown' : `${size.widthMm}x${size.heightMm} mm`}, placement ${placement.mediaTypeCode} expects ${placement.paperWidthMm}x${placement.paperHeightMm} mm`,
+        );
       }
     }
     const tools = await this.prisma.tool.findMany({
@@ -432,6 +450,11 @@ export class ProductionCompilerService {
         compilerVersion: compilation.compilerVersion,
         generatorVersion: GCODE_GENERATOR_VERSION,
         mediaPlacement: placement,
+        axisConvention: {
+          axisDirections: configuration.axisDirections,
+          origin: 'SHEET_TOP_LEFT',
+          description: describeAxisConvention(configuration.axisDirections),
+        },
         pageSequence: [...new Set(layers.map((layer) => layer.pageNumber))],
         expectedTools: tools.map((tool) => ({
           id: tool.id,
@@ -540,8 +563,8 @@ export class ProductionCompilerService {
           data: {
             orderId: job.orderId,
             type: 'PRODUCTION_NC_READY',
-            actorKind: 'ADMIN',
-            actorUserId: admin.id,
+            actorKind: automatic ? 'SYSTEM' : 'ADMIN',
+            actorUserId: automatic ? null : admin.id,
             idempotencyKey: `production:${job.id}:nc-ready`,
             metadata: {
               productionJobId: job.id,
@@ -561,6 +584,7 @@ export class ProductionCompilerService {
               profileId: profile.id,
               profileChecksum: profile.configurationChecksum,
               artifactChecksums: stored.map((artifact) => artifact.sha256),
+              automatic,
             },
           },
         });
@@ -594,6 +618,9 @@ export class ProductionCompilerService {
     this.assertAdmin(admin);
     const artifact = await this.prisma.productionArtifact.findUnique({
       where: { id: artifactId },
+      include: {
+        productionJob: { select: { order: { select: { publicId: true } } } },
+      },
     });
     if (artifact === null) throw new NotFoundException('Artifact not found');
     const body = await this.readAndVerify(
@@ -601,7 +628,15 @@ export class ProductionCompilerService {
       artifact.sha256,
       Number(artifact.sizeBytes),
     );
-    return { body, mediaType: artifact.mediaType, sha256: artifact.sha256 };
+    return {
+      body,
+      mediaType: artifact.mediaType,
+      sha256: artifact.sha256,
+      filename: productionArtifactFilename(
+        artifact.productionJob.order.publicId,
+        artifact,
+      ),
+    };
   }
 
   private estimate(
@@ -681,4 +716,21 @@ export class ProductionCompilerService {
   }
 }
 
-export { buildExpectedDrawPoints, groupLayers };
+/**
+ * Operator-facing filename: `<publicId>-p<NNN>-<NN>-<tool>.nc` for NC files
+ * (the `<NN>-<tool>.nc` part is the storage basename) and
+ * `<publicId>-manifest.json` for the manifest.
+ */
+function productionArtifactFilename(
+  orderPublicId: string,
+  artifact: { kind: string; pageNumber: number | null; storageKey: string },
+): string {
+  const prefix = orderPublicId.replace(/[^A-Za-z0-9_-]/g, '_');
+  if (artifact.kind !== ProductionArtifactKind.NC) {
+    return `${prefix}-manifest.json`;
+  }
+  const basename = artifact.storageKey.split('/').at(-1) ?? 'layer.nc';
+  return `${prefix}-p${String(artifact.pageNumber ?? 0).padStart(3, '0')}-${basename}`;
+}
+
+export { buildExpectedDrawPoints, groupLayers, productionArtifactFilename };

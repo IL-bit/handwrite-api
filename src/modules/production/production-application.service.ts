@@ -92,6 +92,16 @@ export class ProductionApplicationService {
               metadata: { productionJobId: job.id },
             },
           });
+          // Triggers automatic compilation and the admin notification.
+          await transaction.outboxMessage.create({
+            data: {
+              eventType: 'production.job-queued.v1',
+              aggregateType: 'ProductionJob',
+              aggregateId: job.id,
+              idempotencyKey: `outbox:production:job-queued:${job.id}`,
+              payload: { orderId, productionJobId: job.id },
+            },
+          });
           return job;
         },
         {
@@ -269,6 +279,59 @@ export class ProductionApplicationService {
     if (cancelled.count !== 1) {
       throw new ConflictException('Production job cannot be cancelled');
     }
+  }
+
+  /**
+   * Returns a job that failed during NC generation (no production run was
+   * ever started) to QUEUED so the administrator can generate NC again.
+   * Jobs that failed while printing keep the reprint flow.
+   */
+  async retryFailedGeneration(admin: User, jobId: string) {
+    this.assertAdmin(admin);
+    return this.prisma.$transaction(async (transaction) => {
+      const job = await transaction.productionJob.findUnique({
+        where: { id: jobId },
+        include: { _count: { select: { runs: true, artifacts: true } } },
+      });
+      if (job === null) throw new NotFoundException('Production job not found');
+      if (
+        job.status !== ProductionJobStatus.FAILED ||
+        job._count.runs > 0 ||
+        job._count.artifacts > 0
+      ) {
+        throw new ConflictException(
+          'Only a job that failed during NC generation can be retried',
+        );
+      }
+      const updated = await transaction.productionJob.updateMany({
+        where: {
+          id: job.id,
+          status: ProductionJobStatus.FAILED,
+          version: job.version,
+        },
+        data: {
+          status: ProductionJobStatus.QUEUED,
+          failureCode: null,
+          failureReason: null,
+          version: { increment: 1 },
+        },
+      });
+      if (updated.count !== 1) {
+        throw new ConflictException('Production job was changed');
+      }
+      await transaction.adminAuditEvent.create({
+        data: {
+          actorUserId: admin.id,
+          action: 'RETRY_PRODUCTION_NC_GENERATION',
+          entityType: 'ProductionJob',
+          entityId: job.id,
+          metadata: { previousFailureCode: job.failureCode },
+        },
+      });
+      return transaction.productionJob.findUniqueOrThrow({
+        where: { id: job.id },
+      });
+    });
   }
 
   private assertAdmin(user: User): void {

@@ -1071,6 +1071,53 @@ export class TelegramTransport
                 ],
               ]),
         ];
+      } else if (
+        notification.type === 'PRODUCTION_JOB_QUEUED' ||
+        notification.type === 'PRODUCTION_COMPILATION_READY'
+      ) {
+        const jobId =
+          typeof payload.productionJobId === 'string'
+            ? payload.productionJobId
+            : '';
+        const publicId =
+          typeof payload.orderPublicId === 'string'
+            ? payload.orderPublicId
+            : '—';
+        const errorCode =
+          typeof payload.errorCode === 'string' ? payload.errorCode : null;
+        const errorDetail =
+          typeof payload.errorDetail === 'string' ? payload.errorDetail : null;
+        const errorLine =
+          errorCode === null
+            ? ''
+            : ` <code>${escapeHtml(errorCode)}</code>${errorDetail === null ? '' : `\n${escapeHtml(errorDetail)}`}`;
+        if (notification.type === 'PRODUCTION_JOB_QUEUED') {
+          const compilation =
+            payload.compilation === 'STARTED'
+              ? 'запущена'
+              : payload.compilation === 'FAILED'
+                ? `ошибка${errorLine}`
+                : 'запускается вручную';
+          text = `🏭 Заказ <code>#${escapeHtml(publicId)}</code> оплачен и поставлен в производство.\nКомпиляция: ${compilation}`;
+        } else {
+          const autoNc =
+            payload.autoNc === 'GENERATED'
+              ? '\nNC создан автоматически — проверьте файлы и запустите печать вручную.'
+              : payload.autoNc === 'FAILED'
+                ? `\nАвтогенерация NC: ошибка${errorLine}`
+                : payload.autoNc === 'SKIPPED'
+                  ? `\nАвтогенерация NC пропущена:${errorLine}`
+                  : '';
+          text = `✅ Заказ <code>#${escapeHtml(publicId)}</code>: компиляция готова, можно создавать NC.${autoNc}`;
+        }
+        inlineKeyboard = [
+          [
+            {
+              text: '🏭 Открыть задание',
+              callback_data: `event:pjob:${jobId}`,
+            },
+          ],
+        ];
       } else {
         throw new Error('UNSUPPORTED_BOT_NOTIFICATION');
       }

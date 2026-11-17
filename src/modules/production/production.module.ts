@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { DatabaseModule } from '../../database/database.module.js';
 import { StorageModule } from '../storage/storage.module.js';
+import { CompilerModule } from '../compiler/compiler.module.js';
 import { GCodeGenerator } from './gcode/gcode-generator.js';
 import { GCodeParser } from './gcode/gcode-parser.js';
 import { GCodeValidator } from './gcode/gcode-validator.js';
@@ -13,7 +14,7 @@ import { ProductionRunService } from './production-run.service.js';
 import { WorkspaceValidator } from './workspace-validator.js';
 
 @Module({
-  imports: [DatabaseModule, StorageModule],
+  imports: [DatabaseModule, StorageModule, CompilerModule],
   providers: [
     GCodeGenerator,
     GCodeParser,
