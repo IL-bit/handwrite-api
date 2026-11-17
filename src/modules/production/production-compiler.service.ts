@@ -208,6 +208,26 @@ function readStatistic(value: Prisma.JsonValue | null, key: string): number {
   return typeof result === 'number' && Number.isFinite(result) ? result : 0;
 }
 
+/**
+ * DOCX stores page sizes in points/twips, so an A4 page arrives as
+ * 210.0086 × 297.0036 mm (595.3 × 841.9 pt). A sub-millimetre difference is
+ * a unit-rounding artefact, not a different sheet; real format mismatches
+ * (A4 vs A5, portrait vs landscape) differ by tens of millimetres.
+ */
+export const PAGE_SIZE_MATCH_TOLERANCE_MM = 1;
+
+export function pageSizeMatchesPlacement(
+  size: { widthMm: number; heightMm: number },
+  placement: { paperWidthMm: number; paperHeightMm: number },
+): boolean {
+  return (
+    Math.abs(size.widthMm - placement.paperWidthMm) <=
+      PAGE_SIZE_MATCH_TOLERANCE_MM &&
+    Math.abs(size.heightMm - placement.paperHeightMm) <=
+      PAGE_SIZE_MATCH_TOLERANCE_MM
+  );
+}
+
 @Injectable()
 export class ProductionCompilerService {
   private readonly maximumLines: number;
@@ -344,11 +364,7 @@ export class ProductionCompilerService {
     }
     for (const layer of layers) {
       const size = pageSizes.get(layer.pageNumber);
-      if (
-        size === undefined ||
-        Math.abs(size.widthMm - placement.paperWidthMm) > 0.001 ||
-        Math.abs(size.heightMm - placement.paperHeightMm) > 0.001
-      ) {
+      if (size === undefined || !pageSizeMatchesPlacement(size, placement)) {
         throw new ConflictException(
           `Media placement does not match page size: page ${layer.pageNumber} is ${size === undefined ? 'unknown' : `${size.widthMm}x${size.heightMm} mm`}, placement ${placement.mediaTypeCode} expects ${placement.paperWidthMm}x${placement.paperHeightMm} mm`,
         );
