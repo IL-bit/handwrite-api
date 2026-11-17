@@ -21,6 +21,7 @@ import {
   PricingConfigurationStatus,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import { isHandwritingOrderable } from '../handwriting/handwriting-preparation-state.js';
 import { validatePricingRules } from './pricing-rules.js';
 import { PricingService } from './pricing.service.js';
 import type { PricingInput } from './pricing.types.js';
@@ -81,6 +82,7 @@ export class PricingApplicationService {
             preparation: {
               select: {
                 status: true,
+                paidAt: true,
                 sourceFiles: {
                   where: { kind: 'CLIENT_PDF', deletedAt: null },
                   select: { id: true },
@@ -170,12 +172,10 @@ export class PricingApplicationService {
       handwriting.ownerId === user.id &&
       handwriting.status !== HandwritingProfileStatus.INACTIVE &&
       handwriting.preparation !== null &&
-      (
-        [
-          HandwritingPreparationStatus.AWAITING_OPERATOR_TTF,
-          HandwritingPreparationStatus.AWAITING_OPERATOR_REVIEW,
-        ] as HandwritingPreparationStatus[]
-      ).includes(handwriting.preparation.status) &&
+      // Setup is paid together with the first order: AWAITING_PAYMENT (the
+      // prechecked template is in) is orderable; generation states are
+      // orderable only when the setup was already paid by another invoice.
+      isHandwritingOrderable(handwriting.preparation) &&
       handwriting.preparation.sourceFiles.length > 0;
     if (
       handwriting === null ||
@@ -261,7 +261,9 @@ export class PricingApplicationService {
     const [customHandwritingSetupAlreadyPaid, completedPaidOrderCount] =
       await Promise.all([
         handwriting.type === HandwritingProfileType.CUSTOM
-          ? this.hasPaidCustomHandwritingSetup(user.id, handwriting.id)
+          ? handwriting.preparation?.paidAt != null ||
+            // Fallback for data paid before preparation.paidAt existed.
+            this.hasPaidCustomHandwritingSetup(user.id, handwriting.id)
           : false,
         this.prisma.order.count({
           where: {

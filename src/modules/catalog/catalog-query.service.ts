@@ -14,6 +14,10 @@ import {
   SYSTEM_HANDWRITING_PROFILES,
 } from './system-handwriting.js';
 import { CUSTOM_HANDWRITING_PRICING_KEY } from './system-handwriting.js';
+import {
+  HANDWRITING_ORDERABLE_PAID_STATUSES,
+  HANDWRITING_ORDERABLE_UNPAID_STATUSES,
+} from '../handwriting/handwriting-preparation-state.js';
 
 export interface TariffVersionAvailability {
   tariffActive: boolean;
@@ -259,12 +263,19 @@ export class CatalogQueryService {
             {
               preparation: {
                 is: {
-                  status: {
-                    in: [
-                      HandwritingPreparationStatus.AWAITING_OPERATOR_TTF,
-                      HandwritingPreparationStatus.AWAITING_OPERATOR_REVIEW,
-                    ],
+                  paidAt: null,
+                  status: { in: [...HANDWRITING_ORDERABLE_UNPAID_STATUSES] },
+                  sourceFiles: {
+                    some: { kind: 'CLIENT_PDF', deletedAt: null },
                   },
+                },
+              },
+            },
+            {
+              preparation: {
+                is: {
+                  paidAt: { not: null },
+                  status: { in: [...HANDWRITING_ORDERABLE_PAID_STATUSES] },
                   sourceFiles: {
                     some: { kind: 'CLIENT_PDF', deletedAt: null },
                   },
@@ -273,7 +284,7 @@ export class CatalogQueryService {
             },
           ],
         },
-        include: { preparation: { select: { status: true } } },
+        include: { preparation: { select: { status: true, paidAt: true } } },
         orderBy: { name: 'asc' },
       }),
     ]);
@@ -309,7 +320,21 @@ export class CatalogQueryService {
       where: { id },
       include: {
         preparation: {
-          include: { sourceFiles: { orderBy: { version: 'desc' } } },
+          include: {
+            sourceFiles: { orderBy: { version: 'desc' } },
+            paidInvoice: {
+              select: {
+                id: true,
+                publicId: true,
+                order: { select: { id: true, publicId: true } },
+              },
+            },
+          },
+        },
+        assets: {
+          where: { status: HandwritingAssetStatus.ACTIVE },
+          select: { id: true, version: true },
+          take: 1,
         },
       },
     });
@@ -346,7 +371,9 @@ export class CatalogQueryService {
           ...profile,
           coefficient,
           setupPriceKgs,
-          setupAlreadyPaid: paidSetupProfileIds.has(profile.id),
+          setupAlreadyPaid:
+            this.preparationPaid(profile) ||
+            paidSetupProfileIds.has(profile.id),
         },
       ];
     });
@@ -398,6 +425,13 @@ export class CatalogQueryService {
       customHandwritingSetupPriceValues,
       drawingPricePerExtraValues,
     };
+  }
+
+  private preparationPaid(profile: object): boolean {
+    const preparation = this.record(
+      (profile as { preparation?: unknown }).preparation,
+    );
+    return preparation?.paidAt instanceof Date;
   }
 
   private record(value: unknown): Record<string, unknown> | null {

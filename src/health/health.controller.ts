@@ -13,7 +13,7 @@ import {
 } from '../modules/storage/storage.port.js';
 
 export const REQUIRED_MIGRATION =
-  '20261116090000_admin_payment_methods_settings';
+  '20261117120100_handwriting_payment_gate_backfill';
 
 interface ReadinessResponse {
   status: 'ok' | 'error';

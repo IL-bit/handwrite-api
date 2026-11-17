@@ -23,7 +23,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { BOT_MESSAGES } from './bot.constants.js';
 import { formatDeliveryInterval } from '../delivery/delivery-time.js';
 import { BotService, type BotResponse } from './bot.service.js';
-import { escapeHtml, formatBishkekDate } from './telegram-ui.js';
+import { escapeHtml, formatBishkekDate, formatKgs } from './telegram-ui.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -41,6 +41,10 @@ function handwritingProblemLabel(code: string): string {
       'страница относится к другому шаблону или стоит не на своём месте',
     CONTROL_TEXT_EMPTY: 'не заполнено контрольное предложение',
     TOO_MANY_OBJECTS: 'в ячейке слишком много посторонних штрихов',
+    PAGE_COUNT_MISMATCH: 'в PDF не все 13 страниц шаблона или лишние страницы',
+    TOO_MANY_EMPTY_CELLS: 'больше 10% клеток пустые — заполни все символы',
+    INVALID_PDF: 'PDF не открывается',
+    INVALID_PDF_SIZE: 'размер PDF вне допустимого диапазона',
   };
   return labels[code] ?? 'символ не прошёл проверку качества';
 }
@@ -811,31 +815,128 @@ export class TelegramTransport
               .flatMap((problem) => (isRecord(problem) ? [problem] : []))
               .slice(0, 12)
           : [];
+        const precheck = payload.stage === 'PRECHECK';
+        const retriesExhausted = payload.retriesExhausted === true;
         text = [
-          '<b>⚠️ Нужны исправленные образцы</b>',
+          precheck
+            ? '<b>⚠️ Шаблон не прошёл проверку</b>'
+            : '<b>⚠️ Нужны исправленные образцы</b>',
           '',
-          'Автоматическая проверка не смогла надёжно построить несколько символов:',
+          precheck
+            ? 'Мы ещё ничего не списали: исправь PDF и отправь его снова.'
+            : 'Автоматическая проверка не смогла надёжно построить несколько символов:',
           ...problems.map((problem) => {
-            const page = typeof problem.page === 'number' ? problem.page : '—';
+            const where =
+              typeof problem.page === 'number'
+                ? `Страница ${problem.page}`
+                : 'Документ';
             const character =
               typeof problem.character === 'string'
                 ? ` · «${escapeHtml(problem.character)}»`
                 : '';
             const code =
               typeof problem.code === 'string' ? problem.code : 'INVALID';
-            return `• Страница ${page}${character}: ${escapeHtml(handwritingProblemLabel(code))}`;
+            return `• ${where}${character}: ${escapeHtml(handwritingProblemLabel(code))}`;
           }),
           '',
-          'Пересними указанные страницы при ровном освещении, не обрезая контрольные метки, и отправь один PDF повторно.',
+          retriesExhausted
+            ? 'Бесплатные повторные загрузки закончились. Свяжитесь с поддержкой — оплата сохранена, администратор уже уведомлён.'
+            : 'Пересними указанные страницы при ровном освещении, не обрезая контрольные метки, и отправь один PDF повторно.',
         ].join('\n');
+        inlineKeyboard =
+          profileId === ''
+            ? []
+            : retriesExhausted
+              ? [[{ text: '💬 Поддержка', callback_data: 'menu:support' }]]
+              : [
+                  [
+                    {
+                      text: '📎 Исправить образцы',
+                      callback_data: `handwriting:retry:${profileId}`,
+                    },
+                  ],
+                ];
+      } else if (notification.type === 'HANDWRITING_PRECHECK_PASSED') {
+        const profileId =
+          typeof payload.profileId === 'string' ? payload.profileId : '';
+        const profileName =
+          typeof payload.profileName === 'string'
+            ? payload.profileName
+            : 'Мой шрифт';
+        const price =
+          typeof payload.setupPriceKgs === 'string'
+            ? formatKgs(payload.setupPriceKgs)
+            : null;
+        if (payload.setupPaid === true) {
+          text = `<b>✅ Шаблон принят</b>\n\n«${escapeHtml(profileName)}»: подготовка уже оплачена, создаём шрифт и пришлём превью.`;
+          inlineKeyboard = [];
+        } else {
+          text = [
+            '<b>✍️ Создание своего шрифта · 4 из 5</b>',
+            '',
+            `✅ Шаблон «${escapeHtml(profileName)}» принят. Чтобы мы создали шрифт, оплати подготовку${price === null ? '' : `: ${price}`}.`,
+            'Оплата — при оформлении заказа с этим шрифтом.',
+            '',
+            '<i>Заказ можно оформить после отправки PDF, но производство начнётся только после подтверждения шрифта.</i>',
+          ].join('\n');
+          inlineKeyboard = [
+            [
+              {
+                text: '🛒 Оформить заказ с этим шрифтом',
+                callback_data: 'menu:new_order',
+              },
+            ],
+            [{ text: '✍️ Мои шрифты', callback_data: 'menu:handwritings' }],
+          ];
+        }
+        if (profileId !== '') {
+          inlineKeyboard.push([
+            {
+              text: '✍️ Открыть шрифт',
+              callback_data: `handwriting:view:${profileId}`,
+            },
+          ]);
+        }
+      } else if (notification.type === 'HANDWRITING_PAYMENT_CONFIRMED') {
+        const profileId =
+          typeof payload.profileId === 'string' ? payload.profileId : '';
+        const profileName =
+          typeof payload.profileName === 'string'
+            ? payload.profileName
+            : 'Мой шрифт';
+        text =
+          payload.generationStarted === true
+            ? `<b>✍️ Создание своего шрифта · 5 из 5</b>\n\n⏳ Оплата подготовки «${escapeHtml(profileName)}» получена — создаём шрифт (обычно до 15 минут). Пришлём превью для подтверждения.`
+            : `<b>✅ Оплата подготовки получена</b>\n\n«${escapeHtml(profileName)}»: повторные загрузки шаблона теперь бесплатны. Как только PDF пройдёт проверку, создадим шрифт.`;
         inlineKeyboard =
           profileId === ''
             ? []
             : [
                 [
                   {
-                    text: '📎 Исправить образцы',
-                    callback_data: `handwriting:retry:${profileId}`,
+                    text: '✍️ Открыть шрифт',
+                    callback_data: `handwriting:view:${profileId}`,
+                  },
+                ],
+              ];
+      } else if (notification.type === 'HANDWRITING_SETUP_FAILED') {
+        const profileId =
+          typeof payload.profileId === 'string' ? payload.profileId : '';
+        const profileName =
+          typeof payload.profileName === 'string' ? payload.profileName : '—';
+        const ownerId =
+          typeof payload.ownerId === 'string' ? payload.ownerId : '—';
+        const errorCode =
+          typeof payload.errorCode === 'string' ? payload.errorCode : '—';
+        text = `<b>⚠️ Оплаченный шрифт не обработан</b>\n\nШрифт «${escapeHtml(profileName)}» клиента <code>${escapeHtml(ownerId)}</code> оплачен, но не обработан: <code>${escapeHtml(errorCode)}</code>.`;
+        inlineKeyboard =
+          profileId === ''
+            ? []
+            : [
+                [
+                  {
+                    text: '✍️ Карточка шрифта',
+                    callback_data: `admin:catalog:handwriting:${profileId}`,
                   },
                 ],
               ];

@@ -38,16 +38,38 @@ import {
   type IncomingHandwritingSamples,
 } from '../catalog/custom-handwriting.service.js';
 import { FontSourceAdapter } from '../catalog/font-source.adapter.js';
+import { CUSTOM_HANDWRITING_PRICING_KEY } from '../catalog/system-handwriting.js';
 import {
   HandwritingProcessingEngine,
+  type HandwritingQualityProblem,
   type HandwritingQualityReport,
   HandwritingWorkerException,
 } from './handwriting-processing.engine.js';
+import {
+  assertHandwritingPreparationTransition,
+  HANDWRITING_UPLOAD_STATUSES,
+} from './handwriting-preparation-state.js';
 
 const TEMPLATE_VERSION = 'HW-SFF-3.1';
 const MAX_PDF_PAGES = 20;
 const MAX_ASSET_SIZE = 2_000_000;
 const PDF_MIME_TYPES = new Set(['application/pdf', 'application/octet-stream']);
+const MAX_JOB_ATTEMPTS = 5;
+const CORRECTABLE_WORKER_ERRORS = new Set([
+  'INVALID_PDF_SIZE',
+  'INVALID_PDF',
+  'PAGE_COUNT_MISMATCH',
+  'TEMPLATE_REFERENCE_MISMATCH',
+  'MARKERS_NOT_FOUND',
+]);
+
+type TransactionClient = Prisma.TransactionClient;
+
+export interface AcceptedHandwritingSamples {
+  pageCount: number;
+  templateVersion: string;
+  status: HandwritingPreparationStatus;
+}
 
 type ProcessingJob = HandwritingPreparation & { profile: HandwritingProfile };
 
@@ -63,6 +85,7 @@ export class AutomatedHandwritingService
   private workerTimer?: NodeJS.Timeout;
   private readonly engineEnabled: boolean;
   private readonly maxPdfSize: number;
+  private readonly maxPaidRetries: number;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -77,16 +100,19 @@ export class AutomatedHandwritingService
     this.maxPdfSize =
       config?.get('HANDWRITING_MAX_PDF_SIZE_BYTES', { infer: true }) ??
       20_000_000;
+    this.maxPaidRetries =
+      config?.get('HANDWRITING_MAX_PAID_RETRIES', { infer: true }) ?? 3;
   }
 
   onApplicationBootstrap(): void {
     if (!this.engineEnabled) return;
-    this.workerTimer = setInterval(
-      () => void this.processNext().catch(() => undefined),
-      5_000,
-    );
+    const tick = async () => {
+      await this.precheckNext().catch(() => undefined);
+      await this.processNext().catch(() => undefined);
+    };
+    this.workerTimer = setInterval(() => void tick(), 5_000);
     this.workerTimer.unref();
-    void this.processNext().catch(() => undefined);
+    void tick();
   }
 
   onApplicationShutdown(): void {
@@ -121,16 +147,106 @@ export class AutomatedHandwritingService
     return this.legacy.downloadSource(admin, profileId, kind);
   }
 
-  acceptTtf(admin: User, profileId: string, input: IncomingHandwritingSamples) {
-    return this.legacy.acceptTtf(admin, profileId, input);
-  }
-
-  acceptEngineeringAsset(
+  async acceptTtf(
     admin: User,
     profileId: string,
     input: IncomingHandwritingSamples,
   ) {
+    await this.assertSetupPaid(admin, profileId);
+    return this.legacy.acceptTtf(admin, profileId, input);
+  }
+
+  async acceptEngineeringAsset(
+    admin: User,
+    profileId: string,
+    input: IncomingHandwritingSamples,
+  ) {
+    await this.assertSetupPaid(admin, profileId);
     return this.legacy.acceptEngineeringAsset(admin, profileId, input);
+  }
+
+  /** Active SFF v1 JSON asset of a custom profile, for the admin card. */
+  async downloadActiveAsset(
+    admin: User,
+    profileId: string,
+  ): Promise<{ body: Readable; filename: string }> {
+    const profile = await this.getForAdmin(admin, profileId);
+    const asset = await this.prisma.handwritingAsset.findFirst({
+      where: { profileId: profile.id, status: HandwritingAssetStatus.ACTIVE },
+      orderBy: { version: 'desc' },
+    });
+    if (asset === null) {
+      throw new ConflictException('Handwriting asset is not active');
+    }
+    return {
+      body: Readable.from(Buffer.from(stableJson(asset.data), 'utf8')),
+      filename: `handwriting-${profile.id}-v${asset.version}.sff.json`,
+    };
+  }
+
+  /**
+   * Published setup price (personal or CUSTOM_DEFAULT) in KGS, or null when
+   * custom handwriting cannot be sold right now.
+   */
+  async setupPrice(profileId?: string): Promise<string | null> {
+    const configuration =
+      await this.prisma.pricingConfigurationVersion.findFirst({
+        where: { status: 'PUBLISHED' },
+        orderBy: { version: 'desc' },
+        select: { rules: true },
+      });
+    const rules = configuration?.rules;
+    const prices =
+      typeof rules === 'object' && rules !== null && !Array.isArray(rules)
+        ? (rules as Record<string, unknown>).customHandwritingSetupPrices
+        : undefined;
+    if (typeof prices !== 'object' || prices === null || Array.isArray(prices))
+      return null;
+    const values = prices as Record<string, unknown>;
+    const price =
+      (profileId === undefined ? undefined : values[profileId]) ??
+      values[CUSTOM_HANDWRITING_PRICING_KEY];
+    return typeof price === 'string' ? price : null;
+  }
+
+  /**
+   * Step 2 of the wizard: the personal template is sent to the client and the
+   * moment is recorded — a PDF cannot be uploaded before that.
+   */
+  async sendTemplate(
+    user: User,
+    profileId: string,
+  ): Promise<{
+    body: Buffer;
+    version: string;
+    checksum: string;
+    profileName: string;
+  }> {
+    const profile = await this.getOwn(user, profileId);
+    if (profile.preparation === null) {
+      throw new ConflictException('Handwriting preparation is missing');
+    }
+    const preparationId = profile.preparation.id;
+    const artifact = await this.templateArtifact(profile.id);
+    await this.prisma.$transaction(async (transaction) => {
+      await transaction.handwritingPreparation.update({
+        where: { id: preparationId },
+        data: { templateSentAt: new Date() },
+      });
+      await transaction.adminAuditEvent.create({
+        data: {
+          actorUserId: user.id,
+          action: 'HANDWRITING_TEMPLATE_SENT',
+          entityType: 'HandwritingProfile',
+          entityId: profile.id,
+          metadata: {
+            templateVersion: artifact.version,
+            checksum: artifact.checksum,
+          },
+        },
+      });
+    });
+    return { ...artifact, profileName: profile.name };
   }
 
   async template(profileId: string): Promise<Buffer> {
@@ -153,22 +269,36 @@ export class AutomatedHandwritingService
     user: User,
     profileId: string,
     input: IncomingHandwritingSamples,
-  ): Promise<{ pageCount: number; templateVersion: string }> {
+  ): Promise<AcceptedHandwritingSamples> {
     const profile = await this.getOwn(user, profileId);
     const preparation = profile.preparation;
     if (
       preparation === null ||
-      !(
-        [
-          HandwritingPreparationStatus.AWAITING_UPLOAD,
-          HandwritingPreparationStatus.AWAITING_CONFIRMATION,
-          HandwritingPreparationStatus.NEEDS_SAMPLES,
-          HandwritingPreparationStatus.FAILED,
-        ] as HandwritingPreparationStatus[]
-      ).includes(preparation.status)
+      !HANDWRITING_UPLOAD_STATUSES.includes(preparation.status)
     ) {
       throw new ConflictException('Handwriting samples cannot be replaced now');
     }
+    if (preparation.templateSentAt === null) {
+      throw new ConflictException('HANDWRITING_TEMPLATE_NOT_SENT');
+    }
+    if (preparation.paidAt === null) {
+      if ((await this.setupPrice(profile.id)) === null) {
+        throw new ConflictException('HANDWRITING_SETUP_PRICE_UNAVAILABLE');
+      }
+    } else if (
+      (await this.paidUploadCount(this.prisma, preparation)) >=
+      this.maxPaidRetries
+    ) {
+      throw new ConflictException('HANDWRITING_PAID_RETRIES_EXHAUSTED');
+    }
+    // The precheck runs in the background worker; with the engine disabled it
+    // is skipped (fail-open), while generation itself stays fail-closed.
+    const nextStatus = this.engineEnabled
+      ? HandwritingPreparationStatus.PRECHECKING
+      : preparation.paidAt === null
+        ? HandwritingPreparationStatus.AWAITING_PAYMENT
+        : HandwritingPreparationStatus.PENDING;
+    assertHandwritingPreparationTransition(preparation.status, nextStatus);
     if (
       extname(input.originalName).toLowerCase() !== '.pdf' ||
       !PDF_MIME_TYPES.has(input.declaredMimeType) ||
@@ -247,7 +377,7 @@ export class AutomatedHandwritingService
         await transaction.handwritingPreparation.update({
           where: { id: preparation.id },
           data: {
-            status: HandwritingPreparationStatus.PENDING,
+            status: nextStatus,
             storageKey,
             attempts: 0,
             availableAt: new Date(),
@@ -272,7 +402,81 @@ export class AutomatedHandwritingService
         .filter((key): key is string => key !== null && key !== storageKey)
         .map((key) => this.storage.delete(key)),
     );
-    return { pageCount, templateVersion: TEMPLATE_VERSION };
+    return { pageCount, templateVersion: TEMPLATE_VERSION, status: nextStatus };
+  }
+
+  /**
+   * Background precheck of an uploaded PDF (QR, markers, pages). Passing it
+   * moves the preparation to AWAITING_PAYMENT, or straight to PENDING when
+   * the setup has already been paid (free re-upload).
+   */
+  async precheckNext(): Promise<void> {
+    const staleBefore = new Date(Date.now() - 10 * 60 * 1_000);
+    const job = await this.prisma.handwritingPreparation.findFirst({
+      where: {
+        status: HandwritingPreparationStatus.PRECHECKING,
+        storageKey: { not: null },
+        availableAt: { lte: new Date() },
+        OR: [{ lockedAt: null }, { lockedAt: { lt: staleBefore } }],
+      },
+      orderBy: { updatedAt: 'asc' },
+      include: { profile: true },
+    });
+    if (job === null || job.storageKey === null) return;
+    const claimed = await this.prisma.handwritingPreparation.updateMany({
+      where: {
+        id: job.id,
+        status: HandwritingPreparationStatus.PRECHECKING,
+        storageKey: job.storageKey,
+        attempts: job.attempts,
+        OR: [{ lockedAt: null }, { lockedAt: { lt: staleBefore } }],
+      },
+      data: { lockedAt: new Date(), attempts: { increment: 1 } },
+    });
+    if (claimed.count !== 1) return;
+    try {
+      const result = await this.processingEngine.precheck(
+        job.storageKey,
+        job.profileId,
+      );
+      if (result.status === 'OK') {
+        await this.savePrecheckPassed(job, result.report);
+      } else {
+        await this.savePrecheckCorrection(job, result.report.problems);
+      }
+    } catch (error) {
+      if (
+        error instanceof HandwritingWorkerException &&
+        CORRECTABLE_WORKER_ERRORS.has(error.code)
+      ) {
+        await this.savePrecheckCorrection(job, [
+          { page: null, character: null, code: error.code },
+        ]);
+        return;
+      }
+      const attempts = job.attempts + 1;
+      await this.prisma.handwritingPreparation.updateMany({
+        where: {
+          id: job.id,
+          status: HandwritingPreparationStatus.PRECHECKING,
+          storageKey: job.storageKey,
+        },
+        data: {
+          status:
+            attempts >= MAX_JOB_ATTEMPTS
+              ? HandwritingPreparationStatus.FAILED
+              : HandwritingPreparationStatus.PRECHECKING,
+          lockedAt: null,
+          errorCode:
+            error instanceof HandwritingWorkerException
+              ? error.code
+              : 'HANDWRITING_PRECHECK_FAILED',
+          availableAt: new Date(
+            Date.now() + Math.min(attempts * 60_000, 300_000),
+          ),
+        },
+      });
+    }
   }
 
   async confirm(user: User, profileId: string): Promise<void> {
@@ -346,6 +550,9 @@ export class AutomatedHandwritingService
       where: {
         attempts: { lt: 5 },
         storageKey: { not: null },
+        // Hard payment gate: no confirmed setup payment — no SFF generation,
+        // even if PENDING was set by hand.
+        paidAt: { not: null },
         availableAt: { lte: new Date() },
         OR: [
           { status: HandwritingPreparationStatus.PENDING },
@@ -358,12 +565,13 @@ export class AutomatedHandwritingService
       orderBy: { createdAt: 'asc' },
       include: { profile: true },
     });
-    if (job === null || job.storageKey === null) return;
+    if (job === null || job.storageKey === null || job.paidAt === null) return;
     const claimed = await this.prisma.handwritingPreparation.updateMany({
       where: {
         id: job.id,
         attempts: job.attempts,
         storageKey: job.storageKey,
+        paidAt: { not: null },
         OR: [
           { status: HandwritingPreparationStatus.PENDING },
           {
@@ -396,30 +604,30 @@ export class AutomatedHandwritingService
         );
       }
     } catch (error) {
-      const correctable =
+      if (
         error instanceof HandwritingWorkerException &&
-        [
-          'INVALID_PDF_SIZE',
-          'INVALID_PDF',
-          'PAGE_COUNT_MISMATCH',
-          'TEMPLATE_REFERENCE_MISMATCH',
-          'MARKERS_NOT_FOUND',
-        ].includes(error.code);
-      if (correctable && error instanceof HandwritingWorkerException) {
-        await this.prisma.handwritingPreparation.update({
-          where: { id: job.id },
-          data: {
-            status: HandwritingPreparationStatus.NEEDS_SAMPLES,
-            storageKey: null,
-            lockedAt: null,
-            errorCode: error.code,
-            preview: error.details as Prisma.InputJsonValue,
-          },
+        CORRECTABLE_WORKER_ERRORS.has(error.code)
+      ) {
+        await this.prisma.$transaction(async (transaction) => {
+          const status = await this.correctionStatus(transaction, job);
+          await transaction.handwritingPreparation.update({
+            where: { id: job.id },
+            data: {
+              status,
+              storageKey: null,
+              lockedAt: null,
+              errorCode: error.code,
+              preview: error.details as Prisma.InputJsonValue,
+            },
+          });
+          if (status === HandwritingPreparationStatus.FAILED) {
+            await this.notifyAdminSetupFailed(transaction, job, error.code);
+          }
         });
         return;
       }
       await this.retryOrFail(
-        job.id,
+        job,
         job.attempts + 1,
         error instanceof HandwritingWorkerException
           ? error.code
@@ -543,6 +751,19 @@ export class AutomatedHandwritingService
           skipDuplicates: true,
         });
       }
+      await transaction.adminAuditEvent.create({
+        data: {
+          actorUserId: user.id,
+          action: 'HANDWRITING_ASSET_ACTIVATED',
+          entityType: 'HandwritingProfile',
+          entityId: profile.id,
+          metadata: {
+            handwritingAssetId: created.id,
+            assetVersion: created.version,
+            assetChecksum: created.sha256,
+          },
+        },
+      });
       await transaction.botNotification.upsert({
         where: {
           idempotencyKey: `handwriting-ready:${profile.id}:${created.version}`,
@@ -563,10 +784,18 @@ export class AutomatedHandwritingService
     report: HandwritingQualityReport,
   ): Promise<void> {
     await this.prisma.$transaction(async (transaction) => {
+      const status = await this.correctionStatus(transaction, job);
+      if (status === HandwritingPreparationStatus.FAILED) {
+        await this.notifyAdminSetupFailed(
+          transaction,
+          job,
+          'GLYPH_CORRECTION_REQUIRED',
+        );
+      }
       await transaction.handwritingPreparation.update({
         where: { id: job.id },
         data: {
-          status: HandwritingPreparationStatus.NEEDS_SAMPLES,
+          status,
           storageKey: null,
           lockedAt: null,
           errorCode: 'GLYPH_CORRECTION_REQUIRED',
@@ -591,6 +820,7 @@ export class AutomatedHandwritingService
             profileName: job.profile.name,
             problems: report.problems.slice(0, 20),
             missingGlyphs: report.missingGlyphs.slice(0, 40),
+            retriesExhausted: status === HandwritingPreparationStatus.FAILED,
           } as unknown as Prisma.InputJsonValue,
         },
         update: {},
@@ -674,24 +904,214 @@ export class AutomatedHandwritingService
   }
 
   private async retryOrFail(
-    preparationId: string,
+    job: ProcessingJob,
     attempts: number,
     errorCode: string,
   ): Promise<void> {
-    await this.prisma.handwritingPreparation.update({
-      where: { id: preparationId },
-      data: {
-        status:
-          attempts >= 5
+    const failed = attempts >= MAX_JOB_ATTEMPTS;
+    await this.prisma.$transaction(async (transaction) => {
+      await transaction.handwritingPreparation.update({
+        where: { id: job.id },
+        data: {
+          status: failed
             ? HandwritingPreparationStatus.FAILED
             : HandwritingPreparationStatus.PENDING,
-        lockedAt: null,
-        errorCode,
-        availableAt: new Date(
-          Date.now() + Math.min(attempts * 60_000, 300_000),
-        ),
+          lockedAt: null,
+          errorCode,
+          availableAt: new Date(
+            Date.now() + Math.min(attempts * 60_000, 300_000),
+          ),
+        },
+      });
+      if (failed) {
+        await this.notifyAdminSetupFailed(transaction, job, errorCode);
+      }
+    });
+  }
+
+  private async savePrecheckPassed(
+    job: ProcessingJob,
+    report: unknown,
+  ): Promise<void> {
+    const setupPriceKgs = await this.setupPrice(job.profileId);
+    await this.prisma.$transaction(async (transaction) => {
+      const fresh = await transaction.handwritingPreparation.findUnique({
+        where: { id: job.id },
+        select: { paidAt: true },
+      });
+      const paid = fresh?.paidAt != null;
+      const status = paid
+        ? HandwritingPreparationStatus.PENDING
+        : HandwritingPreparationStatus.AWAITING_PAYMENT;
+      const moved = await transaction.handwritingPreparation.updateMany({
+        where: {
+          id: job.id,
+          status: HandwritingPreparationStatus.PRECHECKING,
+          storageKey: job.storageKey,
+        },
+        data: {
+          status,
+          lockedAt: null,
+          attempts: 0,
+          availableAt: new Date(),
+          errorCode: null,
+          missingGlyphs: [],
+          preview: { stage: 'PRECHECK', report } as Prisma.InputJsonValue,
+        },
+      });
+      if (moved.count !== 1) return;
+      const key = this.uploadKey(job);
+      await transaction.adminAuditEvent.create({
+        data: {
+          actorUserId: job.ownerId,
+          action: 'HANDWRITING_PRECHECK_PASSED',
+          entityType: 'HandwritingProfile',
+          entityId: job.profileId,
+          metadata: { preparationId: job.id, nextStatus: status },
+        },
+      });
+      await transaction.botNotification.upsert({
+        where: { idempotencyKey: `handwriting-precheck-passed:${key}` },
+        create: {
+          userId: job.ownerId,
+          type: 'HANDWRITING_PRECHECK_PASSED',
+          idempotencyKey: `handwriting-precheck-passed:${key}`,
+          payload: {
+            profileId: job.profileId,
+            profileName: job.profile.name,
+            setupPaid: paid,
+            setupPriceKgs,
+          },
+        },
+        update: {},
+      });
+    });
+  }
+
+  private async savePrecheckCorrection(
+    job: ProcessingJob,
+    problems: HandwritingQualityProblem[],
+  ): Promise<void> {
+    await this.prisma.$transaction(async (transaction) => {
+      const status = await this.correctionStatus(transaction, job);
+      const moved = await transaction.handwritingPreparation.updateMany({
+        where: {
+          id: job.id,
+          status: HandwritingPreparationStatus.PRECHECKING,
+          storageKey: job.storageKey,
+        },
+        data: {
+          status,
+          storageKey: null,
+          lockedAt: null,
+          errorCode: 'TEMPLATE_PRECHECK_FAILED',
+          preview: {
+            stage: 'PRECHECK',
+            problems: problems.slice(0, 40),
+          } as unknown as Prisma.InputJsonValue,
+        },
+      });
+      if (moved.count !== 1) return;
+      if (status === HandwritingPreparationStatus.FAILED) {
+        await this.notifyAdminSetupFailed(
+          transaction,
+          job,
+          'TEMPLATE_PRECHECK_FAILED',
+        );
+      }
+      const key = this.uploadKey(job);
+      await transaction.botNotification.upsert({
+        where: { idempotencyKey: `handwriting-precheck-correction:${key}` },
+        create: {
+          userId: job.ownerId,
+          type: 'HANDWRITING_NEEDS_CORRECTION',
+          idempotencyKey: `handwriting-precheck-correction:${key}`,
+          payload: {
+            stage: 'PRECHECK',
+            profileId: job.profileId,
+            profileName: job.profile.name,
+            problems: problems.slice(0, 20),
+            missingGlyphs: [],
+            retriesExhausted: status === HandwritingPreparationStatus.FAILED,
+          } as unknown as Prisma.InputJsonValue,
+        },
+        update: {},
+      });
+    });
+  }
+
+  /**
+   * Corrections after payment are free up to HANDWRITING_MAX_PAID_RETRIES
+   * re-uploads; once they are used up the preparation fails and goes to the
+   * administrator instead of asking the client for yet another PDF.
+   */
+  private async correctionStatus(
+    transaction: TransactionClient,
+    job: Pick<HandwritingPreparation, 'id' | 'paidAt'>,
+  ): Promise<HandwritingPreparationStatus> {
+    if (job.paidAt === null) return HandwritingPreparationStatus.NEEDS_SAMPLES;
+    return (await this.paidUploadCount(transaction, job)) >= this.maxPaidRetries
+      ? HandwritingPreparationStatus.FAILED
+      : HandwritingPreparationStatus.NEEDS_SAMPLES;
+  }
+
+  /** Client PDF uploads made after the setup payment (= paid retries). */
+  private paidUploadCount(
+    client: Pick<TransactionClient, 'handwritingSourceFile'>,
+    preparation: Pick<HandwritingPreparation, 'id' | 'paidAt'>,
+  ): Promise<number> {
+    if (preparation.paidAt === null) return Promise.resolve(0);
+    return client.handwritingSourceFile.count({
+      where: {
+        preparationId: preparation.id,
+        kind: HandwritingSourceKind.CLIENT_PDF,
+        createdAt: { gt: preparation.paidAt },
       },
     });
+  }
+
+  private async notifyAdminSetupFailed(
+    transaction: TransactionClient,
+    job: ProcessingJob,
+    errorCode: string,
+  ): Promise<void> {
+    if (job.paidAt === null) return;
+    const admin = await transaction.user.findFirst({
+      where: { role: 'ADMIN', isBlocked: false },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+    if (admin === null) return;
+    const idempotencyKey = `handwriting-setup-failed:${this.uploadKey(job)}`;
+    await transaction.botNotification.upsert({
+      where: { idempotencyKey },
+      create: {
+        userId: admin.id,
+        type: 'HANDWRITING_SETUP_FAILED',
+        idempotencyKey,
+        payload: {
+          profileId: job.profileId,
+          profileName: job.profile.name,
+          ownerId: job.ownerId,
+          errorCode,
+        },
+      },
+      update: {},
+    });
+  }
+
+  private uploadKey(job: Pick<HandwritingPreparation, 'id' | 'storageKey'>) {
+    return createHash('sha256')
+      .update(`${job.id}:${job.storageKey ?? ''}`)
+      .digest('hex')
+      .slice(0, 32);
+  }
+
+  private async assertSetupPaid(admin: User, profileId: string): Promise<void> {
+    const profile = await this.getForAdmin(admin, profileId);
+    if (profile.preparation?.paidAt == null) {
+      throw new ConflictException('Handwriting setup is not paid');
+    }
   }
 
   private async readLimited(

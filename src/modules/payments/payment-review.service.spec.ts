@@ -25,7 +25,7 @@ function user(id: string, role: UserRole) {
   } as never;
 }
 
-function harness(orderUserId: string) {
+function harness(orderUserId: string, priceSnapshot: unknown = {}) {
   const attempt = {
     id: 'attempt-1',
     publicId: 'attempt-public',
@@ -41,6 +41,7 @@ function harness(orderUserId: string) {
       paymentMethod: 'BANK_CARD',
       orderId: 'order-1',
       expiresAt: new Date('2026-11-16T11:00:00Z'),
+      priceSnapshot,
       order: {
         id: 'order-1',
         userId: orderUserId,
@@ -201,5 +202,42 @@ describe('PaymentReviewService self-review policy', () => {
       ),
     ).rejects.toThrow('Administrator access required');
     expect(h.prisma.$transaction).not.toHaveBeenCalled();
+  });
+});
+
+describe('PaymentReviewService custom handwriting setup', () => {
+  const admin = user(ADMIN_ID, UserRole.ADMIN);
+  const setupSnapshot = {
+    breakdown: {
+      lineItems: [
+        { kind: 'TARIFF', ruleCode: 'tariff:tv' },
+        { kind: 'HANDWRITING_SETUP', ruleCode: 'handwriting-setup:profile-a' },
+      ],
+    },
+  };
+
+  it('emits handwriting.setup-paid.v1 when the invoice carries the setup line', async () => {
+    const h = harness(CLIENT_ID, setupSnapshot);
+    await h.service.confirm(admin, 'attempt-public');
+    expect(h.tx.outboxMessage.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        eventType: 'handwriting.setup-paid.v1',
+        aggregateId: 'invoice-1',
+        idempotencyKey: 'handwriting.setup-paid:invoice-1',
+        payload: expect.objectContaining({
+          invoiceId: 'invoice-1',
+          reviewedByUserId: ADMIN_ID,
+        }),
+      }),
+    });
+  });
+
+  it('does not emit the setup event for an invoice without the setup line', async () => {
+    const h = harness(CLIENT_ID);
+    await h.service.confirm(admin, 'attempt-public');
+    expect(h.tx.outboxMessage.create).toHaveBeenCalledTimes(1);
+    expect(h.tx.outboxMessage.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ eventType: 'payment.confirmed.v1' }),
+    });
   });
 });

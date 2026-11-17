@@ -306,7 +306,7 @@ def _decode_template_qr(gray: Any, detector: Any, cv2: Any) -> str:
     return ""
 
 
-def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any) -> tuple[dict[str, Any] | None, str | None]:
+def _cell_crop(aligned: Any, cell: Any) -> Any | None:
     pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
     pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
     inset_x = 2.2
@@ -316,11 +316,23 @@ def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any)
     x2 = int((cell.x_mm + cell.width_mm - inset_x) * pixels_per_mm_x)
     y1 = int((cell.y_mm + top_inset) * pixels_per_mm_y)
     y2 = int((cell.y_mm + cell.height_mm - bottom_inset) * pixels_per_mm_y)
+    if x1 < 0 or y1 < 0 or x2 > aligned.shape[1] or y2 > aligned.shape[0]:
+        return None
     crop = aligned[y1:y2, x1:x2]
-    if crop.size == 0:
-        return None, "CELL_OUTSIDE_PAGE"
+    return crop if crop.size > 0 else None
+
+
+def _cell_ink(crop: Any, cv2: Any) -> Any:
     normalized = cv2.divide(crop, cv2.GaussianBlur(crop, (0, 0), 21), scale=255)
     _, ink = cv2.threshold(normalized, 105, 255, cv2.THRESH_BINARY_INV)
+    return ink
+
+
+def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any) -> tuple[dict[str, Any] | None, str | None]:
+    crop = _cell_crop(aligned, cell)
+    if crop is None:
+        return None, "CELL_OUTSIDE_PAGE"
+    ink = _cell_ink(crop, cv2)
     ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(ink, 8)
     minimum_area = max(12, int(crop.size * 0.00035))
@@ -389,6 +401,72 @@ def _preview(asset: dict[str, Any], output: Path, pil: Any) -> None:
         cursor_y += 155
     output.parent.mkdir(parents=True, exist_ok=True)
     image.save(output, "PNG", optimize=True)
+
+
+PRECHECK_EMPTY_CELL_LIMIT = 0.10
+
+
+def precheck_pdf(input_pdf: Path, reference: str, output_report: Path, check_empty_cells: bool = True) -> dict[str, Any]:
+    """Fast pre-payment check: QR reference, page markers, page count/order.
+
+    Never extracts glyphs, never vectorizes and never writes an SFF asset.
+    """
+    cv2, pdfium, np, _, _, _ = _dependencies()
+    if not input_pdf.is_file() or input_pdf.stat().st_size <= 0 or input_pdf.stat().st_size > MAX_INPUT_BYTES:
+        raise ProcessingError("INVALID_PDF_SIZE", "PDF size is outside the allowed range")
+    try:
+        document = pdfium.PdfDocument(str(input_pdf))
+    except Exception as error:
+        raise ProcessingError("INVALID_PDF", "PDF cannot be opened") from error
+    specifications = pages()
+    expected_pages = len(specifications) + 2
+    page_count = len(document)
+    problems: list[dict[str, Any]] = []
+    total_cells = 0
+    empty_cells = 0
+    if page_count != expected_pages:
+        problems.append({"page": None, "character": None, "code": "PAGE_COUNT_MISMATCH"})
+    else:
+        qr_detector = cv2.QRCodeDetector()
+        for page_number in range(1, expected_pages + 1):
+            bitmap = document[page_number - 1].render(scale=RENDER_DPI / 72.0, grayscale=True)
+            gray = np.asarray(bitmap.to_numpy())
+            if gray.ndim == 3:
+                gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+            expected_qr = f"HWSFF|{TEMPLATE_VERSION}|{reference}|{page_number}|{expected_pages}"
+            if _decode_template_qr(gray, qr_detector, cv2) != expected_qr:
+                problems.append({"page": page_number, "character": None, "code": "TEMPLATE_REFERENCE_MISMATCH"})
+                continue
+            try:
+                aligned = _align_page(gray, cv2, np)
+            except ProcessingError as error:
+                problems.append({"page": page_number, "character": None, "code": error.code})
+                continue
+            if 2 <= page_number <= len(specifications) + 1:
+                for cell in specifications[page_number - 2].cells:
+                    crop = _cell_crop(aligned, cell)
+                    if crop is None:
+                        problems.append({"page": page_number, "character": cell.character, "code": "CELL_OUTSIDE_PAGE"})
+                        continue
+                    total_cells += 1
+                    if check_empty_cells and int(np.count_nonzero(_cell_ink(crop, cv2))) < crop.size * 0.003:
+                        empty_cells += 1
+    document.close()
+    if check_empty_cells and total_cells > 0 and empty_cells / total_cells > PRECHECK_EMPTY_CELL_LIMIT:
+        problems.append({"page": None, "character": None, "code": "TOO_MANY_EMPTY_CELLS"})
+    report = {
+        "schemaVersion": 1,
+        "templateVersion": TEMPLATE_VERSION,
+        "reference": reference,
+        "pageCount": page_count,
+        "expectedPageCount": expected_pages,
+        "checkedCellCount": total_cells,
+        "emptyCellCount": empty_cells,
+        "problems": problems,
+    }
+    output_report.parent.mkdir(parents=True, exist_ok=True)
+    output_report.write_text(json.dumps(report, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    return {"status": "NEEDS_CORRECTION" if problems else "OK", **report}
 
 
 def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_preview: Path, output_report: Path) -> dict[str, Any]:
@@ -487,6 +565,11 @@ def main() -> int:
     template = subparsers.add_parser("generate-template")
     template.add_argument("--reference", required=True)
     template.add_argument("--output", type=Path, required=True)
+    precheck = subparsers.add_parser("precheck")
+    precheck.add_argument("--input", type=Path, required=True)
+    precheck.add_argument("--reference", required=True)
+    precheck.add_argument("--output-report", type=Path, required=True)
+    precheck.add_argument("--skip-empty-cells-check", action="store_true")
     process = subparsers.add_parser("process")
     process.add_argument("--input", type=Path, required=True)
     process.add_argument("--reference", required=True)
@@ -500,6 +583,8 @@ def main() -> int:
             result = {"status": "OK", "templateVersion": TEMPLATE_VERSION, "characterCount": len(all_characters())}
         elif arguments.command == "generate-template":
             result = generate_template(arguments.reference, arguments.output)
+        elif arguments.command == "precheck":
+            result = precheck_pdf(arguments.input, arguments.reference, arguments.output_report, not arguments.skip_empty_cells_check)
         else:
             result = process_pdf(arguments.input, arguments.reference, arguments.output_sff, arguments.output_preview, arguments.output_report)
         print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))

@@ -216,6 +216,139 @@ describe('PricingApplicationService', () => {
     ).rejects.toThrow('EXPRESS_PRICING_UNAVAILABLE');
   });
 
+  describe('custom handwriting setup before generation', () => {
+    function customOrder(
+      now: Date,
+      preparation: { status: string; paidAt: Date | null },
+      urgency: 'STANDARD' | 'EXPRESS' = 'STANDARD',
+    ) {
+      const order = freeA4Order(now);
+      return {
+        ...order,
+        urgency,
+        capacityReservations: [{ ...order.capacityReservations[0], urgency }],
+        handwritingProfile: {
+          id: 'custom-1',
+          name: 'Мой почерк',
+          type: 'CUSTOM',
+          ownerId: 'user-id',
+          status: 'DRAFT',
+          preparation: { ...preparation, sourceFiles: [{ id: 'pdf-1' }] },
+          assets: [],
+        },
+      };
+    }
+
+    function customService(now: Date, order: unknown) {
+      const { prisma, create } = quotePrisma(now);
+      prisma.order.findUnique.mockResolvedValue(order as never);
+      const rules = freeA4ReleaseRules();
+      prisma.pricingConfigurationVersion.findFirst.mockResolvedValue({
+        id: 'pricing-1',
+        version: 3,
+        rules: {
+          ...rules,
+          handwritingCoefficients: {
+            ...rules.handwritingCoefficients,
+            [CUSTOM_HANDWRITING_PRICING_KEY]: '1',
+          },
+          customHandwritingSetupPrices: {
+            [CUSTOM_HANDWRITING_PRICING_KEY]: '1500',
+          },
+        },
+      } as never);
+      return {
+        service: new PricingApplicationService(
+          prisma as never,
+          new PricingService(),
+        ),
+        create,
+        invoiceLookup: prisma.invoice.findMany,
+      };
+    }
+
+    type Quote = {
+      breakdown: { lineItems: { kind: string; ruleCode: string }[] };
+    };
+
+    it('prices an order whose font awaits the setup payment, with the setup line', async () => {
+      const now = new Date();
+      const { service } = customService(
+        now,
+        customOrder(now, { status: 'AWAITING_PAYMENT', paidAt: null }),
+      );
+
+      const quote = (await service.createQuote(
+        { id: 'user-id' } as never,
+        'order-1',
+        now,
+      )) as unknown as Quote;
+
+      expect(quote.breakdown.lineItems).toContainEqual(
+        expect.objectContaining({
+          kind: 'HANDWRITING_SETUP',
+          ruleCode: 'handwriting-setup:custom-1',
+        }),
+      );
+    });
+
+    it('does not charge the setup again once preparation.paidAt is set', async () => {
+      const now = new Date();
+      const { service, invoiceLookup } = customService(
+        now,
+        customOrder(now, { status: 'PENDING', paidAt: new Date() }),
+      );
+
+      const quote = (await service.createQuote(
+        { id: 'user-id' } as never,
+        'order-1',
+        now,
+      )) as unknown as Quote;
+
+      expect(
+        quote.breakdown.lineItems.some(
+          (item) => item.kind === 'HANDWRITING_SETUP',
+        ),
+      ).toBe(false);
+      expect(invoiceLookup).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            priceSnapshot: expect.anything(),
+          }),
+        }),
+      );
+    });
+
+    it('refuses a font whose template has not passed the precheck yet', async () => {
+      const now = new Date();
+      for (const status of ['AWAITING_UPLOAD', 'PRECHECKING', 'PENDING']) {
+        const { service } = customService(
+          now,
+          customOrder(now, { status, paidAt: null }),
+        );
+        await expect(
+          service.createQuote({ id: 'user-id' } as never, 'order-1', now),
+        ).rejects.toThrow('ORDER_HANDWRITING_UNAVAILABLE');
+      }
+    });
+
+    it('keeps EXPRESS forbidden for a font that is not ready', async () => {
+      const now = new Date();
+      const { service } = customService(
+        now,
+        customOrder(
+          now,
+          { status: 'AWAITING_PAYMENT', paidAt: null },
+          'EXPRESS',
+        ),
+      );
+
+      await expect(
+        service.createQuote({ id: 'user-id' } as never, 'order-1', now),
+      ).rejects.toThrow('Express requires a ready handwriting asset');
+    });
+  });
+
   it('recognizes a paid setup only for the same custom handwriting profile', async () => {
     const findMany = jest.fn().mockResolvedValue([
       {

@@ -16,6 +16,10 @@ import {
   PricingAdjustmentStatus,
   UserRole,
 } from '../../generated/prisma/enums.js';
+import {
+  HANDWRITING_SETUP_PAID_EVENT,
+  handwritingSetupProfileIds,
+} from '../handwriting/handwriting-setup-line.js';
 import { PrismaService } from '../../database/prisma.service.js';
 
 function validateRejectionMessage(
@@ -274,6 +278,24 @@ export class PaymentReviewService {
             },
           },
         }),
+        // Setup of a custom handwriting is paid → unlock SFF generation.
+        ...(handwritingSetupProfileIds(attempt.invoice.priceSnapshot).length > 0
+          ? [
+              transaction.outboxMessage.create({
+                data: {
+                  eventType: HANDWRITING_SETUP_PAID_EVENT,
+                  aggregateType: 'Invoice',
+                  aggregateId: attempt.invoiceId,
+                  idempotencyKey: `handwriting.setup-paid:${attempt.invoiceId}`,
+                  payload: {
+                    invoiceId: attempt.invoiceId,
+                    orderId: attempt.invoice.orderId,
+                    reviewedByUserId: admin.id,
+                  },
+                },
+              }),
+            ]
+          : []),
         transaction.paymentJob.create({
           data: {
             type: PaymentJobType.SEND_PAYMENT_RESULT_NOTIFICATION,

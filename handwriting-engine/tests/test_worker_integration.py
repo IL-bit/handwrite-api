@@ -10,7 +10,7 @@ try:
     from PIL import Image, ImageDraw
 
     from template_spec import PAGE_HEIGHT_MM, PAGE_WIDTH_MM, pages
-    from worker import ProcessingError, generate_template, process_pdf
+    from worker import ProcessingError, generate_template, precheck_pdf, process_pdf
 
     DEPENDENCIES_AVAILABLE = True
 except ImportError:
@@ -82,6 +82,105 @@ class WorkerIntegrationTest(unittest.TestCase):
             self.assertTrue(
                 any(problem["code"] == "EMPTY_CELL" for problem in result["problems"])
             )
+
+    def test_precheck_accepts_own_blank_template_by_markers_and_qr(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template.pdf"
+            generate_template("TESTREFERENCE", template)
+
+            result = precheck_pdf(
+                template, "TESTREFERENCE", root / "precheck.json", check_empty_cells=False
+            )
+
+            self.assertEqual("OK", result["status"], result["problems"])
+            self.assertTrue((root / "precheck.json").is_file())
+            self.assertEqual(
+                ["precheck.json", "template.pdf"],
+                sorted(path.name for path in root.iterdir()),
+            )
+
+    def test_precheck_reports_blank_cells_without_marker_problems(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template.pdf"
+            generate_template("TESTREFERENCE", template)
+
+            result = precheck_pdf(template, "TESTREFERENCE", root / "precheck.json")
+
+            self.assertEqual("NEEDS_CORRECTION", result["status"])
+            self.assertEqual(
+                ["TOO_MANY_EMPTY_CELLS"],
+                [problem["code"] for problem in result["problems"]],
+            )
+
+    def test_precheck_rejects_foreign_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template.pdf"
+            generate_template("FIRSTREFERENCE", template)
+
+            result = precheck_pdf(
+                template, "OTHERREFERENCE", root / "precheck.json", check_empty_cells=False
+            )
+
+            self.assertEqual("NEEDS_CORRECTION", result["status"])
+            self.assertTrue(
+                all(
+                    problem["code"] == "TEMPLATE_REFERENCE_MISMATCH"
+                    for problem in result["problems"]
+                )
+            )
+
+    def test_precheck_reports_cropped_page_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template.pdf"
+            cropped = root / "cropped.pdf"
+            generate_template("TESTREFERENCE", template)
+            document = pdfium.PdfDocument(str(template))
+            images: list[Image.Image] = []
+            for page_index in range(len(document)):
+                image = document[page_index].render(scale=300 / 72).to_pil().convert("RGB")
+                if page_index == 1:
+                    draw = ImageDraw.Draw(image)
+                    # Cut off the bottom of the page together with its markers.
+                    draw.rectangle(
+                        (0, int(image.height * 0.9), image.width, image.height),
+                        fill="white",
+                    )
+                images.append(image)
+            document.close()
+            images[0].save(
+                cropped, "PDF", save_all=True, append_images=images[1:], resolution=300
+            )
+
+            result = precheck_pdf(
+                cropped, "TESTREFERENCE", root / "precheck.json", check_empty_cells=False
+            )
+
+            self.assertEqual("NEEDS_CORRECTION", result["status"])
+            self.assertIn(
+                {"page": 2, "character": None, "code": "MARKERS_NOT_FOUND"},
+                result["problems"],
+            )
+            self.assertFalse(any(root.glob("*.sff.json")))
+
+    def test_precheck_reports_page_count_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template.pdf"
+            incomplete = root / "incomplete.pdf"
+            generate_template("TESTREFERENCE", template)
+            document = pdfium.PdfDocument(str(template))
+            first_page = document[0].render(scale=150 / 72).to_pil().convert("RGB")
+            first_page.save(incomplete, "PDF", resolution=150)
+            document.close()
+
+            result = precheck_pdf(incomplete, "TESTREFERENCE", root / "precheck.json")
+
+            self.assertEqual("NEEDS_CORRECTION", result["status"])
+            self.assertEqual("PAGE_COUNT_MISMATCH", result["problems"][0]["code"])
 
     def test_synthetic_pen_strokes_produce_valid_sff_and_preview(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

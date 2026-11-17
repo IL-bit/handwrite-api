@@ -5,24 +5,36 @@
 Handwriting Engine остаётся частью модульного монолита. Telegram handler только принимает PDF и создаёт долговечную задачу в `HandwritingPreparation`. Тяжёлая обработка выполняется фоновым worker-циклом и отдельным Python-процессом.
 
 ```text
-Telegram → AutomatedHandwritingService → private Storage
+Telegram: имя шрифта → персональный PDF-шаблон (templateSentAt)
                     ↓
-          HandwritingPreparation (DB job)
+AutomatedHandwritingService → private Storage (CLIENT_PDF)
                     ↓
-       HandwritingProcessingEngine → Python worker
+     PRECHECKING: worker.py precheck (QR, маркеры, страницы)
+                    ↓
+     AWAITING_PAYMENT — счёт заказа со строкой HANDWRITING_SETUP
+                    ↓
+     admin подтверждает оплату → outbox handwriting.setup-paid.v1
+                    ↓
+     HandwritingSetupPaymentHandler: paidAt, AWAITING_PAYMENT → PENDING
+                    ↓
+       HandwritingProcessingEngine → worker.py process
                     ↓
        quality report + SFF + PNG preview
                     ↓
           подтверждение пользователя
                     ↓
-        ACTIVE HandwritingAsset → Compiler
+        ACTIVE HandwritingAsset → Compiler (заказ разблокирован)
 ```
+
+**Правило: нет `paidAt` — нет генерации.** `processNext` выбирает и захватывает задачи только с `paidAt IS NOT NULL`, поэтому даже вручную выставленный `PENDING` без оплаты не превращается в SFF. Операторский fallback (`acceptTtf`, `acceptEngineeringAsset`) тоже требует `paidAt`.
 
 Отдельный брокер сообщений для MVP не нужен: PostgreSQL уже хранит статус, число попыток, `availableAt` и `lockedAt`. После перезапуска задача со старым lock снова забирается worker-ом. Захват выполняется условным `updateMany`, поэтому два экземпляра приложения не должны обработать одну версию одновременно.
 
 ## Границы ответственности
 
-- `AutomatedHandwritingService` — пользовательский сценарий, статусы, ownership, публикация asset и снятие production hold.
+- `AutomatedHandwritingService` — пользовательский сценарий, отправка шаблона, предпроверка, статусы, ownership, публикация asset и снятие production hold.
+- `HandwritingSetupPaymentHandler` — превращает подтверждённую оплату строки `HANDWRITING_SETUP` в ключ генерации (`paidAt`).
+- `handwriting-preparation-state.ts` — единая таблица переходов статусов подготовки.
 - `HandwritingProcessingEngine` — безопасный запуск фиксированного Python CLI, временный workspace и проверка результата.
 - `worker.py` — PDF rasterization, QR/marker alignment, извлечение glyph, skeletonization, SFF и preview.
 - `HandwritingFontProvider` — независимое чтение активной версии для compiler.
