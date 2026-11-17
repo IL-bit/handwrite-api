@@ -103,3 +103,25 @@ export function describeProductionFailure(
   if (code === null || code === undefined) return null;
   return FAILURE_HINTS.find(([pattern]) => pattern.test(code))?.[1] ?? null;
 }
+
+const MARK_READY_CONFLICTS: Record<string, string> = {
+  'Production job must be in work first':
+    'Сначала переведите задание в работу («▶️ В работу»).',
+  'Production job was changed':
+    'Задание уже изменилось — экран обновлён, проверьте статус и нажмите ещё раз.',
+  'Active production run is required':
+    'Нет активного запуска — переведите задание в работу заново.',
+  'Plotter agent is printing this job':
+    'Задание сейчас печатает плоттер-агент — дождитесь окончания или прервите печать.',
+  'Production run has a failed operation':
+    'В запуске есть операция с ошибкой — задание нельзя отметить готовым.',
+  'Production state was changed':
+    'Задание изменилось одновременно с нажатием — обновите экран и попробуйте ещё раз.',
+};
+
+/** Operator-facing text for a «✅ Готово» conflict. */
+export function describeMarkReadyConflict(message: string): string {
+  return (
+    MARK_READY_CONFLICTS[message] ?? 'Не удалось отметить задание готовым.'
+  );
+}

@@ -9,6 +9,7 @@ import {
 import { Prisma, type User } from '../../generated/prisma/client.js';
 import {
   OrderStatus,
+  PlotterAssignmentStatus,
   ProductionArtifactKind,
   ProductionJobStatus,
   ProductionOperationStatus,
@@ -18,6 +19,22 @@ import {
 import { PrismaService } from '../../database/prisma.service.js';
 import { STORAGE_PORT, type StoragePort } from '../storage/storage.port.js';
 import type { OperatorChecklist } from './production.types.js';
+
+/** Agent assignment states in which the plotter no longer holds the run. */
+const TERMINAL_ASSIGNMENT_STATUSES: ReadonlySet<PlotterAssignmentStatus> =
+  new Set<PlotterAssignmentStatus>([
+    PlotterAssignmentStatus.COMPLETED,
+    PlotterAssignmentStatus.FAILED,
+    PlotterAssignmentStatus.ABORTED,
+  ]);
+
+export interface MarkJobReadyResult {
+  orderId: string;
+  /** false when the job was already finished (repeated click). */
+  changed: boolean;
+  /** Mandatory jobs of the order still not finished; 0 → order went to delivery. */
+  remainingMandatoryJobs: number;
+}
 
 function checklistComplete(checklist: OperatorChecklist): boolean {
   return Object.values(checklist).every((value) => value === true);
@@ -374,34 +391,11 @@ export class ProductionRunService {
       if (completedRun.count !== 1 || completedJob.count !== 1) {
         throw new ConflictException('Production state was changed');
       }
-      const unfinished = await transaction.productionJob.count({
-        where: {
-          orderId: run.productionJob.orderId,
-          isMandatory: true,
-          status: { not: ProductionJobStatus.FINISHED },
-        },
-      });
-      if (unfinished === 0) {
-        await transaction.order.updateMany({
-          where: {
-            id: run.productionJob.orderId,
-            status: OrderStatus.IN_PRODUCTION,
-          },
-          data: { status: OrderStatus.READY, version: { increment: 1 } },
-        });
-        await transaction.outboxMessage.create({
-          data: {
-            eventType: 'delivery.ready.v1',
-            aggregateType: 'Order',
-            aggregateId: run.productionJob.orderId,
-            idempotencyKey: `outbox:delivery:${run.productionJob.orderId}:ready`,
-            payload: {
-              orderId: run.productionJob.orderId,
-              completedAt: completedAt.toISOString(),
-            },
-          },
-        });
-      }
+      await this.completeOrderIfAllJobsFinished(
+        transaction,
+        run.productionJob.orderId,
+        completedAt,
+      );
       await transaction.orderEvent.create({
         data: {
           orderId: run.productionJob.orderId,
@@ -416,6 +410,187 @@ export class ProductionRunService {
         where: { id: run.id },
         include: { operations: { orderBy: { sequenceNumber: 'asc' } } },
       });
+    });
+  }
+
+  /**
+   * «✅ Готово»: the operator printed the job (by hand from the downloaded
+   * `.nc` files) and closes it in one step. Allowed only after «▶️ В работу»
+   * (job PRINTING): every open operation is completed, the run and the job
+   * finish, and — when no other mandatory job of the order is left — the
+   * order becomes READY and goes to delivery.
+   */
+  async markJobReady(
+    admin: User,
+    jobId: string,
+    expectedVersion: number,
+  ): Promise<MarkJobReadyResult> {
+    this.assertAdmin(admin);
+    return this.prisma.$transaction(
+      async (transaction) => {
+        const job = await transaction.productionJob.findUnique({
+          where: { id: jobId },
+          select: { id: true, orderId: true, status: true, version: true },
+        });
+        if (job === null) {
+          throw new NotFoundException('Production job not found');
+        }
+        if (job.status === ProductionJobStatus.FINISHED) {
+          return this.markReadyResult(transaction, job.orderId, false);
+        }
+        if (job.status !== ProductionJobStatus.PRINTING) {
+          throw new ConflictException('Production job must be in work first');
+        }
+        if (job.version !== expectedVersion) {
+          throw new ConflictException('Production job was changed');
+        }
+        const run = await transaction.productionRun.findFirst({
+          where: {
+            productionJobId: job.id,
+            status: {
+              in: [
+                ProductionRunStatus.READY,
+                ProductionRunStatus.RUNNING,
+                ProductionRunStatus.PAUSED,
+              ],
+            },
+          },
+          include: {
+            operations: { select: { id: true, status: true } },
+            plotterAssignment: { select: { status: true } },
+          },
+        });
+        if (run === null) {
+          throw new ConflictException('Active production run is required');
+        }
+        if (
+          run.plotterAssignment !== null &&
+          !TERMINAL_ASSIGNMENT_STATUSES.has(run.plotterAssignment.status)
+        ) {
+          throw new ConflictException('Plotter agent is printing this job');
+        }
+        if (
+          run.operations.some(
+            (operation) =>
+              operation.status === ProductionOperationStatus.FAILED,
+          )
+        ) {
+          throw new ConflictException('Production run has a failed operation');
+        }
+        const completedAt = new Date();
+        await transaction.productionOperation.updateMany({
+          where: {
+            productionRunId: run.id,
+            status: {
+              in: [
+                ProductionOperationStatus.PENDING,
+                ProductionOperationStatus.READY,
+                ProductionOperationStatus.RUNNING,
+              ],
+            },
+          },
+          data: {
+            status: ProductionOperationStatus.COMPLETED,
+            startedAt: completedAt,
+            completedAt,
+            confirmedByUserId: admin.id,
+          },
+        });
+        const completedRun = await transaction.productionRun.updateMany({
+          where: { id: run.id, status: run.status },
+          data: { status: ProductionRunStatus.COMPLETED, completedAt },
+        });
+        const completedJob = await transaction.productionJob.updateMany({
+          where: {
+            id: job.id,
+            status: ProductionJobStatus.PRINTING,
+            version: job.version,
+          },
+          data: {
+            status: ProductionJobStatus.FINISHED,
+            completedAt,
+            version: { increment: 1 },
+          },
+        });
+        if (completedRun.count !== 1 || completedJob.count !== 1) {
+          throw new ConflictException('Production state was changed');
+        }
+        await this.completeOrderIfAllJobsFinished(
+          transaction,
+          job.orderId,
+          completedAt,
+        );
+        await transaction.orderEvent.create({
+          data: {
+            orderId: job.orderId,
+            type: 'PRODUCTION_COMPLETED',
+            actorKind: 'ADMIN',
+            actorUserId: admin.id,
+            idempotencyKey: `production:${job.id}:completed`,
+            metadata: { productionJobId: job.id, runId: run.id, manual: true },
+          },
+        });
+        await transaction.adminAuditEvent.create({
+          data: {
+            actorUserId: admin.id,
+            action: 'MARK_PRODUCTION_READY',
+            entityType: 'ProductionJob',
+            entityId: job.id,
+            metadata: { runId: run.id, orderId: job.orderId },
+          },
+        });
+        return this.markReadyResult(transaction, job.orderId, true);
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+  }
+
+  private async markReadyResult(
+    transaction: Prisma.TransactionClient,
+    orderId: string,
+    changed: boolean,
+  ): Promise<MarkJobReadyResult> {
+    const remainingMandatoryJobs = await transaction.productionJob.count({
+      where: {
+        orderId,
+        isMandatory: true,
+        status: { not: ProductionJobStatus.FINISHED },
+      },
+    });
+    return { orderId, changed, remainingMandatoryJobs };
+  }
+
+  /**
+   * Once every mandatory job of the order is finished the order becomes
+   * READY and `delivery.ready.v1` hands it to delivery (idempotent key).
+   */
+  private async completeOrderIfAllJobsFinished(
+    transaction: Prisma.TransactionClient,
+    orderId: string,
+    completedAt: Date,
+  ): Promise<void> {
+    const unfinished = await transaction.productionJob.count({
+      where: {
+        orderId,
+        isMandatory: true,
+        status: { not: ProductionJobStatus.FINISHED },
+      },
+    });
+    if (unfinished !== 0) return;
+    await transaction.order.updateMany({
+      where: { id: orderId, status: OrderStatus.IN_PRODUCTION },
+      data: { status: OrderStatus.READY, version: { increment: 1 } },
+    });
+    await transaction.outboxMessage.upsert({
+      where: { idempotencyKey: `outbox:delivery:${orderId}:ready` },
+      create: {
+        eventType: 'delivery.ready.v1',
+        aggregateType: 'Order',
+        aggregateId: orderId,
+        idempotencyKey: `outbox:delivery:${orderId}:ready`,
+        payload: { orderId, completedAt: completedAt.toISOString() },
+      },
+      update: {},
     });
   }
 
