@@ -1,4 +1,9 @@
-import { compareQueueCandidates } from './production-queue.service.js';
+/* eslint-disable @typescript-eslint/require-await -- async mocks mirror Prisma */
+import { jest } from '@jest/globals';
+import {
+  compareQueueCandidates,
+  ProductionQueueService,
+} from './production-queue.service.js';
 import type { QueueCandidate } from './production.types.js';
 
 function candidate(
@@ -67,5 +72,85 @@ describe('production queue ordering', () => {
         compareQueueCandidates(jobs[index]!, jobs[index + 2]!, now),
       ).toBeLessThanOrEqual(0);
     }
+  });
+});
+
+describe('production queue attention lists', () => {
+  const at = (iso: string) => new Date(iso);
+
+  it('lists failed jobs that were not superseded by a later retry or reprint', async () => {
+    const findMany = jest.fn(async () => [
+      {
+        id: 'failed-alone',
+        status: 'FAILED',
+        failureCode: 'WORKSPACE_OUT_OF_BOUNDS',
+        createdAt: at('2026-11-17T10:00:00Z'),
+        order: {
+          publicId: 'order-a',
+          productionJobs: [
+            {
+              id: 'failed-alone',
+              status: 'FAILED',
+              createdAt: at('2026-11-17T10:00:00Z'),
+            },
+          ],
+        },
+      },
+      {
+        id: 'failed-reprinted',
+        status: 'FAILED',
+        failureCode: 'PEN_JAM',
+        createdAt: at('2026-11-17T09:00:00Z'),
+        order: {
+          publicId: 'order-b',
+          productionJobs: [
+            {
+              id: 'failed-reprinted',
+              status: 'FAILED',
+              createdAt: at('2026-11-17T09:00:00Z'),
+            },
+            {
+              id: 'reprint',
+              status: 'QUEUED',
+              createdAt: at('2026-11-17T11:00:00Z'),
+            },
+          ],
+        },
+      },
+    ]);
+    const service = new ProductionQueueService({
+      productionJob: { findMany },
+    } as never);
+
+    const attention = await service.listAttention();
+
+    expect(attention.map((job) => job.id)).toEqual(['failed-alone']);
+    expect(attention[0]).toMatchObject({
+      orderPublicId: 'order-a',
+      failureCode: 'WORKSPACE_OUT_OF_BOUNDS',
+    });
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ status: 'FAILED' }),
+      }),
+    );
+  });
+
+  it('lists paid orders that have no initial production job', async () => {
+    const findMany = jest.fn(async () => []);
+    const service = new ProductionQueueService({
+      order: { findMany },
+    } as never);
+
+    await service.listPaidWithoutJob();
+
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          status: { in: ['PAID', 'WAITING_FOR_HANDWRITING'] },
+          productionJobs: { none: { kind: 'INITIAL' } },
+        },
+      }),
+    );
   });
 });

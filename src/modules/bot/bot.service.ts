@@ -79,6 +79,7 @@ import {
 import type { PlotterProfileConfiguration } from '../production/production.types.js';
 import { describeAxisConvention } from '../production/workspace-placement.js';
 import {
+  describeProductionFailure,
   productionErrorCode,
   productionErrorDetail,
 } from '../production/production-errors.js';
@@ -1161,6 +1162,14 @@ export class BotService {
         update,
         user,
         productionDownload[1] ?? '',
+      );
+    }
+    const productionEnqueue = /^p:q:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (productionEnqueue !== null) {
+      return this.enqueuePaidOrderFromUi(
+        update,
+        user,
+        productionEnqueue[1] ?? '',
       );
     }
     const productionRetry = /^p:r:([a-z0-9-]{1,40})$/u.exec(callback);
@@ -7600,6 +7609,7 @@ export class BotService {
   private async showProductionQueue(
     update: ParsedBotUpdate,
     user: User,
+    notice?: string,
   ): Promise<BotResponse> {
     if (
       !(await this.adminGuard.canActivate(user.telegramId)) ||
@@ -7607,43 +7617,137 @@ export class BotService {
     ) {
       return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
     }
-    const jobs = await this.productionQueue.list();
-    if (jobs.length === 0) {
+    const [jobs, attention, paidWithoutJob] = await Promise.all([
+      this.productionQueue.list(),
+      this.productionQueue.listAttention(),
+      this.productionQueue.listPaidWithoutJob(),
+    ]);
+    const header = notice === undefined ? [] : [notice, ''];
+    if (
+      jobs.length === 0 &&
+      attention.length === 0 &&
+      paidWithoutJob.length === 0
+    ) {
       return this.screen(
         update,
-        '<b>🏭 Производство</b>\n\nОчередь пуста.',
+        [...header, '<b>🏭 Производство</b>', '', 'Очередь пуста.'].join('\n'),
         navigationKeyboard([], BOT_CALLBACKS.ADMIN_OPEN),
       );
     }
-    const lines = jobs.slice(0, 20).map((job) => {
-      const deadline =
-        job.requestedDeadline?.toISOString().replace('T', ' ').slice(0, 16) ??
-        'без срока';
-      const slack =
-        job.slackSeconds === null
-          ? 'n/a'
-          : `${Math.floor(job.slackSeconds / 60)} мин`;
-      return `${job.position}. ${job.orderPublicId} · ${job.status} · ${job.serviceClass} · срок ${deadline} · slack ${slack}`;
-    });
-    return this.screen(
-      update,
-      [
-        '<b>🏭 Очередь производства</b>',
-        '',
-        ...lines,
-        '',
-        'NC доступен только после VERIFIED hardware profile и server-side validation.',
-      ].join('\n'),
-      navigationKeyboard(
-        jobs.slice(0, 20).map((job) => [
+    const lines: string[] = [...header, '<b>🏭 Производство</b>'];
+    const rows: BotInlineKeyboard['inline_keyboard'] = [];
+
+    if (jobs.length > 0) {
+      lines.push('', '<b>Очередь</b>');
+      for (const job of jobs.slice(0, 20)) {
+        const deadline =
+          job.requestedDeadline?.toISOString().replace('T', ' ').slice(0, 16) ??
+          'без срока';
+        const slack =
+          job.slackSeconds === null
+            ? 'n/a'
+            : `${Math.floor(job.slackSeconds / 60)} мин`;
+        const warning = job.failureCode === null ? '' : ' ⚠️';
+        lines.push(
+          `${job.position}. ${escapeHtml(job.orderPublicId)} · ${job.status}${warning} · ${job.serviceClass} · срок ${deadline} · slack ${slack}`,
+        );
+        rows.push([
           {
-            text: `${job.position}. ${job.orderPublicId} · ${job.status}`,
+            text: `${job.position}. ${job.orderPublicId} · ${job.status}${warning}`,
             callback_data: `p:v:${job.id}`,
           },
-        ]),
-        BOT_CALLBACKS.ADMIN_OPEN,
-      ),
+        ]);
+      }
+    }
+
+    if (attention.length > 0) {
+      lines.push('', '<b>⚠️ Требуют внимания</b>');
+      for (const job of attention) {
+        const hint = describeProductionFailure(job.failureCode);
+        lines.push(
+          `• ${escapeHtml(job.orderPublicId)} · ${job.status} · <code>${escapeHtml(job.failureCode ?? 'UNKNOWN')}</code>${hint === null ? '' : `\n  ${escapeHtml(hint)}`}`,
+        );
+        rows.push([
+          {
+            text: `⚠️ ${job.orderPublicId} · ${job.failureCode ?? job.status}`,
+            callback_data: `p:v:${job.id}`,
+          },
+        ]);
+      }
+    }
+
+    if (paidWithoutJob.length > 0) {
+      lines.push('', '<b>⏳ Оплачены, но не в производстве</b>');
+      for (const order of paidWithoutJob) {
+        const waitingForFont =
+          order.status === 'WAITING_FOR_HANDWRITING' ||
+          order.productionHoldReason === 'HANDWRITING_NOT_READY';
+        const reason = waitingForFont
+          ? 'ждёт проверки шрифта'
+          : order.paymentHold
+            ? 'удержание оплаты'
+            : 'задание не создано';
+        lines.push(`• ${escapeHtml(order.publicId)} · ${reason}`);
+        if (!waitingForFont && !order.paymentHold) {
+          rows.push([
+            {
+              text: `▶️ Поставить в производство · ${order.publicId}`,
+              callback_data: `p:q:${order.id}`,
+            },
+          ]);
+        }
+      }
+    }
+
+    lines.push(
+      '',
+      'NC доступен только после VERIFIED hardware profile и server-side validation.',
     );
+    rows.push([
+      { text: '🔄 Обновить', callback_data: BOT_CALLBACKS.ADMIN_PRODUCTION },
+    ]);
+    return this.screen(
+      update,
+      lines.join('\n'),
+      navigationKeyboard(rows, BOT_CALLBACKS.ADMIN_OPEN),
+    );
+  }
+
+  private async enqueuePaidOrderFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionApplication === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    try {
+      const job =
+        await this.productionApplication.ensureInitialForPaidOrder(orderId);
+      return this.showProductionJob(
+        update,
+        user,
+        job.id,
+        '<b>✅ Заказ поставлен в производство</b>\nКомпиляция запустится автоматически.',
+      );
+    } catch (error) {
+      if (error instanceof ForbiddenException) throw error;
+      const code = productionErrorCode(error);
+      const detail = productionErrorDetail(error);
+      const hint = describeProductionFailure(code);
+      this.logger.warn(
+        { errorCode: 'PRODUCTION_ENQUEUE_FAILED', failureCode: code },
+        'Paid order could not be queued for production',
+      );
+      return this.showProductionQueue(
+        update,
+        user,
+        `<b>⚠️ Не удалось поставить заказ в производство</b>\nКод: <code>${escapeHtml(code)}</code>${detail === null ? '' : `\n${escapeHtml(detail)}`}${hint === null ? '' : `\n${escapeHtml(hint)}`}`,
+      );
+    }
   }
 
   private async showProductionJob(
@@ -7781,8 +7885,9 @@ export class BotService {
       }
     }
     if (job.status === 'FAILED') {
+      const hint = describeProductionFailure(job.failureCode);
       diagnostics.push(
-        `❌ Ошибка: <code>${escapeHtml(job.failureCode ?? 'UNKNOWN')}</code>${job.failureReason === null ? '' : `\n${escapeHtml(job.failureReason)}`}`,
+        `❌ Ошибка: <code>${escapeHtml(job.failureCode ?? 'UNKNOWN')}</code>${job.failureReason === null ? '' : `\n${escapeHtml(job.failureReason)}`}${hint === null ? '' : `\n💡 ${escapeHtml(hint)}`}`,
       );
       if (job._count.runs === 0 && job.artifacts.length === 0) {
         rows.push([

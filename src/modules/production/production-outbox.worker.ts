@@ -268,6 +268,13 @@ export class ProductionOutboxWorker
           autoNc = 'FAILED';
           errorCode = productionErrorCode(error);
           errorDetail = productionErrorDetail(error);
+          // generate() marks the job FAILED once it claimed it; a failure
+          // before the claim leaves it QUEUED — record why on the job so the
+          // admin sees the reason on the «Производство» screen.
+          await this.prisma.productionJob.updateMany({
+            where: { id: job.id, status: 'QUEUED' },
+            data: { failureCode: errorCode, failureReason: errorDetail },
+          });
         }
       }
     }
@@ -290,17 +297,21 @@ export class ProductionOutboxWorker
     type: string,
     payload: Prisma.InputJsonObject,
   ): Promise<void> {
-    const admin = await this.prisma.user.findFirst({
+    // Every active administrator is notified: production problems must not
+    // depend on which admin happens to be the oldest account.
+    const admins = await this.prisma.user.findMany({
       where: { role: 'ADMIN', isBlocked: false },
       orderBy: { createdAt: 'asc' },
       select: { id: true },
     });
-    if (admin === null) return;
-    await this.prisma.botNotification.upsert({
-      where: { idempotencyKey },
-      create: { userId: admin.id, type, idempotencyKey, payload },
-      update: {},
-    });
+    for (const admin of admins) {
+      const key = `${idempotencyKey}:${admin.id}`;
+      await this.prisma.botNotification.upsert({
+        where: { idempotencyKey: key },
+        create: { userId: admin.id, type, idempotencyKey: key, payload },
+        update: {},
+      });
+    }
   }
 
   private async reconcileOne(): Promise<void> {

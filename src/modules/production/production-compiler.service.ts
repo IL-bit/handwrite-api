@@ -39,6 +39,10 @@ import {
 } from './workspace-placement.js';
 import { WorkspaceValidator } from './workspace-validator.js';
 import {
+  productionErrorCode,
+  productionErrorDetail,
+} from './production-errors.js';
+import {
   GCODE_GENERATOR_VERSION,
   GCodeGenerator,
 } from './gcode/gcode-generator.js';
@@ -604,9 +608,10 @@ export class ProductionCompilerService {
         data: {
           status: ProductionJobStatus.FAILED,
           failureCode:
-            error instanceof Error && /^[A-Z0-9_]{1,64}$/.test(error.message)
-              ? error.message
+            error instanceof Error
+              ? productionErrorCode(error)
               : 'NC_GENERATION_FAILED',
+          failureReason: productionErrorDetail(error),
           version: { increment: 1 },
         },
       });
