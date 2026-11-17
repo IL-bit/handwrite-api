@@ -28,7 +28,8 @@ interface WorkerFailure {
 }
 
 export interface HandwritingQualityProblem {
-  page: number;
+  /** null for document-level problems (page count, empty cells share). */
+  page: number | null;
   character: string | null;
   code: string;
 }
@@ -43,6 +44,19 @@ export interface HandwritingQualityReport {
   missingGlyphs: string[];
   problems: HandwritingQualityProblem[];
 }
+
+export interface HandwritingPrecheckReport {
+  schemaVersion: 1;
+  templateVersion: string;
+  reference: string;
+  pageCount: number;
+  expectedPageCount: number;
+  problems: HandwritingQualityProblem[];
+}
+
+export type HandwritingPrecheckResult =
+  | { status: 'OK'; report: HandwritingPrecheckReport }
+  | { status: 'NEEDS_CORRECTION'; report: HandwritingPrecheckReport };
 
 export type HandwritingProcessingResult =
   | { status: 'NEEDS_CORRECTION'; report: HandwritingQualityReport }
@@ -59,6 +73,7 @@ export class HandwritingProcessingEngine {
   private readonly pythonPath: string;
   private readonly scriptPath: string;
   private readonly timeoutMs: number;
+  private readonly precheckTimeoutMs: number;
   private readonly tempDirectory: string;
   private readonly templateFontPath?: string;
 
@@ -77,6 +92,8 @@ export class HandwritingProcessingEngine {
     this.timeoutMs = config.get('HANDWRITING_PROCESSING_TIMEOUT_MS', {
       infer: true,
     });
+    this.precheckTimeoutMs =
+      config.get('HANDWRITING_PRECHECK_TIMEOUT_MS', { infer: true }) ?? 120_000;
     this.templateFontPath = config.get('HANDWRITING_TEMPLATE_FONT_PATH', {
       infer: true,
     });
@@ -109,6 +126,50 @@ export class HandwritingProcessingEngine {
         output,
       ]);
       return this.readLimited(output, 20_000_000);
+    });
+  }
+
+  /**
+   * Fast template check before payment: QR reference, page markers, page
+   * count and order. Never extracts glyphs and never builds an SFF asset.
+   */
+  async precheck(
+    storageKey: string,
+    profileId: string,
+  ): Promise<HandwritingPrecheckResult> {
+    this.assertEnabled();
+    return this.inWorkspace(async (directory) => {
+      const input = resolve(directory, 'submission.pdf');
+      const report = resolve(directory, 'precheck.json');
+      await pipeline(
+        await this.storage.openReadStream(storageKey),
+        createWriteStream(input, { flags: 'wx' }),
+      );
+      const output = await this.run(
+        [
+          'precheck',
+          '--input',
+          input,
+          '--reference',
+          HandwritingProcessingEngine.reference(profileId),
+          '--output-report',
+          report,
+        ],
+        this.precheckTimeoutMs,
+      );
+      if (output.status !== 'OK' && output.status !== 'NEEDS_CORRECTION') {
+        throw new ServiceUnavailableException(
+          'Unknown handwriting precheck result',
+        );
+      }
+      return {
+        status: output.status,
+        report: this.precheckReport(
+          JSON.parse(
+            (await this.readLimited(report, MAX_RESULT_BYTES)).toString('utf8'),
+          ),
+        ),
+      };
     });
   }
 
@@ -168,14 +229,17 @@ export class HandwritingProcessingEngine {
     });
   }
 
-  private async run(arguments_: string[]): Promise<Record<string, unknown>> {
+  private async run(
+    arguments_: string[],
+    timeoutMs = this.timeoutMs,
+  ): Promise<Record<string, unknown>> {
     let stdout: string;
     try {
       ({ stdout } = await execFileAsync(
         this.pythonPath,
         [this.scriptPath, ...arguments_],
         {
-          timeout: this.timeoutMs,
+          timeout: timeoutMs,
           maxBuffer: 1_000_000,
           windowsHide: true,
           env: {
@@ -220,6 +284,31 @@ export class HandwritingProcessingEngine {
 
   private fail(failure: WorkerFailure): never {
     throw new HandwritingWorkerException(failure.errorCode, failure.details);
+  }
+
+  private precheckReport(value: unknown): HandwritingPrecheckReport {
+    const report = (
+      typeof value === 'object' && value !== null ? value : {}
+    ) as Partial<HandwritingPrecheckReport>;
+    if (
+      report.schemaVersion !== 1 ||
+      typeof report.templateVersion !== 'string' ||
+      typeof report.reference !== 'string' ||
+      !Number.isSafeInteger(report.pageCount) ||
+      !Number.isSafeInteger(report.expectedPageCount) ||
+      !Array.isArray(report.problems) ||
+      !report.problems.every(
+        (problem) =>
+          typeof problem === 'object' &&
+          problem !== null &&
+          typeof problem.code === 'string',
+      )
+    ) {
+      throw new ServiceUnavailableException(
+        'Invalid handwriting precheck report',
+      );
+    }
+    return report as HandwritingPrecheckReport;
   }
 
   private qualityReport(value: unknown): HandwritingQualityReport {

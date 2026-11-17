@@ -604,6 +604,10 @@ model HandwritingProfile {
 
 enum HandwritingPreparationStatus {
   AWAITING_UPLOAD
+  /// Uploaded PDF is being prechecked (QR, markers, page count) before payment.
+  PRECHECKING
+  /// Precheck passed; generation waits for the setup payment.
+  AWAITING_PAYMENT
   AWAITING_CONFIRMATION
   AWAITING_OPERATOR_TTF
   AWAITING_OPERATOR_REVIEW
@@ -633,6 +637,12 @@ model HandwritingPreparation {
   availableAt      DateTime                     @default(now()) @map("available_at")
   lockedAt         DateTime?                    @map("locked_at")
   completedAt      DateTime?                    @map("completed_at")
+  /// When the bot sent the personal PDF template to the client.
+  templateSentAt   DateTime?                    @map("template_sent_at")
+  /// When the setup payment was confirmed. No paidAt — no SFF generation.
+  paidAt           DateTime?                    @map("paid_at")
+  paidInvoiceId    String?                      @map("paid_invoice_id")
+  paidInvoice      Invoice?                     @relation(fields: [paidInvoiceId], references: [id], onDelete: Restrict)
   createdAt        DateTime                     @default(now()) @map("created_at")
   updatedAt        DateTime                     @updatedAt @map("updated_at")
   sourceFiles      HandwritingSourceFile[]
@@ -980,41 +990,42 @@ model PricingAdjustment {
 }
 
 model Invoice {
-  id                     String                  @id @default(cuid())
-  publicId               String                  @unique @default(uuid()) @map("public_id") @db.Uuid
-  orderId                String                  @map("order_id")
-  order                  Order                   @relation(fields: [orderId], references: [id], onDelete: Restrict)
-  quoteId                String?                 @map("quote_id")
-  quote                  PriceQuote?             @relation(fields: [quoteId], references: [id], onDelete: Restrict)
-  pricingAdjustmentId    String?                 @map("pricing_adjustment_id")
-  pricingAdjustment      PricingAdjustment?      @relation(fields: [pricingAdjustmentId], references: [id], onDelete: Restrict)
-  kind                   InvoiceKind             @default(INITIAL)
-  obligationKey          String                  @map("obligation_key") @db.VarChar(191)
-  status                 InvoiceStatus           @default(DRAFT)
-  replacesInvoiceId      String?                 @map("replaces_invoice_id")
-  replacesInvoice        Invoice?                @relation("InvoiceReplacement", fields: [replacesInvoiceId], references: [id], onDelete: Restrict)
-  replacementInvoices    Invoice[]               @relation("InvoiceReplacement")
-  paymentMethod          PaymentMethod?          @map("payment_method")
-  amountKgs              Decimal                 @map("amount_kgs") @db.Decimal(18, 2)
-  currency               String                  @default("KGS") @db.Char(3)
-  amountUsdt             Decimal?                @map("amount_usdt") @db.Decimal(24, 6)
-  exchangeRate           Decimal?                @map("exchange_rate") @db.Decimal(24, 8)
-  exchangeRateConvention ExchangeRateConvention? @map("exchange_rate_convention")
-  exchangeRateSource     String?                 @map("exchange_rate_source") @db.VarChar(100)
-  exchangeRateObservedAt DateTime?               @map("exchange_rate_observed_at")
-  exchangeRateFixedAt    DateTime?               @map("exchange_rate_fixed_at")
-  exchangeRateRounding   String?                 @map("exchange_rate_rounding") @db.VarChar(64)
-  paymentDetailsSnapshot Json?                   @map("payment_details_snapshot")
-  priceSnapshot          Json                    @map("price_snapshot")
-  issuedAt               DateTime?               @map("issued_at")
-  expiresAt              DateTime?               @map("expires_at")
-  paidAt                 DateTime?               @map("paid_at")
-  createdAt              DateTime                @default(now()) @map("created_at")
-  updatedAt              DateTime                @updatedAt @map("updated_at")
-  cancelledAt            DateTime?               @map("cancelled_at")
-  version                Int                     @default(1)
+  id                     String                   @id @default(cuid())
+  publicId               String                   @unique @default(uuid()) @map("public_id") @db.Uuid
+  orderId                String                   @map("order_id")
+  order                  Order                    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  quoteId                String?                  @map("quote_id")
+  quote                  PriceQuote?              @relation(fields: [quoteId], references: [id], onDelete: Restrict)
+  pricingAdjustmentId    String?                  @map("pricing_adjustment_id")
+  pricingAdjustment      PricingAdjustment?       @relation(fields: [pricingAdjustmentId], references: [id], onDelete: Restrict)
+  kind                   InvoiceKind              @default(INITIAL)
+  obligationKey          String                   @map("obligation_key") @db.VarChar(191)
+  status                 InvoiceStatus            @default(DRAFT)
+  replacesInvoiceId      String?                  @map("replaces_invoice_id")
+  replacesInvoice        Invoice?                 @relation("InvoiceReplacement", fields: [replacesInvoiceId], references: [id], onDelete: Restrict)
+  replacementInvoices    Invoice[]                @relation("InvoiceReplacement")
+  paymentMethod          PaymentMethod?           @map("payment_method")
+  amountKgs              Decimal                  @map("amount_kgs") @db.Decimal(18, 2)
+  currency               String                   @default("KGS") @db.Char(3)
+  amountUsdt             Decimal?                 @map("amount_usdt") @db.Decimal(24, 6)
+  exchangeRate           Decimal?                 @map("exchange_rate") @db.Decimal(24, 8)
+  exchangeRateConvention ExchangeRateConvention?  @map("exchange_rate_convention")
+  exchangeRateSource     String?                  @map("exchange_rate_source") @db.VarChar(100)
+  exchangeRateObservedAt DateTime?                @map("exchange_rate_observed_at")
+  exchangeRateFixedAt    DateTime?                @map("exchange_rate_fixed_at")
+  exchangeRateRounding   String?                  @map("exchange_rate_rounding") @db.VarChar(64)
+  paymentDetailsSnapshot Json?                    @map("payment_details_snapshot")
+  priceSnapshot          Json                     @map("price_snapshot")
+  issuedAt               DateTime?                @map("issued_at")
+  expiresAt              DateTime?                @map("expires_at")
+  paidAt                 DateTime?                @map("paid_at")
+  createdAt              DateTime                 @default(now()) @map("created_at")
+  updatedAt              DateTime                 @updatedAt @map("updated_at")
+  cancelledAt            DateTime?                @map("cancelled_at")
+  version                Int                      @default(1)
   paymentAttempts        PaymentAttempt[]
   paymentJobs            PaymentJob[]
+  paidHandwritingSetups  HandwritingPreparation[]
 
   @@index([orderId, status])
   @@index([status, expiresAt])

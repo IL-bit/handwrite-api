@@ -58,6 +58,7 @@ export const BOT_CALLBACKS = {
   ORDER_BACK_MEDIA: 'order:back:media',
   HANDWRITING_CREATE: 'handwriting:create',
   HANDWRITING_TEMPLATE: 'handwriting:template',
+  HANDWRITING_UPLOAD: 'handwriting:upload',
   PAYMENT_RULES: 'menu:payment_rules',
   ORDER_PAYMENT_DONE: 'order:payment:done',
   ORDER_PAYMENT_TERMS_ACCEPT: 'order:payment:terms',

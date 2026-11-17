@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { ConflictException } from '@nestjs/common';
 import { jest } from '@jest/globals';
 import { PDFDocument } from 'pdf-lib';
 import { HandwritingPreparationStatus } from '../../generated/prisma/enums.js';
@@ -19,150 +20,553 @@ const user = {
   updatedAt: new Date(),
 } as const;
 
+const PAID_AT = new Date('2026-11-17T10:00:00.000Z');
+const PUBLISHED_PRICING = {
+  rules: { customHandwritingSetupPrices: { CUSTOM_DEFAULT: '1500.00' } },
+};
+
+function profileWith(preparation: Record<string, unknown>) {
+  return {
+    id: 'profile-a',
+    ownerId: user.id,
+    type: 'CUSTOM',
+    status: 'DRAFT',
+    name: 'Мой почерк',
+    previewStorageKey: null,
+    preparation: {
+      id: 'preparation-a',
+      status: HandwritingPreparationStatus.AWAITING_UPLOAD,
+      storageKey: null,
+      templateSentAt: new Date('2026-11-17T09:00:00.000Z'),
+      paidAt: null,
+      ...preparation,
+    },
+    assets: [],
+  };
+}
+
+function job(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'preparation-a',
+    profileId: 'profile-a',
+    ownerId: user.id,
+    status: HandwritingPreparationStatus.PENDING,
+    storageKey: 'private/submission.pdf',
+    sampleSha256: null,
+    sampleSizeBytes: null,
+    detectedMimeType: null,
+    preview: null,
+    missingGlyphs: null,
+    errorCode: null,
+    attempts: 0,
+    availableAt: new Date(),
+    lockedAt: null,
+    completedAt: null,
+    templateSentAt: new Date(),
+    paidAt: PAID_AT,
+    paidInvoiceId: 'invoice-a',
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    profile: {
+      id: 'profile-a',
+      ownerId: user.id,
+      type: 'CUSTOM',
+      systemCode: null,
+      name: 'Мой почерк',
+      status: 'DRAFT',
+      formatVersion: 1,
+      previewStorageKey: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+    ...overrides,
+  };
+}
+
+async function onePagePdf(): Promise<Buffer> {
+  const pdf = await PDFDocument.create();
+  pdf.addPage();
+  return Buffer.from(await pdf.save({ useObjectStreams: false }));
+}
+
+function uploadHarness(
+  preparation: Record<string, unknown>,
+  options: {
+    pricing?: unknown;
+    paidUploads?: number;
+    engineEnabled?: boolean;
+  } = {},
+) {
+  const preparationUpdate = jest.fn().mockResolvedValue(undefined);
+  const transaction = {
+    handwritingSourceFile: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      create: jest.fn().mockResolvedValue({ id: 'source-a' }),
+    },
+    handwritingPreparation: { update: preparationUpdate },
+    handwritingProfile: { update: jest.fn().mockResolvedValue(undefined) },
+  };
+  const prisma = {
+    handwritingProfile: {
+      findFirst: jest.fn().mockResolvedValue(profileWith(preparation)),
+    },
+    handwritingSourceFile: {
+      count: jest.fn().mockResolvedValue(options.paidUploads ?? 0),
+    },
+    pricingConfigurationVersion: {
+      findFirst: jest
+        .fn()
+        .mockResolvedValue(
+          options.pricing === undefined ? PUBLISHED_PRICING : options.pricing,
+        ),
+    },
+    $transaction: jest.fn(
+      async (callback: (value: typeof transaction) => Promise<unknown>) =>
+        callback(transaction),
+    ),
+  };
+  const storage = {
+    put: jest.fn().mockResolvedValue(undefined),
+    delete: jest.fn().mockResolvedValue(undefined),
+  };
+  const config =
+    options.engineEnabled === false
+      ? {
+          get: (key: string) =>
+            key === 'HANDWRITING_ENGINE_ENABLED' ? false : undefined,
+        }
+      : undefined;
+  const service = new AutomatedHandwritingService(
+    prisma as never,
+    storage as never,
+    {} as never,
+    {} as never,
+    config as never,
+  );
+  return { service, prisma, preparationUpdate };
+}
+
+async function upload(service: AutomatedHandwritingService) {
+  const body = await onePagePdf();
+  return service.acceptSamples(user, 'profile-a', {
+    originalName: 'samples.pdf',
+    declaredMimeType: 'application/pdf',
+    declaredSize: body.length,
+    stream: Readable.from(body),
+  });
+}
+
+function workerHarness(
+  current: ReturnType<typeof job>,
+  engine: Record<string, unknown>,
+  options: { paidUploads?: number } = {},
+) {
+  const preparationUpdate = jest.fn().mockResolvedValue(undefined);
+  const preparationUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+  const notification = jest.fn().mockResolvedValue(undefined);
+  const audit = jest.fn().mockResolvedValue(undefined);
+  const transaction = {
+    handwritingPreparation: {
+      update: preparationUpdate,
+      updateMany: preparationUpdateMany,
+      findUnique: jest.fn().mockResolvedValue({ paidAt: current.paidAt }),
+    },
+    handwritingProfile: { update: jest.fn().mockResolvedValue(undefined) },
+    handwritingSourceFile: {
+      count: jest.fn().mockResolvedValue(options.paidUploads ?? 0),
+    },
+    user: { findFirst: jest.fn().mockResolvedValue({ id: 'admin-a' }) },
+    adminAuditEvent: { create: audit },
+    botNotification: { upsert: notification },
+  };
+  const findFirst = jest.fn().mockResolvedValue(current);
+  const claim = jest.fn().mockResolvedValue({ count: 1 });
+  const prisma = {
+    handwritingPreparation: {
+      findFirst,
+      updateMany: claim,
+    },
+    pricingConfigurationVersion: {
+      findFirst: jest.fn().mockResolvedValue(PUBLISHED_PRICING),
+    },
+    $transaction: jest.fn(
+      async (callback: (value: typeof transaction) => Promise<unknown>) =>
+        callback(transaction),
+    ),
+  };
+  const service = new AutomatedHandwritingService(
+    prisma as never,
+    { delete: jest.fn().mockResolvedValue(undefined) } as never,
+    {} as never,
+    engine as never,
+  );
+  return {
+    service,
+    findFirst,
+    claim,
+    preparationUpdate,
+    preparationUpdateMany,
+    notification,
+    audit,
+  };
+}
+
+const precheckReport = {
+  schemaVersion: 1,
+  templateVersion: 'HW-SFF-3.1',
+  reference: 'PROFILE-A',
+  pageCount: 13,
+  expectedPageCount: 13,
+  problems: [],
+};
+
 describe('AutomatedHandwritingService', () => {
-  it('queues an accepted PDF for the automatic worker', async () => {
-    const preparationUpdate = jest.fn().mockResolvedValue(undefined);
-    const transaction = {
-      handwritingSourceFile: {
-        findFirst: jest.fn().mockResolvedValue(null),
-        create: jest.fn().mockResolvedValue({ id: 'source-a' }),
-      },
-      handwritingPreparation: { update: preparationUpdate },
-      handwritingProfile: { update: jest.fn().mockResolvedValue(undefined) },
-    };
+  describe('acceptSamples', () => {
+    it('sends an accepted PDF to the precheck, not to generation', async () => {
+      const { service, preparationUpdate } = uploadHarness({});
+
+      const result = await upload(service);
+
+      expect(result).toEqual({
+        pageCount: 1,
+        templateVersion: 'HW-SFF-3.1',
+        status: HandwritingPreparationStatus.PRECHECKING,
+      });
+      expect(preparationUpdate).toHaveBeenCalledWith({
+        where: { id: 'preparation-a' },
+        data: expect.objectContaining({
+          status: HandwritingPreparationStatus.PRECHECKING,
+          attempts: 0,
+          storageKey: expect.stringMatching(/client-pdf/u),
+        }),
+      });
+    });
+
+    it('rejects a PDF when the template was never sent', async () => {
+      const { service, preparationUpdate } = uploadHarness({
+        templateSentAt: null,
+      });
+
+      await expect(upload(service)).rejects.toThrow(
+        'HANDWRITING_TEMPLATE_NOT_SENT',
+      );
+      expect(preparationUpdate).not.toHaveBeenCalled();
+    });
+
+    it('does not take a PDF while the setup price is not published', async () => {
+      const { service, preparationUpdate } = uploadHarness(
+        {},
+        { pricing: null },
+      );
+
+      await expect(upload(service)).rejects.toThrow(
+        'HANDWRITING_SETUP_PRICE_UNAVAILABLE',
+      );
+      expect(preparationUpdate).not.toHaveBeenCalled();
+    });
+
+    it('skips the precheck when the engine is disabled (AWAITING_PAYMENT)', async () => {
+      const { service, preparationUpdate } = uploadHarness(
+        {},
+        { engineEnabled: false },
+      );
+
+      const result = await upload(service);
+
+      expect(result.status).toBe(HandwritingPreparationStatus.AWAITING_PAYMENT);
+      expect(preparationUpdate).toHaveBeenCalledWith({
+        where: { id: 'preparation-a' },
+        data: expect.objectContaining({
+          status: HandwritingPreparationStatus.AWAITING_PAYMENT,
+        }),
+      });
+    });
+
+    it('keeps paidAt on a re-upload after payment', async () => {
+      const { service, preparationUpdate } = uploadHarness(
+        {
+          status: HandwritingPreparationStatus.NEEDS_SAMPLES,
+          paidAt: PAID_AT,
+        },
+        { pricing: null, paidUploads: 1 },
+      );
+
+      await upload(service);
+
+      const call = preparationUpdate.mock.calls[0]?.[0] as {
+        data: Record<string, unknown>;
+      };
+      expect(call.data.status).toBe(HandwritingPreparationStatus.PRECHECKING);
+      expect(call.data).not.toHaveProperty('paidAt');
+      expect(call.data).not.toHaveProperty('paidInvoiceId');
+    });
+
+    it('stops free re-uploads after HANDWRITING_MAX_PAID_RETRIES', async () => {
+      const { service } = uploadHarness(
+        { status: HandwritingPreparationStatus.FAILED, paidAt: PAID_AT },
+        { paidUploads: 3 },
+      );
+
+      await expect(upload(service)).rejects.toThrow(
+        'HANDWRITING_PAID_RETRIES_EXHAUSTED',
+      );
+    });
+
+    it('does not replace a PDF while generation is running', async () => {
+      const { service } = uploadHarness({
+        status: HandwritingPreparationStatus.PROCESSING,
+        paidAt: PAID_AT,
+      });
+
+      await expect(upload(service)).rejects.toBeInstanceOf(ConflictException);
+    });
+  });
+
+  describe('precheckNext', () => {
+    const prechecking = (paidAt: Date | null) =>
+      job({
+        status: HandwritingPreparationStatus.PRECHECKING,
+        paidAt,
+        paidInvoiceId: paidAt === null ? null : 'invoice-a',
+      });
+
+    it('moves an unpaid, readable template to AWAITING_PAYMENT', async () => {
+      const engine = {
+        precheck: jest
+          .fn()
+          .mockResolvedValue({ status: 'OK', report: precheckReport }),
+        process: jest.fn(),
+      };
+      const harness = workerHarness(prechecking(null), engine);
+
+      await harness.service.precheckNext();
+
+      expect(harness.preparationUpdateMany).toHaveBeenCalledWith({
+        where: expect.objectContaining({
+          status: HandwritingPreparationStatus.PRECHECKING,
+        }),
+        data: expect.objectContaining({
+          status: HandwritingPreparationStatus.AWAITING_PAYMENT,
+          attempts: 0,
+        }),
+      });
+      expect(harness.audit).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          action: 'HANDWRITING_PRECHECK_PASSED',
+        }),
+      });
+      expect(harness.notification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create: expect.objectContaining({
+            type: 'HANDWRITING_PRECHECK_PASSED',
+            payload: expect.objectContaining({
+              setupPaid: false,
+              setupPriceKgs: '1500.00',
+            }),
+          }),
+        }),
+      );
+      expect(engine.process).not.toHaveBeenCalled();
+    });
+
+    it('sends an already paid re-upload straight to PENDING', async () => {
+      const engine = {
+        precheck: jest
+          .fn()
+          .mockResolvedValue({ status: 'OK', report: precheckReport }),
+      };
+      const harness = workerHarness(prechecking(PAID_AT), engine);
+
+      await harness.service.precheckNext();
+
+      expect(harness.preparationUpdateMany).toHaveBeenCalledWith({
+        where: expect.anything(),
+        data: expect.objectContaining({
+          status: HandwritingPreparationStatus.PENDING,
+        }),
+      });
+    });
+
+    it('asks for a new PDF when the template is not readable', async () => {
+      const problems = [
+        { page: 2, character: null, code: 'MARKERS_NOT_FOUND' },
+      ];
+      const engine = {
+        precheck: jest.fn().mockResolvedValue({
+          status: 'NEEDS_CORRECTION',
+          report: { ...precheckReport, problems },
+        }),
+      };
+      const harness = workerHarness(prechecking(null), engine);
+
+      await harness.service.precheckNext();
+
+      expect(harness.preparationUpdateMany).toHaveBeenCalledWith({
+        where: expect.anything(),
+        data: expect.objectContaining({
+          status: HandwritingPreparationStatus.NEEDS_SAMPLES,
+          storageKey: null,
+          errorCode: 'TEMPLATE_PRECHECK_FAILED',
+        }),
+      });
+      expect(harness.notification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create: expect.objectContaining({
+            type: 'HANDWRITING_NEEDS_CORRECTION',
+            payload: expect.objectContaining({ stage: 'PRECHECK', problems }),
+          }),
+        }),
+      );
+    });
+  });
+
+  describe('processNext', () => {
+    it('only selects and claims jobs with a confirmed setup payment', async () => {
+      const engine = { process: jest.fn() };
+      const harness = workerHarness(job(), engine);
+      harness.findFirst.mockResolvedValue(null);
+
+      await harness.service.processNext();
+
+      expect(harness.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ paidAt: { not: null } }),
+        }),
+      );
+      expect(engine.process).not.toHaveBeenCalled();
+    });
+
+    it('never claims an unpaid PENDING job, even if it was set by hand', async () => {
+      const engine = { process: jest.fn() };
+      const harness = workerHarness(job({ paidAt: null }), engine);
+
+      await harness.service.processNext();
+
+      expect(harness.claim).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: HandwritingPreparationStatus.PROCESSING,
+          }),
+        }),
+      );
+      expect(engine.process).not.toHaveBeenCalled();
+    });
+
+    it('adds the payment condition to the claim as well', async () => {
+      const engine = {
+        process: jest.fn().mockRejectedValue(new Error('boom')),
+      };
+      const harness = workerHarness(job(), engine);
+
+      await harness.service.processNext();
+
+      expect(harness.claim).toHaveBeenCalledWith({
+        where: expect.objectContaining({
+          id: 'preparation-a',
+          paidAt: { not: null },
+        }),
+        data: expect.objectContaining({
+          status: HandwritingPreparationStatus.PROCESSING,
+        }),
+      });
+    });
+
+    it('persists real glyph validation problems without activating a font', async () => {
+      const engine = {
+        process: jest.fn().mockResolvedValue({
+          status: 'NEEDS_CORRECTION',
+          report: {
+            schemaVersion: 1,
+            templateVersion: 'HW-SFF-3.1',
+            reference: 'PROFILE-A',
+            pageCount: 10,
+            glyphCount: 149,
+            requiredGlyphCount: 150,
+            missingGlyphs: ['Ж'],
+            problems: [{ page: 3, character: 'Ж', code: 'EMPTY_CELL' }],
+          },
+        }),
+      };
+      const harness = workerHarness(job(), engine);
+
+      await harness.service.processNext();
+
+      expect(harness.preparationUpdate).toHaveBeenCalledWith({
+        where: { id: 'preparation-a' },
+        data: expect.objectContaining({
+          status: HandwritingPreparationStatus.NEEDS_SAMPLES,
+          errorCode: 'GLYPH_CORRECTION_REQUIRED',
+          missingGlyphs: ['Ж'],
+        }),
+      });
+    });
+
+    it('fails and alerts the admin once paid retries are used up', async () => {
+      const engine = {
+        process: jest.fn().mockResolvedValue({
+          status: 'NEEDS_CORRECTION',
+          report: {
+            schemaVersion: 1,
+            templateVersion: 'HW-SFF-3.1',
+            reference: 'PROFILE-A',
+            pageCount: 13,
+            glyphCount: 168,
+            requiredGlyphCount: 169,
+            missingGlyphs: ['Ж'],
+            problems: [{ page: 3, character: 'Ж', code: 'EMPTY_CELL' }],
+          },
+        }),
+      };
+      const harness = workerHarness(job(), engine, { paidUploads: 3 });
+
+      await harness.service.processNext();
+
+      expect(harness.preparationUpdate).toHaveBeenCalledWith({
+        where: { id: 'preparation-a' },
+        data: expect.objectContaining({
+          status: HandwritingPreparationStatus.FAILED,
+        }),
+      });
+      expect(harness.notification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create: expect.objectContaining({
+            userId: 'admin-a',
+            type: 'HANDWRITING_SETUP_FAILED',
+          }),
+        }),
+      );
+    });
+  });
+
+  it('refuses the operator fallback while the setup is not paid', async () => {
     const prisma = {
       handwritingProfile: {
         findFirst: jest.fn().mockResolvedValue({
           id: 'profile-a',
-          ownerId: user.id,
-          type: 'CUSTOM',
-          status: 'DRAFT',
-          previewStorageKey: null,
-          preparation: {
-            id: 'preparation-a',
-            status: HandwritingPreparationStatus.AWAITING_UPLOAD,
-            storageKey: null,
-          },
-          assets: [],
+          preparation: { paidAt: null, sourceFiles: [] },
         }),
       },
-      $transaction: jest.fn(
-        async (callback: (value: typeof transaction) => Promise<unknown>) =>
-          callback(transaction),
-      ),
-    };
-    const storage = {
-      put: jest.fn().mockResolvedValue(undefined),
-      delete: jest.fn().mockResolvedValue(undefined),
     };
     const service = new AutomatedHandwritingService(
       prisma as never,
-      storage as never,
+      {} as never,
       {} as never,
       {} as never,
     );
-    const pdf = await PDFDocument.create();
-    pdf.addPage();
-    const body = Buffer.from(await pdf.save({ useObjectStreams: false }));
+    const admin = { ...user, role: 'ADMIN' } as const;
+    const input = {
+      originalName: 'font.ttf',
+      declaredMimeType: 'font/ttf',
+      declaredSize: 10,
+      stream: Readable.from(Buffer.alloc(10)),
+    };
 
-    const result = await service.acceptSamples(user, 'profile-a', {
-      originalName: 'samples.pdf',
-      declaredMimeType: 'application/pdf',
-      declaredSize: body.length,
-      stream: Readable.from(body),
-    });
-
-    expect(result).toEqual({ pageCount: 1, templateVersion: 'HW-SFF-3.1' });
-    expect(preparationUpdate).toHaveBeenCalledWith({
-      where: { id: 'preparation-a' },
-      data: expect.objectContaining({
-        status: HandwritingPreparationStatus.PENDING,
-        attempts: 0,
-        storageKey: expect.stringMatching(/client-pdf/u),
-      }),
-    });
-  });
-
-  it('persists real glyph validation problems without activating a font', async () => {
-    const job = {
-      id: 'preparation-a',
-      profileId: 'profile-a',
-      ownerId: user.id,
-      status: HandwritingPreparationStatus.PENDING,
-      storageKey: 'private/submission.pdf',
-      sampleSha256: null,
-      sampleSizeBytes: null,
-      detectedMimeType: null,
-      preview: null,
-      missingGlyphs: null,
-      errorCode: null,
-      attempts: 0,
-      availableAt: new Date(),
-      lockedAt: null,
-      completedAt: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-      profile: {
-        id: 'profile-a',
-        ownerId: user.id,
-        type: 'CUSTOM',
-        systemCode: null,
-        name: 'Мой почерк',
-        status: 'DRAFT',
-        formatVersion: 1,
-        previewStorageKey: null,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      },
-    };
-    const preparationUpdate = jest.fn().mockResolvedValue(undefined);
-    const transaction = {
-      handwritingPreparation: { update: preparationUpdate },
-      handwritingProfile: { update: jest.fn().mockResolvedValue(undefined) },
-      botNotification: { upsert: jest.fn().mockResolvedValue(undefined) },
-    };
-    const prisma = {
-      handwritingPreparation: {
-        findFirst: jest.fn().mockResolvedValue(job),
-        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-      },
-      $transaction: jest.fn(
-        async (callback: (value: typeof transaction) => Promise<unknown>) =>
-          callback(transaction),
-      ),
-    };
-    const engine = {
-      process: jest.fn().mockResolvedValue({
-        status: 'NEEDS_CORRECTION',
-        report: {
-          schemaVersion: 1,
-          templateVersion: 'HW-SFF-3.1',
-          reference: 'PROFILE-A',
-          pageCount: 10,
-          glyphCount: 149,
-          requiredGlyphCount: 150,
-          missingGlyphs: ['Ж'],
-          problems: [{ page: 3, character: 'Ж', code: 'EMPTY_CELL' }],
-        },
-      }),
-    };
-    const service = new AutomatedHandwritingService(
-      prisma as never,
-      { delete: jest.fn().mockResolvedValue(undefined) } as never,
-      {} as never,
-      engine as never,
+    await expect(service.acceptTtf(admin, 'profile-a', input)).rejects.toThrow(
+      'Handwriting setup is not paid',
     );
-
-    await service.processNext();
-
-    expect(preparationUpdate).toHaveBeenCalledWith({
-      where: { id: job.id },
-      data: expect.objectContaining({
-        status: HandwritingPreparationStatus.NEEDS_SAMPLES,
-        errorCode: 'GLYPH_CORRECTION_REQUIRED',
-        missingGlyphs: ['Ж'],
-      }),
-    });
+    await expect(
+      service.acceptEngineeringAsset(admin, 'profile-a', input),
+    ).rejects.toThrow('Handwriting setup is not paid');
   });
 
   it('activates a complete approved SFF and completes preparation', async () => {
@@ -174,6 +578,7 @@ describe('AutomatedHandwritingService', () => {
       version: 1,
       sha256: 'asset-checksum',
     });
+    const audit = jest.fn().mockResolvedValue(undefined);
     const transaction = {
       handwritingPreparation: {
         findFirst: jest.fn().mockResolvedValue({ id: 'preparation-a' }),
@@ -190,24 +595,18 @@ describe('AutomatedHandwritingService', () => {
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
       orderEvent: { createMany: jest.fn() },
+      adminAuditEvent: { create: audit },
       botNotification: { upsert: jest.fn().mockResolvedValue(undefined) },
     };
     const prisma = {
       handwritingProfile: {
-        findFirst: jest.fn().mockResolvedValue({
-          id: 'profile-a',
-          ownerId: user.id,
-          type: 'CUSTOM',
-          status: 'DRAFT',
-          name: 'Мой почерк',
-          previewStorageKey: 'private/preview.png',
-          preparation: {
-            id: 'preparation-a',
+        findFirst: jest.fn().mockResolvedValue(
+          profileWith({
             status: HandwritingPreparationStatus.AWAITING_CONFIRMATION,
             storageKey: 'private/candidate.sff.json',
-          },
-          assets: [],
-        }),
+            paidAt: PAID_AT,
+          }),
+        ),
       },
       $transaction: jest.fn(
         async (callback: (value: typeof transaction) => Promise<unknown>) =>
@@ -241,6 +640,9 @@ describe('AutomatedHandwritingService', () => {
         status: HandwritingPreparationStatus.COMPLETED,
         storageKey: null,
       }),
+    });
+    expect(audit).toHaveBeenCalledWith({
+      data: expect.objectContaining({ action: 'HANDWRITING_ASSET_ACTIVATED' }),
     });
     expect(storage.delete).toHaveBeenCalledWith('private/candidate.sff.json');
   });

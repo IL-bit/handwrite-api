@@ -44,6 +44,8 @@
 | `COMPILER_MAX_POINTS`                    |                 нет | `2000000`             | Максимум vector points                                            |
 | `COMPILER_MAX_ARTIFACT_SIZE_BYTES`       |                 нет | `10000000`            | Максимальный размер одного artifact                               |
 | `COMPILER_TEMP_DIRECTORY`                |                 нет | system temp           | Root уникальных временных каталогов                               |
+| `HANDWRITING_PRECHECK_TIMEOUT_MS`        |                 нет | `120000`              | Timeout быстрой предпроверки PDF-шаблона (10 000–600 000)         |
+| `HANDWRITING_MAX_PAID_RETRIES`           |                 нет | `3`                   | Бесплатные повторы загрузки шаблона после оплаты подготовки       |
 | `PRODUCTION_WORKER_ENABLED`              |                 нет | `true`                | Consumer подтверждённых payment events                            |
 | `PRODUCTION_WORKER_CONCURRENCY`          |                 нет | `1`                   | Зафиксировано в 1 для одного физического плоттера                 |
 | `PRODUCTION_AUTO_NC_ENABLED`             |                 нет | `false`               | Автогенерация NC после компиляции (ровно один подходящий VERIFIED-профиль); печать всегда вручную |
