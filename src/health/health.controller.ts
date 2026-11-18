@@ -12,8 +12,7 @@ import {
   type StoragePort,
 } from '../modules/storage/storage.port.js';
 
-export const REQUIRED_MIGRATION =
-  '20261117120100_handwriting_payment_gate_backfill';
+export const REQUIRED_MIGRATION = '20261118100000_order_writing_style';
 
 interface ReadinessResponse {
   status: 'ok' | 'error';

@@ -84,6 +84,7 @@ function parseInput(value: Prisma.JsonValue): CompilationInput {
     'density',
     'compilerConfiguration',
     'plotterMarginsMm',
+    'writingStyle',
     'createdAt',
   ]);
   if (Object.keys(value).some((key) => !allowed.has(key))) {
@@ -130,6 +131,9 @@ function parseInput(value: Prisma.JsonValue): CompilationInput {
     input.density.glyphHeightMm <= 0 ||
     !Number.isFinite(input.density?.letterSpacingMm) ||
     input.density.letterSpacingMm < 0 ||
+    (input.writingStyle !== undefined &&
+      input.writingStyle !== 'PRINT' &&
+      input.writingStyle !== 'CURSIVE') ||
     (input.plotterMarginsMm !== undefined &&
       (typeof input.plotterMarginsMm !== 'object' ||
         input.plotterMarginsMm === null ||

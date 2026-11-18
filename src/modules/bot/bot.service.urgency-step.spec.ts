@@ -299,6 +299,7 @@ function createHarness(
         return { ...state.order };
       },
     ),
+    supportsCursive: asyncFn(() => false),
     selectHandwriting: asyncFn(
       (_user: unknown, _orderId: string, profileId: string) => {
         state.order.handwritingProfileId = profileId;

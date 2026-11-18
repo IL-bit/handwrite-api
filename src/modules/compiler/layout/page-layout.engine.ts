@@ -1,15 +1,77 @@
 import { Injectable } from '@nestjs/common';
 import { CompilationError } from '../compilation-errors.js';
+import {
+  connects,
+  cursiveVariant,
+  isCursiveLetter,
+} from '../handwriting/cursive.js';
+import {
+  clampFontSizePt,
+  lineHeightForFontSizeMm,
+} from '../compiler-configuration.js';
 import type {
   CompilationInput,
   CompilerConfiguration,
   HandwritingAsset,
+  HandwritingGlyphVariant,
   LayoutGlyph,
   LayoutPage,
   NormalizedDocument,
   PageLayout,
   PageMarginsMm,
 } from '../compilation.types.js';
+
+/** Exit of the last joined-writing letter, for the next letter to attach. */
+interface JoinPoint {
+  character: string;
+  exitX: number;
+}
+
+interface Placement {
+  /** Glyph origin (font x = 0) on the sheet. */
+  originX: number;
+  /** Rightmost ink, for wrapping. */
+  right: number;
+  /** Pen position for the next character. */
+  nextCursor: number;
+  join: JoinPoint | null;
+  joinPrevious: boolean;
+  variantId?: string;
+}
+
+const extentCache = new WeakMap<
+  HandwritingGlyphVariant,
+  { minX: number; maxX: number }
+>();
+
+function variantExtent(variant: HandwritingGlyphVariant): {
+  minX: number;
+  maxX: number;
+} {
+  const cached = extentCache.get(variant);
+  if (cached !== undefined) return cached;
+  const xs = variant.strokes.flatMap((stroke) =>
+    stroke.points.map((point) => point.x),
+  );
+  const extent =
+    xs.length === 0
+      ? { minX: 0, maxX: 0 }
+      : { minX: Math.min(...xs), maxX: Math.max(...xs) };
+  extentCache.set(variant, extent);
+  return extent;
+}
+
+interface TextMetrics {
+  emMm: number;
+  lineHeightMm: number;
+  letterSpacingMm: number;
+  wordSpacingMm: number;
+  paragraphSpacingMm: number;
+  headingSpacingMm: number;
+}
+
+/** Narrowest text column an indent may leave on the line. */
+const MIN_LINE_WIDTH_MM = 20;
 
 function almostEqual(left: number, right: number): boolean {
   return Math.abs(left - right) <= 0.5;
@@ -89,35 +151,160 @@ export class PageLayoutEngine {
       pages.push(page);
       return page;
     };
+    const warnings = [...document.warnings];
+    const typography = configuration.typography;
+    const metricsCache = new Map<number, TextMetrics>();
+    /**
+     * Sizes of one Word size on the sheet. Without `typography`
+     * (configuration v1) every size uses the fixed density as before.
+     */
+    const metricsFor = (
+      fontSizePt: number | undefined,
+      sourceReference?: string,
+    ): TextMetrics => {
+      if (typography === undefined) {
+        return {
+          emMm: input.density.glyphHeightMm,
+          lineHeightMm: configuration.layout.lineHeightMm,
+          letterSpacingMm: input.density.letterSpacingMm,
+          wordSpacingMm: configuration.layout.wordSpacingMm,
+          paragraphSpacingMm: configuration.layout.paragraphSpacingMm,
+          headingSpacingMm: configuration.layout.headingSpacingMm,
+        };
+      }
+      const declared = fontSizePt ?? typography.defaultFontSizePt;
+      const size = clampFontSizePt(declared, typography);
+      if (size !== declared && sourceReference !== undefined) {
+        warnings.push({
+          code: 'FONT_SIZE_CLAMPED',
+          severity: 'WARNING',
+          sourceReference,
+          parameters: { declaredPt: declared, usedPt: size },
+        });
+      }
+      const cached = metricsCache.get(size);
+      if (cached !== undefined) return cached;
+      const lineHeightMm = lineHeightForFontSizeMm(size, typography);
+      const k = lineHeightMm / typography.referenceLineHeightMm;
+      const metrics: TextMetrics = {
+        emMm: typography.referenceGlyphEmMm * k,
+        lineHeightMm,
+        letterSpacingMm: input.density.letterSpacingMm * k,
+        wordSpacingMm: configuration.layout.wordSpacingMm * k,
+        paragraphSpacingMm: configuration.layout.paragraphSpacingMm * k,
+        headingSpacingMm: configuration.layout.headingSpacingMm * k,
+      };
+      metricsCache.set(size, metrics);
+      return metrics;
+    };
+
     let page = createPage();
+    // Top of the line being filled; its baseline is known only once the
+    // line is complete (the largest size on the line decides it).
+    let lineTopY = bounds.minY;
+    let pending: Array<Omit<LayoutGlyph, 'baselineYMm'>> = [];
+    let lineEmMm = 0;
+    let lineHeightMm = 0;
     let x = bounds.minX;
-    let baselineY = bounds.minY + input.density.glyphHeightMm;
+    // Where wrapped lines of the current paragraph start (left indent).
+    let lineStartX = bounds.minX;
     let glyphIndex = 0;
+    // Indents live inside the effective margin and never reach under it.
+    const indentX = (offsetMm: number) =>
+      Math.max(
+        bounds.minX,
+        Math.min(bounds.minX + offsetMm, bounds.maxX - MIN_LINE_WIDTH_MM),
+      );
+    const pageIsEmpty = () =>
+      page.glyphs.length === 0 && lineTopY <= bounds.minY + 1e-9;
     const newPage = () => {
       page = createPage();
-      x = bounds.minX;
-      baselineY = bounds.minY + input.density.glyphHeightMm;
+      lineTopY = bounds.minY;
     };
-    const newLine = () => {
-      x = bounds.minX;
-      baselineY += configuration.layout.lineHeightMm;
-      if (baselineY > bounds.maxY + 1e-9) newPage();
+    /** Places the filled line; `empty` sizes a line without glyphs. */
+    const closeLine = (empty: TextMetrics) => {
+      const emMm = pending.length === 0 ? empty.emMm : lineEmMm;
+      const heightMm = pending.length === 0 ? empty.lineHeightMm : lineHeightMm;
+      if (lineTopY + emMm > bounds.maxY + 1e-9 && !pageIsEmpty()) newPage();
+      const baselineYMm = lineTopY + emMm;
+      for (const glyph of pending) page.glyphs.push({ ...glyph, baselineYMm });
+      lineTopY += heightMm;
+      pending = [];
+      lineEmMm = 0;
+      lineHeightMm = 0;
+      x = lineStartX;
     };
-    const advanceFor = (character: string): number => {
-      if (character === ' ') return configuration.layout.wordSpacingMm;
+    const advanceFor = (character: string, metrics: TextMetrics): number => {
+      if (character === ' ') return metrics.wordSpacingMm;
       const glyph = glyphs.get(character);
       if (glyph === undefined) throw new CompilationError('MISSING_GLYPH');
       return (
-        (glyph.advanceWidth / asset.unitsPerEm) * input.density.glyphHeightMm +
-        input.density.letterSpacingMm
+        (glyph.advanceWidth / asset.unitsPerEm) * metrics.emMm +
+        metrics.letterSpacingMm
       );
+    };
+    const cursive = input.writingStyle === 'CURSIVE';
+    /**
+     * Where a character goes when the pen is at `cursor`. In «пропись» a
+     * Russian/Kyrgyz letter is positioned by its anchors: its entry lands on
+     * the exit of the previous joined letter of the word.
+     */
+    const place = (
+      character: string,
+      cursor: number,
+      previous: JoinPoint | null,
+      metrics: TextMetrics,
+    ): Placement => {
+      const glyph = character === ' ' ? undefined : glyphs.get(character);
+      const variant =
+        cursive && glyph !== undefined && isCursiveLetter(character)
+          ? cursiveVariant(glyph)
+          : undefined;
+      if (variant === undefined) {
+        const advance = advanceFor(character, metrics);
+        return {
+          originX: cursor,
+          right: cursor + advance,
+          nextCursor: cursor + advance,
+          join: null,
+          joinPrevious: false,
+        };
+      }
+      const scale = metrics.emMm / asset.unitsPerEm;
+      const extent = variantExtent(variant);
+      const joinPrevious =
+        previous !== null && connects(previous.character, character);
+      const originX = joinPrevious
+        ? previous.exitX - variant.cursive.entry.x * scale
+        : cursor - Math.min(variant.cursive.entry.x, extent.minX) * scale;
+      const right =
+        originX + Math.max(extent.maxX, variant.cursive.exit.x) * scale;
+      return {
+        originX,
+        right,
+        nextCursor: right + metrics.letterSpacingMm,
+        join: {
+          character,
+          exitX: originX + variant.cursive.exit.x * scale,
+        },
+        joinPrevious,
+        variantId: variant.id,
+      };
     };
 
     for (const [blockIndex, block] of section.blocks.entries()) {
       if (block.kind === 'explicitPageBreak') {
-        newPage();
+        lineStartX = bounds.minX;
+        if (!pageIsEmpty()) newPage();
         continue;
       }
+      const paragraphMetrics = metricsFor(
+        block.fontSizePt ?? block.runs[0]?.fontSizePt,
+      );
+      let lastMetrics = paragraphMetrics;
+      const indent = block.indentMm ?? { leftMm: 0, firstLineMm: 0 };
+      lineStartX = indentX(indent.leftMm);
+      x = indentX(indent.leftMm + indent.firstLineMm);
       for (const run of block.runs) {
         const toolId = input.toolsByCategory[run.category];
         if (toolId === undefined) {
@@ -126,6 +313,8 @@ export class PageLayoutEngine {
             run.sourceReference,
           );
         }
+        const metrics = metricsFor(run.fontSizePt, run.sourceReference);
+        lastMetrics = metrics;
         const segments = run.text.split(/(\s+)/u);
         for (const segment of segments) {
           if (segment.length === 0) continue;
@@ -133,58 +322,76 @@ export class PageLayoutEngine {
             const lines = segment.split('\n');
             for (const [lineIndex, line] of lines.entries()) {
               for (const character of line)
-                x += advanceFor(character === '\t' ? ' ' : character);
-              if (lineIndex < lines.length - 1) newLine();
+                x += advanceFor(character === '\t' ? ' ' : character, metrics);
+              if (lineIndex < lines.length - 1) closeLine(metrics);
             }
             continue;
           }
-          const characters = [...segment];
-          const segmentWidth = characters.reduce(
-            (sum, character) =>
-              sum + advanceFor(character === '\t' ? ' ' : character),
-            0,
+          const characters = [...segment].map((character) =>
+            character === '\t' ? ' ' : character,
           );
+          // Dry run from x = 0 gives the width of the whole word.
+          let measureCursor = 0;
+          let measurePrevious: JoinPoint | null = null;
+          for (const character of characters) {
+            const measured = place(
+              character,
+              measureCursor,
+              measurePrevious,
+              metrics,
+            );
+            measureCursor = measured.nextCursor;
+            measurePrevious = measured.join;
+          }
+          const segmentWidth = measureCursor;
           if (
             segment.trim().length > 0 &&
-            x > bounds.minX &&
+            x > lineStartX &&
             x + segmentWidth > bounds.maxX
           ) {
-            newLine();
+            closeLine(metrics);
           }
-          for (const originalCharacter of characters) {
-            const character =
-              originalCharacter === '\t' ? ' ' : originalCharacter;
-            const advance = advanceFor(character);
-            if (character !== ' ' && x + advance > bounds.maxX + 1e-9)
-              newLine();
+          let previous: JoinPoint | null = null;
+          for (const character of characters) {
+            let placed = place(character, x, previous, metrics);
+            if (character !== ' ' && placed.right > bounds.maxX + 1e-9) {
+              // A word longer than the line is split; the join breaks there.
+              closeLine(metrics);
+              placed = place(character, x, null, metrics);
+            }
             if (character !== ' ') {
               glyphIndex += 1;
-              const layoutGlyph: LayoutGlyph = {
+              pending.push({
                 id: `glyph:${glyphIndex}`,
                 character,
-                xMm: x,
-                baselineYMm: baselineY,
-                heightMm: input.density.glyphHeightMm,
+                xMm: placed.originX,
+                heightMm: metrics.emMm,
                 category: run.category,
                 toolId,
                 dependencyKey: `block:${blockIndex + 1}`,
                 sourceReference: run.sourceReference,
-              };
-              page.glyphs.push(layoutGlyph);
+                ...(placed.variantId === undefined
+                  ? {}
+                  : { variantId: placed.variantId }),
+                ...(placed.joinPrevious ? { joinPrevious: true } : {}),
+              });
+              lineEmMm = Math.max(lineEmMm, metrics.emMm);
+              lineHeightMm = Math.max(lineHeightMm, metrics.lineHeightMm);
             }
-            x += advance;
+            x = placed.nextCursor;
+            previous = placed.join;
           }
         }
       }
-      baselineY +=
-        configuration.layout.lineHeightMm +
-        (block.kind === 'heading'
-          ? configuration.layout.headingSpacingMm
-          : configuration.layout.paragraphSpacingMm);
+      closeLine(lastMetrics);
+      lineTopY +=
+        block.kind === 'heading'
+          ? paragraphMetrics.headingSpacingMm
+          : paragraphMetrics.paragraphSpacingMm;
+      lineStartX = bounds.minX;
       x = bounds.minX;
-      if (baselineY > bounds.maxY + 1e-9) newPage();
     }
 
-    return { schemaVersion: 1, pages, warnings: document.warnings };
+    return { schemaVersion: 1, pages, warnings };
   }
 }

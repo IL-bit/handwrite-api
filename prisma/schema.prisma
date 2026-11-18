@@ -98,6 +98,13 @@ enum OrderUrgency {
   EXPRESS
 }
 
+/// PRINT — letters apart; CURSIVE — joined Russian/Kyrgyz «пропись»
+/// (only with the client's own handwriting that has the cursive pages).
+enum WritingStyle {
+  PRINT
+  CURSIVE
+}
+
 enum OrderMediaType {
   SEPARATE_SHEETS
   CLIENT_NOTEBOOK
@@ -206,6 +213,7 @@ model Order {
   tariffVersion            TariffVersion?           @relation(fields: [tariffVersionId], references: [id], onDelete: Restrict)
   handwritingProfileId     String?                  @map("handwriting_profile_id")
   handwritingProfile       HandwritingProfile?      @relation(fields: [handwritingProfileId], references: [id], onDelete: Restrict)
+  writingStyle             WritingStyle             @default(PRINT) @map("writing_style")
   mediaTypeId              String?                  @map("media_type_id")
   selectedMediaType        MediaType?               @relation(fields: [mediaTypeId], references: [id], onDelete: Restrict)
   a3RiskAcceptedAt         DateTime?                @map("a3_risk_accepted_at")

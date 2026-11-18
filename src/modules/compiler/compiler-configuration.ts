@@ -1,8 +1,22 @@
 import { createHash } from 'node:crypto';
-import type { CompilerConfiguration } from './compilation.types.js';
+import type {
+  CompilerConfiguration,
+  CompilerTypography,
+} from './compilation.types.js';
 
 export const COMPILER_VERSION = 'compiler-prototype-v1';
-export const PARSER_VERSION = 'docx-normalizer-v1';
+export const PARSER_VERSION = 'docx-normalizer-v2';
+
+/** 8 pt = half a line (5 mm), 14 pt = one line (10 mm) — owner's decision. */
+export const DEFAULT_TYPOGRAPHY: CompilerTypography = {
+  referenceFontSizePt: 14,
+  referenceLineHeightMm: 10,
+  referenceGlyphEmMm: 7,
+  minFontSizePt: 8,
+  minLineHeightMm: 5,
+  maxFontSizePt: 72,
+  defaultFontSizePt: 14,
+};
 
 export const DEFAULT_COMPILER_CONFIGURATION: CompilerConfiguration = {
   schemaVersion: 1,
@@ -26,6 +40,7 @@ export const DEFAULT_COMPILER_CONFIGURATION: CompilerConfiguration = {
     pageHandlingSeconds: 10,
   },
   preview: { maxElements: 250_000, maxPoints: 1_000_000, maxBytes: 10_000_000 },
+  typography: DEFAULT_TYPOGRAPHY,
 };
 
 function sortValue(value: unknown): unknown {
@@ -70,6 +85,7 @@ export function parseCompilerConfiguration(
       'optimizer',
       'simulation',
       'preview',
+      ...('typography' in value ? ['typography'] : []),
     ]) ||
     configuration.schemaVersion !== 1 ||
     !Number.isInteger(configuration.numericPrecision) ||
@@ -140,5 +156,75 @@ export function parseCompilerConfiguration(
       throw new Error('INVALID_COMPILER_CONFIGURATION');
     }
   }
+  if (configuration.typography !== undefined) {
+    parseTypography(configuration.typography, exactKeys);
+  }
   return configuration as CompilerConfiguration;
+}
+
+const TYPOGRAPHY_KEYS = [
+  'referenceFontSizePt',
+  'referenceLineHeightMm',
+  'referenceGlyphEmMm',
+  'minFontSizePt',
+  'minLineHeightMm',
+  'maxFontSizePt',
+  'defaultFontSizePt',
+] as const;
+
+function parseTypography(
+  value: unknown,
+  exactKeys: (candidate: object, expected: string[]) => boolean,
+): void {
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    !exactKeys(value, [...TYPOGRAPHY_KEYS])
+  ) {
+    throw new Error('INVALID_COMPILER_CONFIGURATION');
+  }
+  const typography = value as CompilerTypography;
+  if (
+    TYPOGRAPHY_KEYS.some(
+      (key) => !Number.isFinite(typography[key]) || typography[key] <= 0,
+    ) ||
+    typography.minFontSizePt >= typography.referenceFontSizePt ||
+    typography.referenceFontSizePt > typography.maxFontSizePt ||
+    typography.minLineHeightMm >= typography.referenceLineHeightMm ||
+    typography.defaultFontSizePt < typography.minFontSizePt ||
+    typography.defaultFontSizePt > typography.maxFontSizePt
+  ) {
+    throw new Error('INVALID_COMPILER_CONFIGURATION');
+  }
+}
+
+/** Clamps a Word size to the supported range of the configuration. */
+export function clampFontSizePt(
+  fontSizePt: number,
+  typography: CompilerTypography,
+): number {
+  return Math.min(
+    typography.maxFontSizePt,
+    Math.max(typography.minFontSizePt, fontSizePt),
+  );
+}
+
+/**
+ * Line height for a Word size: `min` pt → `minLineHeightMm` (half a line),
+ * `reference` pt → `referenceLineHeightMm` (one line), linear in between,
+ * proportional above the reference.
+ */
+export function lineHeightForFontSizeMm(
+  fontSizePt: number,
+  typography: CompilerTypography,
+): number {
+  const size = clampFontSizePt(fontSizePt, typography);
+  const {
+    minFontSizePt: minPt,
+    referenceFontSizePt: refPt,
+    minLineHeightMm: minMm,
+    referenceLineHeightMm: refMm,
+  } = typography;
+  if (size >= refPt) return (refMm * size) / refPt;
+  return minMm + ((size - minPt) * (refMm - minMm)) / (refPt - minPt);
 }

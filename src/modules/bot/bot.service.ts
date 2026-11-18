@@ -26,6 +26,7 @@ import {
   HandwritingSourceKind,
   CatalogIssueSeverity,
   IncludedDrawingType,
+  WritingStyle,
   OrderMediaType,
   OrderStatus,
   OrderUrgency,
@@ -80,7 +81,11 @@ import {
   parsePlotterProfileConfiguration,
 } from '../production/plotter-profile.validation.js';
 import type { PlotterProfileConfiguration } from '../production/production.types.js';
-import { describeAxisConvention } from '../production/workspace-placement.js';
+import {
+  describeAxisConvention,
+  describeSheetMargins,
+  documentMarginsFromSnapshot,
+} from '../production/workspace-placement.js';
 import { describePageShifts, type PageShift } from '../production/page-fit.js';
 import {
   describeMarkReadyConflict,
@@ -1361,6 +1366,16 @@ export class BotService {
         handwritingSelection[1] ?? '',
       );
     }
+    const writingStyleSelection = /^order:ws:(p|c)$/u.exec(callback);
+    if (writingStyleSelection !== null) {
+      return this.chooseWritingStyle(
+        update,
+        user,
+        writingStyleSelection[1] === 'c'
+          ? WritingStyle.CURSIVE
+          : WritingStyle.PRINT,
+      );
+    }
     const toolSelection = /^order:tool:([a-z0-9-]{1,40})$/u.exec(callback);
     if (toolSelection !== null) {
       return this.chooseTool(update, user, toolSelection[1] ?? '');
@@ -1913,6 +1928,7 @@ export class BotService {
     return (
       callback.startsWith('order:t:') ||
       callback.startsWith('order:h:') ||
+      callback.startsWith('order:ws:') ||
       callback.startsWith('order:tool:') ||
       callback.startsWith('order:media:') ||
       callback.startsWith('order:deadline:') ||
@@ -2193,7 +2209,10 @@ export class BotService {
           '2. Пиши одной тёмной ручкой (синей или чёрной), не карандашом.',
           '3. Один символ в клетке, не касаясь рамки.',
           '4. Не обрезай края и четыре чёрных маркера по углам.',
-          '5. Отсканируй все 13 страниц по порядку в один PDF.',
+          '5. Отсканируй все 17 страниц по порядку в один PDF.',
+          '',
+          '<b>✍️ Пропись — конспекты твоим почерком</b>',
+          'Страницы «Пропись» (по желанию): напиши каждую русскую и кыргызскую букву слитно, как в тетради, — от левой точки на линии до правой. Тогда текст можно будет писать связной прописью, а не отдельными буквами. Не заполнишь — почерк будет писать печатными.',
           '',
           `Контрольная сумма: <code>${template.checksum.slice(0, 16)}</code>…`,
           '',
@@ -7783,6 +7802,7 @@ export class BotService {
           select: {
             publicId: true,
             mediaType: true,
+            writingStyle: true,
             selectedMediaType: { select: { code: true } },
           },
         },
@@ -7964,6 +7984,9 @@ export class BotService {
         `Статус: ${escapeHtml(job.status)}`,
         `Класс: ${escapeHtml(job.serviceClass)}`,
         `Носитель: <code>${escapeHtml(mediaCode)}</code> · принят: ${job.mediaAvailable ? 'да' : 'нет'}`,
+        ...(job.order.writingStyle === 'CURSIVE'
+          ? ['Стиль письма: ✍️ пропись']
+          : []),
         `Компиляция: ${compilation === null ? 'не создана' : escapeHtml(compilation.status)}`,
         ...(job.plotterProfileVersion === null
           ? []
@@ -7977,6 +8000,15 @@ export class BotService {
                 ),
               ),
             ]),
+        ...describeSheetMargins(
+          documentMarginsFromSnapshot(compilation?.inputSnapshot),
+          axisProfile?.configuration?.supportedMediaPlacements.find(
+            (placement) =>
+              placement.mediaTypeCode === mediaCode && placement.isVerified,
+          ) ?? null,
+          axisProfile?.configuration?.workspace ?? null,
+          axisProfile?.configuration?.axisDirections,
+        ).map(escapeHtml),
         ...(ncArtifacts.length === 0
           ? []
           : [`NC-файлов: ${ncArtifacts.length}`]),
@@ -11045,6 +11077,32 @@ export class BotService {
         selected?.type === HandwritingProfileType.CUSTOM &&
         selected.status !== HandwritingProfileStatus.ACTIVE,
     };
+    if (await this.orders.supportsCursive(user, handwritingProfileId)) {
+      // stay on the handwriting step until print / «пропись» is chosen
+      await this.setSession(
+        user.id,
+        BotSessionState.AWAITING_HANDWRITING,
+        session.orderId,
+        undefined,
+        nextFlow,
+      );
+      return this.screen(
+        update,
+        [
+          '<b>Оформление · стиль письма</b>',
+          '',
+          '✍️ <b>Пропись</b> — русские и кыргызские слова пишутся слитно, как конспект от руки.',
+          '🔤 <b>Печатные буквы</b> — каждая буква отдельно.',
+          '',
+          'Латиница, цифры и знаки в любом случае пишутся печатными. Цена не меняется.',
+        ].join('\n'),
+        navigationKeyboard([
+          [{ text: '✍️ Пропись', callback_data: 'order:ws:c' }],
+          [{ text: '🔤 Печатные буквы', callback_data: 'order:ws:p' }],
+          [{ text: '✖️ Отменить', callback_data: BOT_CALLBACKS.ORDER_CANCEL }],
+        ]),
+      );
+    }
     await this.setSession(
       user.id,
       BotSessionState.AWAITING_TOOL,
@@ -11053,6 +11111,39 @@ export class BotService {
       nextFlow,
     );
     return this.showToolSelection(update, user, session.orderId, nextFlow);
+  }
+
+  private async chooseWritingStyle(
+    update: ParsedBotUpdate,
+    user: User,
+    writingStyle: WritingStyle,
+  ): Promise<BotResponse> {
+    const session = await this.getSession(user.id);
+    if (
+      session?.state !== BotSessionState.AWAITING_HANDWRITING ||
+      session.orderId === null ||
+      this.orders === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const flow = this.orderFlowData(session.flowData);
+    if (flow.analysisId === undefined) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    await this.orders.selectWritingStyle(
+      user,
+      session.orderId,
+      writingStyle,
+      `tg:${update.updateId.toString()}:writing-style`,
+    );
+    await this.setSession(
+      user.id,
+      BotSessionState.AWAITING_TOOL,
+      session.orderId,
+      undefined,
+      flow,
+    );
+    return this.showToolSelection(update, user, session.orderId, flow);
   }
 
   private async showToolSelection(

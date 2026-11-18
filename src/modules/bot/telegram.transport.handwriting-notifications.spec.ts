@@ -80,7 +80,7 @@ describe('custom handwriting notifications', () => {
       ],
     });
     expect(text).toContain('Шаблон не прошёл проверку');
-    expect(text).toContain('Документ: в PDF не все 13 страниц');
+    expect(text).toContain('Документ: в PDF не все страницы шаблона');
     expect(text).toContain('Страница 2: не видны четыре контрольные метки');
     expect(keyboard).toContain('handwriting:retry:profile-a');
   });

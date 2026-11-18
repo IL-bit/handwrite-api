@@ -4,13 +4,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+# Pure helpers: worker imports its image libraries lazily.
+from template_spec import Cell
+from worker import _attach_cursive
+
 try:
     import cv2
     import numpy as np
     from skimage.morphology import skeletonize
 
-    from template_spec import PAGE_HEIGHT_MM, PAGE_WIDTH_MM, Cell
-    from worker import RENDER_DPI, _extract_glyph
+    from template_spec import PAGE_HEIGHT_MM, PAGE_WIDTH_MM
+    from worker import RENDER_DPI, _extract_cursive, _extract_glyph
 
     DEPENDENCIES_AVAILABLE = True
 except ImportError:
@@ -100,6 +104,64 @@ class GlyphExtractionTest(unittest.TestCase):
 
         self.assertIsNone(glyph)
         self.assertIn(problem, {"EMPTY_CELL", "GLYPH_TOO_SMALL"})
+
+
+CURSIVE_CELL = (18.0, 42.0, 56.0, 33.0)
+
+
+def cursive_cell(character: str) -> "Cell":
+    x, y, width, height = CURSIVE_CELL
+    return Cell(character, x, y, width, height, 24.0)
+
+
+def joined_letter(page, entry_dx: float = 4.0, exit_dx: float = 52.0) -> None:
+    """Entry stroke from the left mark, a hump, exit stroke to the right mark."""
+    x, y = CURSIVE_CELL[0], CURSIVE_CELL[1]
+    baseline = y + 24
+    cv2.line(page, px(x + entry_dx, baseline), px(x + 20, baseline - 8), 0, 5)
+    cv2.line(page, px(x + 20, baseline - 8), px(x + 34, baseline), 0, 5)
+    cv2.line(page, px(x + 34, baseline), px(x + exit_dx, baseline), 0, 5)
+
+
+@unittest.skipUnless(DEPENDENCIES_AVAILABLE, "handwriting engine dependencies are not installed")
+class CursiveExtractionTest(unittest.TestCase):
+    def test_joined_letter_gets_entry_and_exit_on_the_baseline(self) -> None:
+        page = blank_page()
+        joined_letter(page)
+
+        form, problem = _extract_cursive(page, cursive_cell("м"), cv2, np, skeletonize)
+
+        self.assertIsNone(problem)
+        assert form is not None
+        entry, exit_point = form["cursive"]["entry"], form["cursive"]["exit"]
+        self.assertLess(entry["x"], exit_point["x"])
+        # baseline sits at the same height as in a print cell (≈ 714 units)
+        self.assertAlmostEqual(entry["y"], exit_point["y"], delta=40)
+        self.assertAlmostEqual(entry["y"], 714, delta=60)
+
+    def test_letter_not_starting_at_the_entry_mark_is_rejected(self) -> None:
+        page = blank_page()
+        joined_letter(page, entry_dx=16.0)
+
+        _, problem = _extract_cursive(page, cursive_cell("м"), cv2, np, skeletonize)
+
+        self.assertEqual("CURSIVE_ANCHOR_MISSING", problem)
+
+    def test_empty_cursive_cell(self) -> None:
+        _, problem = _extract_cursive(blank_page(), cursive_cell("м"), cv2, np, skeletonize)
+
+        self.assertEqual("EMPTY_CELL", problem)
+
+
+class AttachCursiveTest(unittest.TestCase):
+    def test_joined_form_becomes_an_extra_variant(self) -> None:
+        glyphs = [{"unicodeSequence": "м", "variants": [{"id": "default", "strokes": []}]}]
+        form = {"unicodeSequence": "м", "strokes": [], "cursive": {"entry": {"x": 0, "y": 714}, "exit": {"x": 900, "y": 714}}}
+
+        _attach_cursive(glyphs, [form])
+
+        self.assertEqual(["default", "cursive"], [variant["id"] for variant in glyphs[0]["variants"]])
+        self.assertIn("cursive", glyphs[0]["variants"][1])
 
 
 if __name__ == "__main__":

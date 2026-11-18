@@ -17,14 +17,20 @@ from typing import Any, Iterable
 
 from template_spec import (
     CONTROL_SENTENCES,
+    CURSIVE_MARK_INSET_MM,
     MARKER_MARGIN_MM,
     MARKER_SIZE_MM,
     PAGE_HEIGHT_MM,
     PAGE_WIDTH_MM,
     TEMPLATE_VERSION,
     all_characters,
+    all_cursive_characters,
     pages,
+    version_for_page_count,
 )
+
+# Height of the x-height guide above the baseline in a cursive cell.
+CURSIVE_X_HEIGHT_MM = 7.0
 
 UNITS_PER_EM = 1000
 RENDER_DPI = 300
@@ -126,6 +132,9 @@ def generate_template(reference: str, output: Path) -> dict[str, Any]:
         "5. Сканируйте или фотографируйте при ровном освещении.",
         "6. Не обрезайте края и четыре чёрных контрольных маркера.",
         "7. Соберите все страницы по порядку в один PDF.",
+        "8. Страницы «Пропись» — по желанию: пишите букву слитно, как в тетради,",
+        "   начиная от левой точки на линии и заканчивая у правой.",
+        "   Если их не заполнить, почерк будет писать только печатными буквами.",
     )
     y = PAGE_HEIGHT_MM - 45
     for line in instructions:
@@ -137,7 +146,14 @@ def generate_template(reference: str, output: Path) -> dict[str, Any]:
     for page_index, specification in enumerate(template_pages, start=2):
         header(page_index, specification.title)
         document.setFont(font_name, 7)
-        document.drawString(14 * mm, (PAGE_HEIGHT_MM - 28) * mm, "Напишите указанный символ один раз. Светлые линии и подпись не обводите.")
+        if specification.cursive:
+            document.drawString(
+                14 * mm,
+                (PAGE_HEIGHT_MM - 28) * mm,
+                "Пропись (по желанию): начните от левой точки, напишите букву слитно и закончите у правой точки.",
+            )
+        else:
+            document.drawString(14 * mm, (PAGE_HEIGHT_MM - 28) * mm, "Напишите указанный символ один раз. Светлые линии и подпись не обводите.")
         for cell in specification.cells:
             x = cell.x_mm * mm
             bottom = (PAGE_HEIGHT_MM - cell.y_mm - cell.height_mm) * mm
@@ -152,6 +168,14 @@ def generate_template(reference: str, output: Path) -> dict[str, Any]:
             document.setFont(font_name, 8)
             label = f"{cell.character} · U+{ord(cell.character):04X}"
             document.drawString(x + 2 * mm, bottom + height - 5 * mm, label)
+            if specification.cursive:
+                # x-height guide and the entry/exit marks on the baseline
+                document.setDash(1.5, 1.5)
+                x_height = baseline + CURSIVE_X_HEIGHT_MM * mm
+                document.line(x + 2 * mm, x_height, x + width - 2 * mm, x_height)
+                document.setDash()
+                for mark_x in (CURSIVE_MARK_INSET_MM, cell.width_mm - CURSIVE_MARK_INSET_MM):
+                    document.circle(x + mark_x * mm, baseline, 0.6 * mm, fill=1, stroke=0)
         document.showPage()
 
     header(total_pages, "Контрольные предложения")
@@ -325,20 +349,27 @@ def _align_page(gray: Any, cv2: Any, np: Any) -> Any:
 
 
 def _decode_template_qr(gray: Any, detector: Any, cv2: Any) -> str:
+    """Reads the page QR. The default OpenCV detector misses some payloads
+    even on a clean render (page 3 of HW-SFF-4.0), so an upscaled top-right
+    crop and the ArUco-based detector are tried as well."""
     height, width = gray.shape
     top_right = gray[: int(height * 0.28), int(width * 0.68) :]
-    candidates = (gray, top_right)
-    for candidate in candidates:
-        decoded, _, _ = detector.detectAndDecode(candidate)
-        if decoded:
-            return decoded
-        normalized = cv2.normalize(candidate, None, 0, 255, cv2.NORM_MINMAX)
-        _, binary = cv2.threshold(
-            normalized, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU
-        )
-        decoded, _, _ = detector.detectAndDecode(binary)
-        if decoded:
-            return decoded
+    upscaled = cv2.resize(top_right, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+    detectors = [detector]
+    if hasattr(cv2, "QRCodeDetectorAruco"):
+        detectors.append(cv2.QRCodeDetectorAruco())
+    for current in detectors:
+        for candidate in (gray, top_right, upscaled):
+            decoded, _, _ = current.detectAndDecode(candidate)
+            if decoded:
+                return decoded
+            normalized = cv2.normalize(candidate, None, 0, 255, cv2.NORM_MINMAX)
+            _, binary = cv2.threshold(
+                normalized, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU
+            )
+            decoded, _, _ = current.detectAndDecode(binary)
+            if decoded:
+                return decoded
     return ""
 
 
@@ -410,18 +441,20 @@ def _drop_label_components(clean: Any, cv2: Any, pixels_per_mm_x: float, pixels_
     return result, kept
 
 
-def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any) -> tuple[dict[str, Any] | None, str | None]:
-    small = cell.character in SMALL_MARK_CHARACTERS
+def _read_cell(aligned: Any, cell: Any, cv2: Any, np: Any, small: bool) -> tuple[Any, int, int, int, int] | None:
+    """Clean ink of a cell: (mask, kept components, y offset, standard height, standard width).
+
+    A glyph that runs into the label strip is read again from a taller crop;
+    ``y offset`` is how many pixels that crop starts above the standard one.
+    """
     crop = _cell_crop(aligned, cell)
     if crop is None:
-        return None, "CELL_OUTSIDE_PAGE"
+        return None
     standard_height, standard_width = crop.shape
     clean, kept_components = _clean_ink(crop, cv2, np, small)
-    frame: tuple[int, int, int] | None = None
+    y_offset = 0
     ys, xs = np.nonzero(clean)
     if xs.size > 0 and ys.min() == 0:
-        # The glyph runs into the label strip: read it again from a taller
-        # crop and express it in the standard frame (negative Y above it).
         extended = _cell_crop(aligned, cell, EXTENDED_TOP_INSET_MM)
         if extended is not None:
             clean, _ = _clean_ink(extended, cv2, np, small)
@@ -431,8 +464,18 @@ def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any)
                 aligned.shape[1] / PAGE_WIDTH_MM,
                 aligned.shape[0] / PAGE_HEIGHT_MM,
             )
-            frame = (extended.shape[0] - standard_height, standard_height, standard_width)
-            ys, xs = np.nonzero(clean)
+            y_offset = extended.shape[0] - standard_height
+    return clean, kept_components, y_offset, standard_height, standard_width
+
+
+def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any) -> tuple[dict[str, Any] | None, str | None]:
+    small = cell.character in SMALL_MARK_CHARACTERS
+    read = _read_cell(aligned, cell, cv2, np, small)
+    if read is None:
+        return None, "CELL_OUTSIDE_PAGE"
+    clean, kept_components, y_offset, standard_height, standard_width = read
+    frame: tuple[int, int, int] | None = (y_offset, standard_height, standard_width) if y_offset > 0 else None
+    ys, xs = np.nonzero(clean)
     if kept_components > 8:
         return None, "TOO_MANY_OBJECTS"
     ink_pixels = int(np.count_nonzero(clean))
@@ -464,12 +507,109 @@ def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any)
     }, None
 
 
+# Entry/exit of a joined letter: a stroke end within this distance of the
+# baseline mark on the left / right of the cursive cell.
+CURSIVE_ANCHOR_RADIUS_MM = 6.0
+
+
+def _print_crop_width_px(aligned: Any) -> int:
+    """Width of a print-cell crop: cursive x units use the same scale."""
+    pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
+    return int((34.0 - 2 * 2.2) * pixels_per_mm_x)
+
+
+def _skeleton_endpoints(mask: Any, np: Any, skeletonize: Any) -> list[tuple[int, int]]:
+    skeleton = skeletonize(mask > 0)
+    pixels = {tuple(map(int, point)) for point in np.argwhere(skeleton)}
+    endpoints = []
+    for y, x in pixels:
+        neighbours = sum(
+            (y + dy, x + dx) in pixels for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx
+        )
+        if neighbours == 1:
+            endpoints.append((y, x))
+    return sorted(endpoints)
+
+
+def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Joined («пропись») form of a letter with its entry and exit anchors."""
+    read = _read_cell(aligned, cell, cv2, np, False)
+    if read is None:
+        return None, "CELL_OUTSIDE_PAGE"
+    clean, kept_components, y_offset, standard_height, standard_width = read
+    ys, xs = np.nonzero(clean)
+    if kept_components > 8:
+        return None, "TOO_MANY_OBJECTS"
+    if xs.size == 0 or int(np.count_nonzero(clean)) < standard_height * standard_width * 0.002:
+        return None, "EMPTY_CELL"
+    if (ys.max() - ys.min() + 1) / standard_height < 0.08:
+        return None, "GLYPH_TOO_SMALL"
+    if ys.max() >= clean.shape[0] - 1:
+        return None, "GLYPH_TOUCHES_BORDER"
+    print_width = _print_crop_width_px(aligned)
+    frame = (y_offset, standard_height, print_width)
+    strokes = _trace_skeleton(clean, cv2, np, skeletonize, frame)
+    if not strokes:
+        return None, "VECTORIZATION_FAILED"
+    pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
+    pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
+    baseline_y = y_offset + (cell.baseline_mm - STANDARD_TOP_INSET_MM) * pixels_per_mm_y
+    entry_mark = ((CURSIVE_MARK_INSET_MM - 2.2) * pixels_per_mm_x, baseline_y)
+    exit_mark = ((cell.width_mm - CURSIVE_MARK_INSET_MM - 2.2) * pixels_per_mm_x, baseline_y)
+    radius = CURSIVE_ANCHOR_RADIUS_MM * pixels_per_mm_x
+    endpoints = _skeleton_endpoints(clean, np, skeletonize)
+
+    def nearest(mark: tuple[float, float]) -> tuple[int, int] | None:
+        best = min(
+            endpoints,
+            key=lambda point: (point[1] - mark[0]) ** 2 + (point[0] - mark[1]) ** 2,
+            default=None,
+        )
+        if best is None or ((best[1] - mark[0]) ** 2 + (best[0] - mark[1]) ** 2) ** 0.5 > radius:
+            return None
+        return best
+
+    entry = nearest(entry_mark)
+    exit_point = nearest(exit_mark)
+    if entry is None or exit_point is None or entry == exit_point or exit_point[1] <= entry[1]:
+        return None, "CURSIVE_ANCHOR_MISSING"
+
+    def to_units(point: tuple[int, int]) -> dict[str, float]:
+        y, x = point
+        return {
+            "x": round(float(x) / max(print_width - 1, 1) * UNITS_PER_EM, 3),
+            "y": round(float(y - y_offset) / max(standard_height - 1, 1) * UNITS_PER_EM, 3),
+        }
+
+    return {
+        "unicodeSequence": cell.character,
+        "strokes": strokes,
+        "cursive": {"entry": to_units(entry), "exit": to_units(exit_point)},
+    }, None
+
+
+def _attach_cursive(glyphs: list[dict[str, Any]], cursive: list[dict[str, Any]]) -> None:
+    """Adds the joined form as an extra variant of the print glyph."""
+    by_character = {glyph["unicodeSequence"]: glyph for glyph in glyphs}
+    for form in cursive:
+        glyph = by_character.get(form["unicodeSequence"])
+        if glyph is None:
+            continue
+        glyph["variants"].append({"id": "cursive", "strokes": form["strokes"], "cursive": form["cursive"]})
+
+
 def _preview(asset: dict[str, Any], output: Path, pil: Any) -> None:
     Image, ImageDraw = pil
-    width, height = 1800, 1000
+    glyphs = {glyph["unicodeSequence"]: glyph for glyph in asset["glyphs"]}
+    cursive_line = "мама мыла раму · бүгүн"
+    has_cursive = all(
+        _cursive_variant(glyphs.get(character)) is not None for character in cursive_line if character.isalpha()
+    )
+    # Drawn on a tall canvas and cropped to the content (at least 1000 px),
+    # so the «пропись» sample line below the print lines is never cut off.
+    width, height = 1800, 2400
     image = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(image)
-    glyphs = {glyph["unicodeSequence"]: glyph for glyph in asset["glyphs"]}
     lines = CONTROL_SENTENCES + ("АБВГДЕЁ абвгдеёж Ңң Өө Үү 0123456789", ". , ! ? : ; — № + − = × ÷ % √ ≤ ≥ @ # & / \\ * _",)
     cursor_y = 70
     scale = 0.12
@@ -482,7 +622,7 @@ def _preview(asset: dict[str, Any], output: Path, pil: Any) -> None:
             glyph = glyphs.get(character)
             if glyph is None:
                 continue
-            for stroke in glyph["variants"][0]["strokes"]:
+            for stroke in _print_variant(glyph)["strokes"]:
                 points = [(cursor_x + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
                 if len(points) >= 2:
                     draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
@@ -491,8 +631,49 @@ def _preview(asset: dict[str, Any], output: Path, pil: Any) -> None:
                 cursor_x = 55
                 cursor_y += 140
         cursor_y += 155
+    if has_cursive:
+        cursor_x = 55.0
+        for word in cursive_line.split():
+            letters = [character for character in word if character.isalpha()]
+            if not letters:
+                continue
+            variants = [_cursive_variant(glyphs[character]) for character in letters]
+            # width of the joined word, to wrap before it runs off the image
+            word_width = sum(
+                (variant["cursive"]["exit"]["x"] - variant["cursive"]["entry"]["x"]) * scale
+                for variant in variants
+                if variant is not None
+            )
+            if cursor_x > 55 and cursor_x + word_width > width - 55:
+                cursor_x = 55.0
+                cursor_y += 140
+            previous_exit: float | None = None
+            for variant in variants:
+                assert variant is not None
+                entry = variant["cursive"]["entry"]
+                exit_point = variant["cursive"]["exit"]
+                origin = (previous_exit if previous_exit is not None else cursor_x) - entry["x"] * scale
+                for stroke in variant["strokes"]:
+                    points = [(origin + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
+                    if len(points) >= 2:
+                        draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
+                previous_exit = origin + exit_point["x"] * scale
+            cursor_x = (previous_exit or cursor_x) + 55
+        cursor_y += 155
+    used_height = max(1000, min(height, int(cursor_y) + 20))
+    image = image.crop((0, 0, width, used_height))
     output.parent.mkdir(parents=True, exist_ok=True)
     image.save(output, "PNG", optimize=True)
+
+
+def _print_variant(glyph: dict[str, Any]) -> dict[str, Any]:
+    return next((variant for variant in glyph["variants"] if "cursive" not in variant), glyph["variants"][0])
+
+
+def _cursive_variant(glyph: dict[str, Any] | None) -> dict[str, Any] | None:
+    if glyph is None:
+        return None
+    return next((variant for variant in glyph["variants"] if "cursive" in variant), None)
 
 
 PRECHECK_EMPTY_CELL_LIMIT = 0.10
@@ -510,9 +691,10 @@ def precheck_pdf(input_pdf: Path, reference: str, output_report: Path, check_emp
         document = pdfium.PdfDocument(str(input_pdf))
     except Exception as error:
         raise ProcessingError("INVALID_PDF", "PDF cannot be opened") from error
-    specifications = pages()
-    expected_pages = len(specifications) + 2
     page_count = len(document)
+    template_version = version_for_page_count(page_count) or TEMPLATE_VERSION
+    specifications = pages(template_version)
+    expected_pages = len(specifications) + 2
     problems: list[dict[str, Any]] = []
     total_cells = 0
     empty_cells = 0
@@ -525,7 +707,7 @@ def precheck_pdf(input_pdf: Path, reference: str, output_report: Path, check_emp
             gray = np.asarray(bitmap.to_numpy())
             if gray.ndim == 3:
                 gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
-            expected_qr = f"HWSFF|{TEMPLATE_VERSION}|{reference}|{page_number}|{expected_pages}"
+            expected_qr = f"HWSFF|{template_version}|{reference}|{page_number}|{expected_pages}"
             if _decode_template_qr(gray, qr_detector, cv2) != expected_qr:
                 problems.append({"page": page_number, "character": None, "code": "TEMPLATE_REFERENCE_MISMATCH"})
                 continue
@@ -535,6 +717,8 @@ def precheck_pdf(input_pdf: Path, reference: str, output_report: Path, check_emp
                 problems.append({"page": page_number, "character": None, "code": error.code})
                 continue
             if 2 <= page_number <= len(specifications) + 1:
+                if specifications[page_number - 2].cursive:
+                    continue  # «пропись» pages are optional
                 for cell in specifications[page_number - 2].cells:
                     crop = _cell_crop(aligned, cell)
                     if crop is None:
@@ -548,7 +732,7 @@ def precheck_pdf(input_pdf: Path, reference: str, output_report: Path, check_emp
         problems.append({"page": None, "character": None, "code": "TOO_MANY_EMPTY_CELLS"})
     report = {
         "schemaVersion": 1,
-        "templateVersion": TEMPLATE_VERSION,
+        "templateVersion": template_version,
         "reference": reference,
         "pageCount": page_count,
         "expectedPageCount": expected_pages,
@@ -569,9 +753,10 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
         document = pdfium.PdfDocument(str(input_pdf))
     except Exception as error:
         raise ProcessingError("INVALID_PDF", "PDF cannot be opened") from error
-    specifications = pages()
-    expected_pages = len(specifications) + 2
     page_count = len(document)
+    template_version = version_for_page_count(page_count) or TEMPLATE_VERSION
+    specifications = pages(template_version)
+    expected_pages = len(specifications) + 2
     if page_count != expected_pages or page_count > MAX_PAGES:
         raise ProcessingError("PAGE_COUNT_MISMATCH", f"Expected {expected_pages} pages", {"expected": expected_pages, "actual": page_count})
     glyphs: list[dict[str, Any]] = []
@@ -584,7 +769,7 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
         gray = np.asarray(bitmap.to_numpy())
         if gray.ndim == 3:
             gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
-        expected_qr = f"HWSFF|{TEMPLATE_VERSION}|{reference}|{page_number}|{expected_pages}"
+        expected_qr = f"HWSFF|{template_version}|{reference}|{page_number}|{expected_pages}"
         decoded = _decode_template_qr(gray, qr_detector, cv2)
         if decoded != expected_qr:
             problems.append({"page": page_number, "character": None, "code": "TEMPLATE_REFERENCE_MISMATCH"})
@@ -595,10 +780,24 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
             problems.append({"page": page_number, "character": None, "code": error.code})
             return None
 
+    cursive_forms: list[dict[str, Any]] = []
+    cursive_problems: list[dict[str, Any]] = []
+    cursive_cells = 0
+    cursive_empty = 0
     aligned_page(1)
     for page_index, specification in enumerate(specifications, start=1):
         aligned = aligned_page(page_index + 1)
         if aligned is None:
+            continue
+        if specification.cursive:
+            for cell in specification.cells:
+                cursive_cells += 1
+                form, problem = _extract_cursive(aligned, cell, cv2, np, skeletonize)
+                if form is None:
+                    cursive_empty += problem == "EMPTY_CELL"
+                    cursive_problems.append({"page": page_index + 1, "character": cell.character, "code": problem})
+                else:
+                    cursive_forms.append(form)
             continue
         for cell in specification.cells:
             glyph, problem = _extract_glyph(aligned, cell, cv2, np, skeletonize)
@@ -620,11 +819,19 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
             _, ink = cv2.threshold(normalized, 105, 255, cv2.THRESH_BINARY_INV)
             if int(np.count_nonzero(ink)) < crop.size * 0.002:
                 problems.append({"page": expected_pages, "character": None, "code": "CONTROL_TEXT_EMPTY"})
+    # «Пропись» is all-or-nothing: untouched pages mean print only; once the
+    # client started them, every letter must be readable.
+    cursive_requested = cursive_cells > 0 and cursive_empty < cursive_cells
+    if cursive_requested:
+        problems.extend(cursive_problems)
     present = {glyph["unicodeSequence"] for glyph in glyphs}
     missing = [character for character in all_characters() if character not in present]
     report = {
         "schemaVersion": 1,
-        "templateVersion": TEMPLATE_VERSION,
+        "templateVersion": template_version,
+        "cursiveRequested": cursive_requested,
+        "cursiveGlyphCount": len(cursive_forms) if cursive_requested else 0,
+        "requiredCursiveGlyphCount": len(all_cursive_characters()) if cursive_requested else 0,
         "reference": reference,
         "pageCount": page_count,
         "glyphCount": len(glyphs),
@@ -636,6 +843,8 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
     output_report.write_text(json.dumps(report, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     if problems or missing:
         return {"status": "NEEDS_CORRECTION", **report}
+    if cursive_requested:
+        _attach_cursive(glyphs, cursive_forms)
     asset = {
         "schemaVersion": 1,
         "unitsPerEm": UNITS_PER_EM,
@@ -673,7 +882,12 @@ def main() -> int:
         if arguments.command == "health":
             _dependencies()
             _font_path()
-            result = {"status": "OK", "templateVersion": TEMPLATE_VERSION, "characterCount": len(all_characters())}
+            result = {
+                "status": "OK",
+                "templateVersion": TEMPLATE_VERSION,
+                "characterCount": len(all_characters()),
+                "cursiveCharacterCount": len(all_cursive_characters()),
+            }
         elif arguments.command == "generate-template":
             result = generate_template(arguments.reference, arguments.output)
         elif arguments.command == "precheck":

@@ -50,7 +50,7 @@ import {
   HANDWRITING_UPLOAD_STATUSES,
 } from './handwriting-preparation-state.js';
 
-const TEMPLATE_VERSION = 'HW-SFF-3.1';
+const TEMPLATE_VERSION = 'HW-SFF-4.0';
 const MAX_PDF_PAGES = 20;
 const MAX_ASSET_SIZE = 2_000_000;
 const PDF_MIME_TYPES = new Set(['application/pdf', 'application/octet-stream']);

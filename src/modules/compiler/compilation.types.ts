@@ -41,6 +41,8 @@ export interface CompilationInput {
    * max(document margin, plotter margin). Absent in older snapshots.
    */
   plotterMarginsMm?: PageMarginsMm;
+  /** Absent = PRINT (all snapshots before «пропись»). */
+  writingStyle?: WritingStyle;
   createdAt: string;
 }
 
@@ -64,6 +66,18 @@ export interface NormalizedTextRun {
   underline: boolean;
   color: string | null;
   sourceReference: string;
+  /** Word size in points (`w:sz` / 2) as declared; absent → configuration default. */
+  fontSizePt?: number;
+}
+
+/**
+ * Paragraph indentation from DOCX `w:ind`, measured from the page's text
+ * area (inside the effective margin). `firstLineMm` is relative to `leftMm`;
+ * negative means a hanging first line.
+ */
+export interface ParagraphIndentMm {
+  leftMm: number;
+  firstLineMm: number;
 }
 
 export type NormalizedBlock =
@@ -71,6 +85,10 @@ export type NormalizedBlock =
       kind: 'paragraph' | 'heading';
       runs: NormalizedTextRun[];
       sourceReference: string;
+      /** Absent when the paragraph has no indentation. */
+      indentMm?: ParagraphIndentMm;
+      /** Size of the paragraph mark: height of an empty paragraph. */
+      fontSizePt?: number;
     }
   | {
       kind: 'explicitPageBreak';
@@ -104,7 +122,21 @@ export interface HandwritingStroke {
 export interface HandwritingGlyphVariant {
   id: string;
   strokes: HandwritingStroke[];
+  /**
+   * Present only on the joined-writing («пропись») form of a Cyrillic
+   * letter: where the connecting stroke enters and leaves the letter, in
+   * font units. Print text never uses such a variant.
+   */
+  cursive?: CursiveAnchors;
 }
+
+export interface CursiveAnchors {
+  entry: { x: number; y: number };
+  exit: { x: number; y: number };
+}
+
+/** PRINT — letters apart (default); CURSIVE — joined Cyrillic «пропись». */
+export type WritingStyle = 'PRINT' | 'CURSIVE';
 
 export interface HandwritingGlyph {
   unicodeSequence: string;
@@ -145,6 +177,28 @@ export interface CompilerConfiguration {
     pageHandlingSeconds: number;
   };
   preview: { maxElements: number; maxPoints: number; maxBytes: number };
+  /**
+   * Text size from the DOCX (Word points → handwriting millimetres).
+   * Absent in configuration v1: every glyph uses `density.glyphHeightMm`
+   * and `layout.lineHeightMm` as before.
+   */
+  typography?: CompilerTypography;
+}
+
+/**
+ * Piecewise-linear size scale anchored by the owner:
+ * `minFontSizePt` = `minLineHeightMm` (half a line, one notebook cell) and
+ * `referenceFontSizePt` = `referenceLineHeightMm` (one line, two cells);
+ * above the reference the line height grows in proportion to the size.
+ */
+export interface CompilerTypography {
+  referenceFontSizePt: number;
+  referenceLineHeightMm: number;
+  referenceGlyphEmMm: number;
+  minFontSizePt: number;
+  minLineHeightMm: number;
+  maxFontSizePt: number;
+  defaultFontSizePt: number;
 }
 
 export interface LayoutGlyph {
@@ -157,6 +211,10 @@ export interface LayoutGlyph {
   toolId: string;
   dependencyKey: string;
   sourceReference: string;
+  /** Cursive layout only: the variant the layout positioned by its anchors. */
+  variantId?: string;
+  /** Cursive layout only: joined to the previous glyph of the word. */
+  joinPrevious?: boolean;
 }
 
 export interface LayoutPage {
