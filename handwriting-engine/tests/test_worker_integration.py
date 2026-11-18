@@ -198,8 +198,8 @@ class WorkerIntegrationTest(unittest.TestCase):
     def _submission(self, root: Path, fill_cursive: bool, version: str = TEMPLATE_VERSION) -> Path:
         """Fills the generated template with synthetic pen strokes and scans it.
 
-        Print cells get a «V»; cursive cells get a joined letter drawn from
-        the left baseline mark to the right one, as the instructions ask.
+        Print cells get a «V»; cursive cells get one joined letter that starts
+        at the left baseline mark and ends with a short tail, as instructed.
         """
         template = root / "template.pdf"
         submission = root / "submission.pdf"
@@ -234,14 +234,15 @@ class WorkerIntegrationTest(unittest.TestCase):
                         if not fill_cursive:
                             continue
                         baseline = cell.y_mm + cell.baseline_mm
+                        # one letter: entry at the mark, two humps, short tail
                         left = cell.x_mm + CURSIVE_MARK_INSET_MM
-                        right = cell.x_mm + cell.width_mm - CURSIVE_MARK_INSET_MM
                         points = (
                             (left * scale_x, baseline * scale_y),
-                            ((left + 12) * scale_x, (baseline - 9) * scale_y),
-                            ((left + 24) * scale_x, baseline * scale_y),
-                            ((left + 34) * scale_x, (baseline - 8) * scale_y),
-                            (right * scale_x, baseline * scale_y),
+                            ((left + 5) * scale_x, (baseline - 7) * scale_y),
+                            ((left + 10) * scale_x, baseline * scale_y),
+                            ((left + 15) * scale_x, (baseline - 7) * scale_y),
+                            ((left + 20) * scale_x, baseline * scale_y),
+                            ((left + 24) * scale_x, (baseline - 1) * scale_y),
                         )
                     else:
                         points = (

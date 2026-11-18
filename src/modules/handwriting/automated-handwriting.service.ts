@@ -60,6 +60,9 @@ const CORRECTABLE_WORKER_ERRORS = new Set([
   'INVALID_PDF',
   'PAGE_COUNT_MISMATCH',
   'TEMPLATE_REFERENCE_MISMATCH',
+  'TEMPLATE_QR_UNREADABLE',
+  'TEMPLATE_VERSION_MISMATCH',
+  'TEMPLATE_PAGE_ORDER',
   'MARKERS_NOT_FOUND',
 ]);
 
@@ -831,12 +834,12 @@ export class AutomatedHandwritingService
       });
       await transaction.botNotification.upsert({
         where: {
-          idempotencyKey: `handwriting-correction:${job.id}:${job.attempts + 1}`,
+          idempotencyKey: `handwriting-correction:${this.uploadKey(job)}:${job.attempts + 1}`,
         },
         create: {
           userId: job.ownerId,
           type: 'HANDWRITING_NEEDS_CORRECTION',
-          idempotencyKey: `handwriting-correction:${job.id}:${job.attempts + 1}`,
+          idempotencyKey: `handwriting-correction:${this.uploadKey(job)}:${job.attempts + 1}`,
           payload: {
             profileId: job.profileId,
             profileName: job.profile.name,
@@ -897,12 +900,12 @@ export class AutomatedHandwritingService
         });
         await transaction.botNotification.upsert({
           where: {
-            idempotencyKey: `handwriting-preview:${job.id}:${job.attempts + 1}`,
+            idempotencyKey: `handwriting-preview:${this.uploadKey(job)}:${job.attempts + 1}`,
           },
           create: {
             userId: job.ownerId,
             type: 'HANDWRITING_PREVIEW_READY',
-            idempotencyKey: `handwriting-preview:${job.id}:${job.attempts + 1}`,
+            idempotencyKey: `handwriting-preview:${this.uploadKey(job)}:${job.attempts + 1}`,
             payload: {
               profileId: job.profileId,
               profileName: job.profile.name,
