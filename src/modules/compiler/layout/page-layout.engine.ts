@@ -19,7 +19,9 @@ import type {
   NormalizedDocument,
   PageLayout,
   PageMarginsMm,
+  PageSizeMm,
 } from '../compilation.types.js';
+import { describeCharacter, withGlyphFallbacks } from './glyph-fallbacks.js';
 
 /** Exit of the last joined-writing letter, for the next letter to attach. */
 interface JoinPoint {
@@ -108,43 +110,54 @@ export class PageLayoutEngine {
     }
     const section = document.sections[0];
     if (section === undefined) throw new CompilationError('EMPTY_DOCUMENT');
-    const paper = configuration.supportedPaperSizes.find(
-      (candidate) =>
-        (almostEqual(candidate.width, section.paperSizeMm.width) &&
-          almostEqual(candidate.height, section.paperSizeMm.height)) ||
-        (almostEqual(candidate.width, section.paperSizeMm.height) &&
-          almostEqual(candidate.height, section.paperSizeMm.width)),
-    );
-    if (paper === undefined)
-      throw new CompilationError('UNSUPPORTED_PAPER_SIZE');
-    if (paper.name === 'A3' && !allowA3) {
-      throw new CompilationError('A3_CONSENT_REQUIRED');
+    // A5 media (sheets and notebooks): the page is the media's writing area,
+    // whatever page size and margins the document declares.
+    const geometry = input.pageGeometry;
+    let pageSize: PageSizeMm;
+    let documentMargins: PageMarginsMm;
+    if (geometry !== undefined) {
+      pageSize = { width: geometry.widthMm, height: geometry.heightMm };
+      documentMargins = geometry.ignoreDocumentMargins
+        ? { top: 0, right: 0, bottom: 0, left: 0 }
+        : section.marginsMm;
+    } else {
+      const paper = configuration.supportedPaperSizes.find(
+        (candidate) =>
+          (almostEqual(candidate.width, section.paperSizeMm.width) &&
+            almostEqual(candidate.height, section.paperSizeMm.height)) ||
+          (almostEqual(candidate.width, section.paperSizeMm.height) &&
+            almostEqual(candidate.height, section.paperSizeMm.width)),
+      );
+      if (paper === undefined)
+        throw new CompilationError('UNSUPPORTED_PAPER_SIZE');
+      if (paper.name === 'A3' && !allowA3) {
+        throw new CompilationError('A3_CONSENT_REQUIRED');
+      }
+      pageSize = section.paperSizeMm;
+      documentMargins = section.marginsMm;
     }
 
     const glyphs = new Map(
       asset.glyphs.map((glyph) => [glyph.unicodeSequence, glyph]),
     );
     const pages: LayoutPage[] = [];
-    const margins = effectiveMarginsMm(
-      section.marginsMm,
-      input.plotterMarginsMm,
-    );
+    const margins = effectiveMarginsMm(documentMargins, input.plotterMarginsMm);
     if (
-      margins.left + margins.right >= section.paperSizeMm.width ||
-      margins.top + margins.bottom >= section.paperSizeMm.height
+      margins.left + margins.right >= pageSize.width ||
+      margins.top + margins.bottom >= pageSize.height
     ) {
       throw new CompilationError('INVALID_PAGE_MARGINS');
     }
     const bounds = {
       minX: margins.left,
       minY: margins.top,
-      maxX: section.paperSizeMm.width - margins.right,
-      maxY: section.paperSizeMm.height - margins.bottom,
+      maxX: pageSize.width - margins.right,
+      maxY: pageSize.height - margins.bottom,
     };
     const createPage = (): LayoutPage => {
       const page: LayoutPage = {
         pageNumber: pages.length + 1,
-        sizeMm: section.paperSizeMm,
+        sizeMm: pageSize,
         printableBounds: bounds,
         glyphs: [],
       };
@@ -315,7 +328,23 @@ export class PageLayoutEngine {
         }
         const metrics = metricsFor(run.fontSizePt, run.sourceReference);
         lastMetrics = metrics;
-        const segments = run.text.split(/(\s+)/u);
+        const text = withGlyphFallbacks(run.text, (character) =>
+          glyphs.has(character),
+        );
+        for (const character of text) {
+          if (
+            character !== ' ' &&
+            character !== '\t' &&
+            character !== '\n' &&
+            !glyphs.has(character)
+          ) {
+            throw new CompilationError(
+              'MISSING_GLYPH',
+              `${run.sourceReference}: ${describeCharacter(character)}`,
+            );
+          }
+        }
+        const segments = text.split(/(\s+)/u);
         for (const segment of segments) {
           if (segment.length === 0) continue;
           if (segment.includes('\n')) {

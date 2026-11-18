@@ -23,6 +23,7 @@ import { validatePricingRules } from '../pricing/pricing-rules.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { SYSTEM_HANDWRITING_CODES } from '../catalog/system-handwriting.js';
 import { assertOrderMutable } from './order-state.js';
+import { pageCountForMedia } from '../document-processing/paper-size.js';
 import type {
   ConfigureOrderInput,
   OrderSummary,
@@ -240,6 +241,7 @@ export class OrdersService {
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },
       include: {
+        selectedMediaType: { select: { metadata: true } },
         files: {
           where: { isCurrent: true },
           take: 1,
@@ -267,10 +269,14 @@ export class OrdersService {
           ? analysis.failureCode
           : null,
       analysisPaperSizes: analysis?.paperSizes ?? null,
-      // Only a completed analysis has a trustworthy volume.
+      // Only a completed analysis has a trustworthy volume; A5 sheets and
+      // notebooks count pages of the 135 × 190 mm layout.
       pageCount:
         analysis?.status === DocumentAnalysisStatus.COMPLETED
-          ? analysis.pageCount
+          ? pageCountForMedia(
+              analysis,
+              order.selectedMediaType?.metadata ?? null,
+            )
           : null,
       hasA3: a3,
       a3Accepted: a3 && order.a3RiskAcceptedAnalysisId === analysis?.id,

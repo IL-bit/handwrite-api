@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
+import { pageCountForMedia } from '../document-processing/paper-size.js';
 import type {
   CapacityEstimate,
   CapacityEstimatorPort,
@@ -30,7 +31,7 @@ export class DatabaseCapacityEstimator implements CapacityEstimatorPort {
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },
       include: {
-        selectedMediaType: { select: { kind: true } },
+        selectedMediaType: { select: { kind: true, metadata: true } },
         handwritingProfile: {
           select: {
             type: true,
@@ -78,6 +79,9 @@ export class DatabaseCapacityEstimator implements CapacityEstimatorPort {
       };
     }
 
+    const pageCount =
+      pageCountForMedia(analysis, order.selectedMediaType?.metadata ?? null) ??
+      analysis.pageCount;
     const content = record(analysis.contentSummary);
     const drawingCount =
       typeof content?.embeddedImages === 'number' &&
@@ -85,7 +89,7 @@ export class DatabaseCapacityEstimator implements CapacityEstimatorPort {
         ? content.embeddedImages
         : analysis.drawingAssessments.length;
     const estimatedDurationSeconds =
-      analysis.pageCount * SECONDS_PER_PAGE +
+      pageCount * SECONDS_PER_PAGE +
       drawingCount * SECONDS_PER_DRAWING +
       Math.max(0, analysis.toolSelections.length - 1) *
         SECONDS_PER_TOOL_CHANGE +
@@ -128,7 +132,7 @@ export class DatabaseCapacityEstimator implements CapacityEstimatorPort {
     );
     const inputSnapshot = {
       analysisId: analysis.id,
-      pageCount: analysis.pageCount,
+      pageCount,
       drawingCount,
       toolSelectionCount: analysis.toolSelections.length,
       queuedSeconds,

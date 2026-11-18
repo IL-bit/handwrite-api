@@ -172,3 +172,56 @@ export function scaleMargins(
     left: margins.left * x,
   };
 }
+
+/**
+ * Formats of the order media. A4 sheets take the page size and margins from
+ * the document; every A5 medium (A5 sheets, our notebook, the client's
+ * notebook) is written into the same 135 × 190 mm area — the notebook's own
+ * margins are already outside it, so Word's margins are ignored.
+ */
+export type MediaFormat = 'A4' | 'A5';
+
+export interface MediaPageGeometry {
+  widthMm: number;
+  heightMm: number;
+  /** Word's page margins are not applied; paragraph indents still are. */
+  ignoreDocumentMargins: boolean;
+}
+
+export const MEDIA_PAGE_GEOMETRY: Readonly<
+  Record<MediaFormat, MediaPageGeometry | null>
+> = {
+  A4: null,
+  A5: { widthMm: 135, heightMm: 190, ignoreDocumentMargins: true },
+};
+
+/** `format` from a media type's catalog metadata; anything else is A4. */
+export function mediaFormatOf(metadata: unknown): MediaFormat {
+  return typeof metadata === 'object' &&
+    metadata !== null &&
+    !Array.isArray(metadata) &&
+    (metadata as { format?: unknown }).format === 'A5'
+    ? 'A5'
+    : 'A4';
+}
+
+export function pageGeometryForMedia(
+  metadata: unknown,
+): MediaPageGeometry | null {
+  return MEDIA_PAGE_GEOMETRY[mediaFormatOf(metadata)];
+}
+
+/**
+ * Volume of the order on its media: A5 media use the page count measured on
+ * the 135 × 190 mm page. Analyses made before it was measured fall back to
+ * the document's own page count.
+ */
+export function pageCountForMedia(
+  analysis: { pageCount: number | null; a5PageCount?: number | null },
+  mediaMetadata: unknown,
+): number | null {
+  if (analysis.pageCount === null) return null;
+  return mediaFormatOf(mediaMetadata) === 'A5'
+    ? (analysis.a5PageCount ?? analysis.pageCount)
+    : analysis.pageCount;
+}

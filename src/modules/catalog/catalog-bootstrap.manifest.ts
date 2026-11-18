@@ -9,7 +9,7 @@ import { SYSTEM_HANDWRITING_RELEASES } from '../compiler/handwriting/system-hand
 import { checksum } from '../pricing/pricing-rules.js';
 
 export const CATALOG_BOOTSTRAP_MANIFEST = {
-  release: '2026-11-15.1',
+  release: '2026-11-19.1',
   tariffs: [
     {
       code: TariffCode.BASIC,
@@ -85,7 +85,7 @@ export const CATALOG_BOOTSTRAP_MANIFEST = {
       kind: OrderMediaType.CLIENT_NOTEBOOK,
       requiresMeeting: true,
       priceKgs: '10',
-      metadata: { providedByClient: true },
+      metadata: { format: 'A5', providedByClient: true },
     },
   ],
   handwritingPricing: {

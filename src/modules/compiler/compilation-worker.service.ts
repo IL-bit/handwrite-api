@@ -84,6 +84,7 @@ function parseInput(value: Prisma.JsonValue): CompilationInput {
     'density',
     'compilerConfiguration',
     'plotterMarginsMm',
+    'pageGeometry',
     'writingStyle',
     'createdAt',
   ]);
@@ -145,7 +146,22 @@ function parseInput(value: Prisma.JsonValue): CompilationInput {
         ]) ||
         Object.values(input.plotterMarginsMm).some(
           (value) => !Number.isFinite(value) || value < 0 || value > 200,
-        )))
+        ))) ||
+    (input.pageGeometry !== undefined &&
+      (typeof input.pageGeometry !== 'object' ||
+        input.pageGeometry === null ||
+        !exactKeys(input.pageGeometry, [
+          'widthMm',
+          'heightMm',
+          'ignoreDocumentMargins',
+        ]) ||
+        !Number.isFinite(input.pageGeometry.widthMm) ||
+        !Number.isFinite(input.pageGeometry.heightMm) ||
+        input.pageGeometry.widthMm < 50 ||
+        input.pageGeometry.widthMm > 420 ||
+        input.pageGeometry.heightMm < 50 ||
+        input.pageGeometry.heightMm > 420 ||
+        typeof input.pageGeometry.ignoreDocumentMargins !== 'boolean'))
   ) {
     throw new CompilationError('INVALID_COMPILATION_INPUT');
   }

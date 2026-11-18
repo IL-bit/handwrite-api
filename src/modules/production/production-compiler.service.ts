@@ -31,10 +31,12 @@ import type {
   MediaPlacement,
   PlotterProfileConfiguration,
 } from './production.types.js';
+import { mediaFormatOf } from '../document-processing/paper-size.js';
 import {
   type AxisDirections,
   POSITIVE_AXES,
   describeAxisConvention,
+  findMediaPlacement,
   placePoint,
   reachableRectangle,
 } from './workspace-placement.js';
@@ -336,8 +338,10 @@ export class ProductionCompilerService {
       throw new ConflictException('Plotter profile checksum mismatch');
     }
     const mediaCode = job.order.selectedMediaType?.code ?? job.order.mediaType;
-    const placement = configuration.supportedMediaPlacements.find(
-      (candidate) => candidate.mediaTypeCode === mediaCode,
+    const placement = findMediaPlacement(
+      configuration.supportedMediaPlacements,
+      mediaCode,
+      mediaFormatOf(job.order.selectedMediaType?.metadata ?? null),
     );
     if (placement === undefined || !placement.isVerified) {
       throw new ConflictException(

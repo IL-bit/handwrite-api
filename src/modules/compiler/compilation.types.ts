@@ -41,6 +41,16 @@ export interface CompilationInput {
    * max(document margin, plotter margin). Absent in older snapshots.
    */
   plotterMarginsMm?: PageMarginsMm;
+  /**
+   * Page of the order media when it does not follow the document (A5 sheets
+   * and notebooks: 135 × 190 mm, Word margins ignored). Absent = the page
+   * size and margins of the document, as in all older snapshots.
+   */
+  pageGeometry?: {
+    widthMm: number;
+    heightMm: number;
+    ignoreDocumentMargins: boolean;
+  };
   /** Absent = PRINT (all snapshots before «пропись»). */
   writingStyle?: WritingStyle;
   createdAt: string;

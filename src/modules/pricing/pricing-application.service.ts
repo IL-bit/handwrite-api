@@ -1,4 +1,7 @@
-import { blockingAnalysisWarnings } from '../document-processing/paper-size.js';
+import {
+  blockingAnalysisWarnings,
+  pageCountForMedia,
+} from '../document-processing/paper-size.js';
 import {
   ConflictException,
   ForbiddenException,
@@ -280,7 +283,10 @@ export class PricingApplicationService {
       orderVersion: order.version,
       documentAnalysisId: analysis.id,
       documentAnalysisVersion: analysis.version,
-      pageCount: analysis.pageCount,
+      // A5 sheets and notebooks: pages of the 135 × 190 mm layout.
+      pageCount:
+        pageCountForMedia(analysis, order.selectedMediaType.metadata) ??
+        analysis.pageCount,
       paperSizes: analysis.paperSizes,
       contentCategories: categories,
       drawings: confirmedDrawings.map((drawing) => ({

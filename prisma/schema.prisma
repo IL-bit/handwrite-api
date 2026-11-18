@@ -286,6 +286,9 @@ model DocumentAnalysis {
   rendererVersion      String?                  @map("renderer_version") @db.VarChar(128)
   status               DocumentAnalysisStatus   @default(PENDING)
   pageCount            Int?                     @map("page_count")
+  /// Pages of the same document laid out on the A5 media page
+  /// (135 × 190 mm, no Word margins): the volume of A5 / notebook orders.
+  a5PageCount          Int?                     @map("a5_page_count")
   paperSizes           Json?                    @map("paper_sizes")
   contentSummary       Json?                    @map("content_summary")
   warnings             Json?

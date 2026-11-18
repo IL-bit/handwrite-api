@@ -29,6 +29,8 @@ import {
   type DocumentRenderer,
 } from './renderer/document-renderer.port.js';
 import { DocumentRenderError } from './renderer/libreoffice-document-renderer.js';
+import { writeDocxWithPageGeometry } from './docx-page-geometry.js';
+import { MEDIA_PAGE_GEOMETRY } from './paper-size.js';
 
 const JOB_INTERVAL_MS = 2_000;
 const JOB_LEASE_MS = 5 * 60 * 1000;
@@ -262,6 +264,15 @@ export class DocumentProcessingWorker
       const unsupportedPaper = structural.warnings.includes(
         'UNSUPPORTED_PAPER_SIZE',
       );
+      // The same text on the A5 media page (135 × 190 mm, no Word margins):
+      // the volume, and so the price, of A5 sheets and notebook orders.
+      let a5PageCount: number | null = null;
+      const a5Geometry = MEDIA_PAGE_GEOMETRY.A5;
+      if (!unsupportedPaper && a5Geometry !== null) {
+        const a5Path = join(directory, 'source-a5.docx');
+        await writeDocxWithPageGeometry(path, a5Path, a5Geometry);
+        a5PageCount = (await this.renderer.render(a5Path)).pageCount;
+      }
       await this.prisma.$transaction(async (transaction) => {
         await transaction.documentAnalysis.update({
           where: { id: candidate.analysisId },
@@ -272,6 +283,7 @@ export class DocumentProcessingWorker
             // A failed analysis has no usable volume: the order card must
             // not show «Объём: N стр.» for it.
             pageCount: unsupportedPaper ? null : rendered.pageCount,
+            a5PageCount,
             paperSizes:
               structural.paperSizes as unknown as Prisma.InputJsonValue,
             contentSummary: structural.contentSummary,

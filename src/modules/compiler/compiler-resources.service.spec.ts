@@ -9,13 +9,13 @@ describe('CompilerResourcesService', () => {
 
     expect(inter.checksum).not.toBe(montserrat.checksum);
     expect(inter.checksum).toBe(
-      '61e97d6f98e4222c6b8d8e80b2b61892e96cccf52a9adf628be52d10ec1202cc',
+      '2ce7569e0733a9ed9c7595a117c381415cee3ccde438b932ffa732388a459853',
     );
     expect(montserrat.checksum).toBe(
-      '1d46c16913436bb3f52a88d4eae0717eb325e83613c58981597324bad71ed8fc',
+      'b9017f8a0d960666fedeccc4335b8bd8d1281afe1e9272622858b00021bc9013',
     );
-    expect(inter.asset.glyphs).toHaveLength(169);
-    expect(montserrat.asset.glyphs).toHaveLength(169);
+    expect(inter.asset.glyphs).toHaveLength(176);
+    expect(montserrat.asset.glyphs).toHaveLength(176);
     expect(
       inter.asset.glyphs.map(({ unicodeSequence }) => unicodeSequence),
     ).toEqual(
