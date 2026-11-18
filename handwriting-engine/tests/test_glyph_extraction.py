@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 # Pure helpers: worker imports its image libraries lazily.
 from template_spec import Cell
-from worker import _attach_cursive
+from worker import _attach_cursive, _template_qr_problem
 
 try:
     import cv2
@@ -157,13 +157,14 @@ def cursive_cell(character: str) -> "Cell":
     return Cell(character, x, y, width, height, 24.0)
 
 
-def joined_letter(page, entry_dx: float = 4.0, exit_dx: float = 52.0) -> None:
-    """Entry stroke from the left mark, a hump, exit stroke to the right mark."""
+def joined_letter(page, entry_dx: float = 4.0, exit_dx: float = 26.0) -> None:
+    """One joined letter: entry stroke from the left mark, a hump, a short
+    exit tail on the baseline (about 20 mm wide, as written by hand)."""
     x, y = CURSIVE_CELL[0], CURSIVE_CELL[1]
     baseline = y + 24
-    cv2.line(page, px(x + entry_dx, baseline), px(x + 20, baseline - 8), 0, 5)
-    cv2.line(page, px(x + 20, baseline - 8), px(x + 34, baseline), 0, 5)
-    cv2.line(page, px(x + 34, baseline), px(x + exit_dx, baseline), 0, 5)
+    cv2.line(page, px(x + entry_dx, baseline), px(x + 12, baseline - 7), 0, 5)
+    cv2.line(page, px(x + 12, baseline - 7), px(x + 20, baseline), 0, 5)
+    cv2.line(page, px(x + 20, baseline), px(x + exit_dx, baseline - 1), 0, 5)
 
 
 @unittest.skipUnless(DEPENDENCIES_AVAILABLE, "handwriting engine dependencies are not installed")
@@ -179,7 +180,7 @@ class CursiveExtractionTest(unittest.TestCase):
         entry, exit_point = form["cursive"]["entry"], form["cursive"]["exit"]
         self.assertLess(entry["x"], exit_point["x"])
         # baseline sits at the same height as in a print cell (≈ 714 units)
-        self.assertAlmostEqual(entry["y"], exit_point["y"], delta=40)
+        self.assertAlmostEqual(entry["y"], exit_point["y"], delta=60)
         self.assertAlmostEqual(entry["y"], 714, delta=60)
 
     def test_letter_not_starting_at_the_entry_mark_is_rejected(self) -> None:
@@ -190,10 +191,60 @@ class CursiveExtractionTest(unittest.TestCase):
 
         self.assertEqual("CURSIVE_ANCHOR_MISSING", problem)
 
+    def test_short_exit_tail_is_enough(self) -> None:
+        page = blank_page()
+        joined_letter(page, exit_dx=22.0)
+
+        form, problem = _extract_cursive(page, cursive_cell("м"), cv2, np, skeletonize)
+
+        self.assertIsNone(problem)
+        assert form is not None
+        self.assertLess(form["cursive"]["entry"]["x"], form["cursive"]["exit"]["x"])
+
+    def test_exit_at_the_x_height_is_accepted(self) -> None:
+        # «о», «в» join the next letter at the top of the small letters
+        page = blank_page()
+        x, y = CURSIVE_CELL[0], CURSIVE_CELL[1]
+        baseline = y + 24
+        cv2.line(page, px(x + 4, baseline), px(x + 12, baseline - 6), 0, 5)
+        cv2.circle(page, px(x + 15, baseline - 3.5), int(3.5 * RENDER_DPI / 25.4), 0, 5)
+        cv2.line(page, px(x + 15, baseline - 7), px(x + 24, baseline - 7), 0, 5)
+
+        form, problem = _extract_cursive(page, cursive_cell("о"), cv2, np, skeletonize)
+
+        self.assertIsNone(problem)
+        assert form is not None
+        self.assertLess(form["cursive"]["exit"]["y"], form["cursive"]["entry"]["y"])
+
+    def test_a_row_of_the_same_letter_is_rejected(self) -> None:
+        # «аааааааа» across the whole line would be stored as one «а»
+        page = blank_page()
+        x, y = CURSIVE_CELL[0], CURSIVE_CELL[1]
+        baseline = y + 24
+        for start in range(4, 46, 6):
+            cv2.line(page, px(x + start, baseline), px(x + start + 3, baseline - 6), 0, 5)
+            cv2.line(page, px(x + start + 3, baseline - 6), px(x + start + 6, baseline), 0, 5)
+
+        _, problem = _extract_cursive(page, cursive_cell("а"), cv2, np, skeletonize)
+
+        self.assertEqual("CURSIVE_TOO_WIDE", problem)
+
     def test_empty_cursive_cell(self) -> None:
         _, problem = _extract_cursive(blank_page(), cursive_cell("м"), cv2, np, skeletonize)
 
         self.assertEqual("EMPTY_CELL", problem)
+
+
+class TemplateQrProblemTest(unittest.TestCase):
+    def test_tells_apart_why_a_page_qr_does_not_match(self) -> None:
+        def problem(decoded: str) -> str | None:
+            return _template_qr_problem(decoded, "HW-SFF-5.0", "AAAA", 3, 11)
+
+        self.assertIsNone(problem("HWSFF|HW-SFF-5.0|AAAA|3|11"))
+        self.assertEqual("TEMPLATE_QR_UNREADABLE", problem(""))
+        self.assertEqual("TEMPLATE_REFERENCE_MISMATCH", problem("HWSFF|HW-SFF-5.0|BBBB|3|11"))
+        self.assertEqual("TEMPLATE_VERSION_MISMATCH", problem("HWSFF|HW-SFF-4.0|AAAA|3|17"))
+        self.assertEqual("TEMPLATE_PAGE_ORDER", problem("HWSFF|HW-SFF-5.0|AAAA|4|11"))
 
 
 class AttachCursiveTest(unittest.TestCase):

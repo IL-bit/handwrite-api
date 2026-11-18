@@ -501,6 +501,42 @@ describe('AutomatedHandwritingService', () => {
       });
     });
 
+    it('tells the client about every corrected upload, not only the first', async () => {
+      const correction = () => ({
+        process: jest.fn().mockResolvedValue({
+          status: 'NEEDS_CORRECTION',
+          report: {
+            schemaVersion: 1,
+            templateVersion: 'HW-SFF-5.0',
+            reference: 'PROFILE-A',
+            pageCount: 11,
+            glyphCount: 175,
+            requiredGlyphCount: 176,
+            missingGlyphs: ['Ж'],
+            problems: [{ page: 3, character: 'Ж', code: 'EMPTY_CELL' }],
+          },
+        }),
+      });
+      const keys: string[] = [];
+      for (const storageKey of ['private/first.pdf', 'private/second.pdf']) {
+        // every upload resets `attempts`, so the key must follow the upload
+        const harness = workerHarness(job({ storageKey }), correction());
+        await harness.service.processNext();
+        const call = harness.notification.mock.calls.find(
+          ([argument]) =>
+            (argument as { create: { type: string } }).create.type ===
+            'HANDWRITING_NEEDS_CORRECTION',
+        );
+        keys.push(
+          (call?.[0] as { where: { idempotencyKey: string } }).where
+            .idempotencyKey,
+        );
+      }
+
+      expect(keys[0]).toMatch(/^handwriting-correction:/u);
+      expect(keys[1]).not.toBe(keys[0]);
+    });
+
     it('fails and alerts the admin once paid retries are used up', async () => {
       const engine = {
         process: jest.fn().mockResolvedValue({

@@ -160,8 +160,8 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
         "5. Сканируйте или фотографируйте при ровном освещении.",
         "6. Не обрезайте края и четыре чёрных контрольных маркера.",
         "7. Соберите все страницы по порядку в один PDF.",
-        "8. Страницы «Пропись» — по желанию: пишите букву слитно, как в тетради,",
-        "   начиная от левой точки на линии и заканчивая у правой.",
+        "8. «Пропись» — по желанию: в каждой клетке ОДНА буква, как в тетради:",
+        "   начните у точки на линии, в конце — короткий хвостик вправо.",
         "   Если их не заполнить, почерк будет писать только печатными буквами.",
     )
     if control_on_first_page:
@@ -181,7 +181,7 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
             document.drawString(
                 14 * mm,
                 (PAGE_HEIGHT_MM - 28) * mm,
-                "Пропись (по желанию): начните от левой точки, напишите букву слитно и закончите у правой точки.",
+                "Пропись (по желанию): одна буква в клетке, не цепочка. Начните у точки на линии, в конце — короткий хвостик вправо.",
             )
         else:
             document.drawString(14 * mm, (PAGE_HEIGHT_MM - 28) * mm, "Напишите указанный символ один раз. Светлые линии и подпись не обводите.")
@@ -205,8 +205,8 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
                 x_height = baseline + CURSIVE_X_HEIGHT_MM * mm
                 document.line(x + 2 * mm, x_height, x + width - 2 * mm, x_height)
                 document.setDash()
-                for mark_x in (CURSIVE_MARK_INSET_MM, cell.width_mm - CURSIVE_MARK_INSET_MM):
-                    document.circle(x + mark_x * mm, baseline, 0.6 * mm, fill=1, stroke=0)
+                # where the entry stroke starts; the exit is the letter's own tail
+                document.circle(x + CURSIVE_MARK_INSET_MM * mm, baseline, 0.6 * mm, fill=1, stroke=0)
         document.showPage()
 
     if not control_on_first_page:
@@ -533,9 +533,14 @@ def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any)
     }, None
 
 
-# Entry/exit of a joined letter: a stroke end within this distance of the
-# baseline mark on the left / right of the cursive cell.
+# Entry of a joined letter: a stroke end within this distance (horizontally)
+# of the baseline mark on the left of the cursive cell. Exit: the rightmost
+# stroke end. Both lie in a band from the baseline up to the x-height.
 CURSIVE_ANCHOR_RADIUS_MM = 6.0
+CURSIVE_ANCHOR_BAND_MM = 3.0
+CURSIVE_MIN_SPAN_MM = 3.0
+# Widest joined letter with its entry and exit strokes («щ», «ж» ≈ 25 mm).
+CURSIVE_MAX_WIDTH_MM = 32.0
 
 
 def _print_crop_width_px(aligned: Any) -> int:
@@ -579,25 +584,29 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
         return None, "VECTORIZATION_FAILED"
     pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
     pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
+    # One letter with its connecting strokes, not a word: a row of the same
+    # letter would become the glyph and be written for every single letter.
+    if (xs.max() - xs.min() + 1) / pixels_per_mm_x > CURSIVE_MAX_WIDTH_MM:
+        return None, "CURSIVE_TOO_WIDE"
     baseline_y = y_offset + (cell.baseline_mm - STANDARD_TOP_INSET_MM) * pixels_per_mm_y
-    entry_mark = ((CURSIVE_MARK_INSET_MM - 2.2) * pixels_per_mm_x, baseline_y)
-    exit_mark = ((cell.width_mm - CURSIVE_MARK_INSET_MM - 2.2) * pixels_per_mm_x, baseline_y)
-    radius = CURSIVE_ANCHOR_RADIUS_MM * pixels_per_mm_x
-    endpoints = _skeleton_endpoints(clean, np, skeletonize)
-
-    def nearest(mark: tuple[float, float]) -> tuple[int, int] | None:
-        best = min(
-            endpoints,
-            key=lambda point: (point[1] - mark[0]) ** 2 + (point[0] - mark[1]) ** 2,
-            default=None,
-        )
-        if best is None or ((best[1] - mark[0]) ** 2 + (best[0] - mark[1]) ** 2) ** 0.5 > radius:
-            return None
-        return best
-
-    entry = nearest(entry_mark)
-    exit_point = nearest(exit_mark)
-    if entry is None or exit_point is None or entry == exit_point or exit_point[1] <= entry[1]:
+    entry_mark_x = (CURSIVE_MARK_INSET_MM - 2.2) * pixels_per_mm_x
+    # Joins run on the baseline or, after «о», «в», at the x-height.
+    band_top = baseline_y - (CURSIVE_X_HEIGHT_MM + CURSIVE_ANCHOR_BAND_MM) * pixels_per_mm_y
+    band_bottom = baseline_y + CURSIVE_ANCHOR_BAND_MM * pixels_per_mm_y
+    endpoints = [
+        point for point in _skeleton_endpoints(clean, np, skeletonize) if band_top <= point[0] <= band_bottom
+    ]
+    # Entry: the leftmost stroke end that starts at the left baseline mark.
+    entry = min(
+        (point for point in endpoints if abs(point[1] - entry_mark_x) <= CURSIVE_ANCHOR_RADIUS_MM * pixels_per_mm_x),
+        key=lambda point: point[1],
+        default=None,
+    )
+    if entry is None:
+        return None, "CURSIVE_ANCHOR_MISSING"
+    # Exit: the rightmost stroke end — the tail towards the next letter.
+    exit_point = max(endpoints, key=lambda point: point[1])
+    if exit_point[1] - entry[1] < CURSIVE_MIN_SPAN_MM * pixels_per_mm_x:
         return None, "CURSIVE_ANCHOR_MISSING"
 
     def to_units(point: tuple[int, int]) -> dict[str, float]:
@@ -723,6 +732,21 @@ def _detect_template_version(document: Any, qr_detector: Any, cv2: Any, np: Any)
     return version_for_page_count(len(document)) or TEMPLATE_VERSION
 
 
+def _template_qr_problem(decoded: str, version: str, reference: str, page_number: int, total: int) -> str | None:
+    """Why a page QR does not match `HWSFF|version|reference|page|total`:
+    unreadable, the template of another handwriting, or a page out of place."""
+    if decoded == f"HWSFF|{version}|{reference}|{page_number}|{total}":
+        return None
+    parts = decoded.split("|")
+    if len(parts) != 5 or parts[0] != "HWSFF":
+        return "TEMPLATE_QR_UNREADABLE"
+    if parts[2] != reference:
+        return "TEMPLATE_REFERENCE_MISMATCH"
+    if parts[1] != version or parts[4] != str(total):
+        return "TEMPLATE_VERSION_MISMATCH"
+    return "TEMPLATE_PAGE_ORDER"
+
+
 def _control_text_problems(control_page: Any, version: str, page_number: int, cv2: Any, np: Any) -> list[dict[str, Any]]:
     pixels_per_mm_x = control_page.shape[1] / PAGE_WIDTH_MM
     pixels_per_mm_y = control_page.shape[0] / PAGE_HEIGHT_MM
@@ -767,9 +791,11 @@ def precheck_pdf(input_pdf: Path, reference: str, output_report: Path, check_emp
     else:
         for page_number in range(1, expected_pages + 1):
             gray = _render_gray(document, page_number, cv2, np)
-            expected_qr = f"HWSFF|{template_version}|{reference}|{page_number}|{expected_pages}"
-            if _decode_template_qr(gray, qr_detector, cv2) != expected_qr:
-                problems.append({"page": page_number, "character": None, "code": "TEMPLATE_REFERENCE_MISMATCH"})
+            qr_problem = _template_qr_problem(
+                _decode_template_qr(gray, qr_detector, cv2), template_version, reference, page_number, expected_pages
+            )
+            if qr_problem is not None:
+                problems.append({"page": page_number, "character": None, "code": qr_problem})
                 continue
             try:
                 aligned = _align_page(gray, cv2, np)
@@ -827,10 +853,11 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
 
     def aligned_page(page_number: int) -> Any | None:
         gray = _render_gray(document, page_number, cv2, np)
-        expected_qr = f"HWSFF|{template_version}|{reference}|{page_number}|{expected_pages}"
-        decoded = _decode_template_qr(gray, qr_detector, cv2)
-        if decoded != expected_qr:
-            problems.append({"page": page_number, "character": None, "code": "TEMPLATE_REFERENCE_MISMATCH"})
+        qr_problem = _template_qr_problem(
+            _decode_template_qr(gray, qr_detector, cv2), template_version, reference, page_number, expected_pages
+        )
+        if qr_problem is not None:
+            problems.append({"page": page_number, "character": None, "code": qr_problem})
             return None
         try:
             return _align_page(gray, cv2, np)
