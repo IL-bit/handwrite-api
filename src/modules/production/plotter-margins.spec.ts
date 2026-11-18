@@ -1,6 +1,8 @@
 import { effectiveMarginsMm } from '../compiler/layout/page-layout.engine.js';
 import type { MediaPlacement } from './production.types.js';
 import {
+  describeSheetMargins,
+  documentMarginsFromSnapshot,
   placePoint,
   plotterSheetMarginsMm,
   unplacePoint,
@@ -72,5 +74,34 @@ describe('effective layout margins', () => {
   it('keeps document margins when no plotter profile applies', () => {
     const document = { top: 20, right: 15, bottom: 20, left: 30 };
     expect(effectiveMarginsMm(document, undefined)).toBe(document);
+  });
+});
+
+describe('sheet margins shown to the operator', () => {
+  it('shows the overlapped margins and where the sheet sits', () => {
+    expect(
+      describeSheetMargins(
+        { top: 20, right: 10, bottom: 20, left: 30 },
+        placement,
+        workspace,
+        axes,
+      ),
+    ).toEqual([
+      'Поля листа, мм: ↑ 22 · ← 30 · → 10 · ↓ 20',
+      '  Word: ↑ 20 · ← 30 · станок: ↑ 22 · ← 15',
+      '  Лист на станке: X -15 / Y 22 (ноль станка ↔ угол листа)',
+    ]);
+  });
+
+  it('reads Word margins from a compilation snapshot', () => {
+    expect(
+      documentMarginsFromSnapshot({
+        paperSizes: [
+          { marginsMm: { top: 20, right: 10, bottom: 20, left: 30 } },
+        ],
+      }),
+    ).toEqual({ top: 20, right: 10, bottom: 20, left: 30 });
+    expect(documentMarginsFromSnapshot({ paperSizes: [] })).toBeNull();
+    expect(documentMarginsFromSnapshot(null)).toBeNull();
   });
 });

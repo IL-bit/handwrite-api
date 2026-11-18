@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -9,7 +10,13 @@ try:
     import pypdfium2 as pdfium
     from PIL import Image, ImageDraw
 
-    from template_spec import PAGE_HEIGHT_MM, PAGE_WIDTH_MM, pages
+    from template_spec import (
+        CURSIVE_MARK_INSET_MM,
+        PAGE_HEIGHT_MM,
+        PAGE_WIDTH_MM,
+        all_cursive_characters,
+        pages,
+    )
     from worker import ProcessingError, generate_template, precheck_pdf, process_pdf
 
     DEPENDENCIES_AVAILABLE = True
@@ -182,59 +189,83 @@ class WorkerIntegrationTest(unittest.TestCase):
             self.assertEqual("NEEDS_CORRECTION", result["status"])
             self.assertEqual("PAGE_COUNT_MISMATCH", result["problems"][0]["code"])
 
-    def test_synthetic_pen_strokes_produce_valid_sff_and_preview(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            template = root / "template.pdf"
-            submission = root / "submission.pdf"
-            generate_template("TESTREFERENCE", template)
-            document = pdfium.PdfDocument(str(template))
-            rendered: list[Image.Image] = []
-            for page_index in range(len(document)):
-                bitmap = document[page_index].render(scale=300 / 72)
-                image = bitmap.to_pil().convert("RGB")
-                if page_index > 0:
-                    draw = ImageDraw.Draw(image)
-                    scale_x = image.width / PAGE_WIDTH_MM
-                    scale_y = image.height / PAGE_HEIGHT_MM
-                    page_specifications = pages()
-                    if page_index <= len(page_specifications):
-                        page_cells = page_specifications[page_index - 1].cells
+    def _submission(self, root: Path, fill_cursive: bool) -> Path:
+        """Fills the generated template with synthetic pen strokes and scans it.
+
+        Print cells get a «V»; cursive cells get a joined letter drawn from
+        the left baseline mark to the right one, as the instructions ask.
+        """
+        template = root / "template.pdf"
+        submission = root / "submission.pdf"
+        generate_template("TESTREFERENCE", template)
+        document = pdfium.PdfDocument(str(template))
+        page_specifications = pages()
+        rendered: list[Image.Image] = []
+        for page_index in range(len(document)):
+            bitmap = document[page_index].render(scale=300 / 72)
+            image = bitmap.to_pil().convert("RGB")
+            if page_index > 0:
+                draw = ImageDraw.Draw(image)
+                scale_x = image.width / PAGE_WIDTH_MM
+                scale_y = image.height / PAGE_HEIGHT_MM
+                specification = (
+                    page_specifications[page_index - 1]
+                    if page_index <= len(page_specifications)
+                    else None
+                )
+                for cell in specification.cells if specification is not None else ():
+                    if specification.cursive:
+                        if not fill_cursive:
+                            continue
+                        baseline = cell.y_mm + cell.baseline_mm
+                        left = cell.x_mm + CURSIVE_MARK_INSET_MM
+                        right = cell.x_mm + cell.width_mm - CURSIVE_MARK_INSET_MM
+                        points = (
+                            (left * scale_x, baseline * scale_y),
+                            ((left + 12) * scale_x, (baseline - 9) * scale_y),
+                            ((left + 24) * scale_x, baseline * scale_y),
+                            ((left + 34) * scale_x, (baseline - 8) * scale_y),
+                            (right * scale_x, baseline * scale_y),
+                        )
                     else:
-                        page_cells = ()
-                    for cell in page_cells:
                         points = (
                             ((cell.x_mm + 7) * scale_x, (cell.y_mm + 12) * scale_y),
                             ((cell.x_mm + 16) * scale_x, (cell.y_mm + 27) * scale_y),
                             ((cell.x_mm + 27) * scale_x, (cell.y_mm + 12) * scale_y),
                         )
-                        draw.line(points, fill="black", width=5, joint="curve")
-                    if page_index == len(page_specifications) + 1:
-                        for index in range(2):
-                            top = 48 + index * 88
-                            draw.line(
-                                (
-                                    (24 * scale_x, (top + 28) * scale_y),
-                                    (180 * scale_x, (top + 42) * scale_y),
-                                ),
-                                fill="black",
-                                width=5,
-                            )
-                rendered.append(
-                    image.rotate(
-                        0.8,
-                        resample=Image.Resampling.BICUBIC,
-                        fillcolor="white",
-                    )
+                    draw.line(points, fill="black", width=5, joint="curve")
+                if page_index == len(page_specifications) + 1:
+                    for index in range(2):
+                        top = 48 + index * 88
+                        draw.line(
+                            (
+                                (24 * scale_x, (top + 28) * scale_y),
+                                (180 * scale_x, (top + 42) * scale_y),
+                            ),
+                            fill="black",
+                            width=5,
+                        )
+            rendered.append(
+                image.rotate(
+                    0.8,
+                    resample=Image.Resampling.BICUBIC,
+                    fillcolor="white",
                 )
-            document.close()
-            rendered[0].save(
-                submission,
-                "PDF",
-                save_all=True,
-                append_images=rendered[1:],
-                resolution=300,
             )
+        document.close()
+        rendered[0].save(
+            submission,
+            "PDF",
+            save_all=True,
+            append_images=rendered[1:],
+            resolution=300,
+        )
+        return submission
+
+    def test_synthetic_pen_strokes_produce_valid_sff_and_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            submission = self._submission(root, fill_cursive=True)
 
             result = process_pdf(
                 submission,
@@ -251,7 +282,45 @@ class WorkerIntegrationTest(unittest.TestCase):
             )
             self.assertTrue((root / "font.sff.json").is_file())
             self.assertTrue((root / "preview.png").is_file())
+            self.assertTrue(result["cursiveRequested"])
+            self.assertEqual(72, result["cursiveGlyphCount"])
+            asset = json.loads((root / "font.sff.json").read_text(encoding="utf-8"))
+            joined = {
+                glyph["unicodeSequence"]: variant
+                for glyph in asset["glyphs"]
+                for variant in glyph["variants"]
+                if "cursive" in variant
+            }
+            self.assertEqual(set(all_cursive_characters()), set(joined))
+            for variant in joined.values():
+                entry, exit_point = variant["cursive"]["entry"], variant["cursive"]["exit"]
+                self.assertLess(entry["x"], exit_point["x"])
+                # both anchors on the shared baseline (≈ 714 units)
+                self.assertAlmostEqual(entry["y"], 714, delta=80)
+                self.assertAlmostEqual(exit_point["y"], 714, delta=80)
+            # print forms stay the first variant
+            for glyph in asset["glyphs"]:
+                self.assertNotIn("cursive", glyph["variants"][0])
 
+    def test_blank_cursive_pages_mean_print_only(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            submission = self._submission(root, fill_cursive=False)
+
+            result = process_pdf(
+                submission,
+                "TESTREFERENCE",
+                root / "font.sff.json",
+                root / "preview.png",
+                root / "report.json",
+            )
+
+            self.assertEqual("WAITING_FOR_USER_APPROVAL", result["status"], result.get("problems", [])[:10])
+            self.assertFalse(result["cursiveRequested"])
+            asset = json.loads((root / "font.sff.json").read_text(encoding="utf-8"))
+            self.assertFalse(
+                any("cursive" in variant for glyph in asset["glyphs"] for variant in glyph["variants"])
+            )
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,12 +2,19 @@ import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { CompilationError } from '../compilation-errors.js';
 import type {
+  CursiveAnchors,
   HandwritingAsset,
   HandwritingGlyph,
   PageLayout,
+  Point,
   Polyline,
   StrokeGroup,
 } from '../compilation.types.js';
+import {
+  CONNECTOR_MIN_GAP_MM,
+  connectorPoints,
+  printVariants,
+} from './cursive.js';
 
 const MAX_ASSET_GLYPHS = 512;
 const MAX_VARIANTS_PER_GLYPH = 8;
@@ -90,7 +97,12 @@ export function parseHandwritingAsset(value: unknown): HandwritingAsset {
     sequences.add(glyph.unicodeSequence);
     for (const variant of glyph.variants) {
       if (
-        !exactKeys(variant, ['id', 'strokes']) ||
+        !exactKeys(
+          variant,
+          variant.cursive === undefined
+            ? ['id', 'strokes']
+            : ['id', 'strokes', 'cursive'],
+        ) ||
         typeof variant.id !== 'string' ||
         variant.id.length === 0 ||
         !Array.isArray(variant.strokes) ||
@@ -98,6 +110,7 @@ export function parseHandwritingAsset(value: unknown): HandwritingAsset {
       ) {
         throw new CompilationError('INVALID_HANDWRITING_ASSET');
       }
+      if (variant.cursive !== undefined) assertCursiveAnchors(variant.cursive);
       for (const stroke of variant.strokes) {
         if (
           !exactKeys(stroke, ['points', 'closed']) ||
@@ -133,11 +146,38 @@ export function parseHandwritingAsset(value: unknown): HandwritingAsset {
   return asset as HandwritingAsset;
 }
 
+function assertCursiveAnchors(anchors: unknown): void {
+  const point = (value: unknown) =>
+    typeof value === 'object' &&
+    value !== null &&
+    exactKeys(value, ['x', 'y']) &&
+    finite((value as { x: number }).x) &&
+    finite((value as { y: number }).y) &&
+    Math.abs((value as { x: number }).x) <= MAX_ABSOLUTE_COORDINATE &&
+    Math.abs((value as { y: number }).y) <= MAX_ABSOLUTE_COORDINATE;
+  if (
+    typeof anchors !== 'object' ||
+    anchors === null ||
+    !exactKeys(anchors, ['entry', 'exit']) ||
+    !point((anchors as CursiveAnchors).entry) ||
+    !point((anchors as CursiveAnchors).exit) ||
+    (anchors as CursiveAnchors).exit.x <= (anchors as CursiveAnchors).entry.x
+  ) {
+    throw new CompilationError('INVALID_HANDWRITING_ASSET');
+  }
+}
+
+/**
+ * Deterministic variant choice. Print text never takes the joined-writing
+ * («пропись») form; a print glyph that only has that form falls back to it.
+ */
 function variantFor(glyph: HandwritingGlyph, seed: string, sourceId: string) {
+  const candidates = printVariants(glyph);
+  const pool = candidates.length > 0 ? candidates : glyph.variants;
   const digest = createHash('sha256')
     .update(`${seed}:${sourceId}:${glyph.unicodeSequence}`)
     .digest();
-  return glyph.variants[digest.readUInt32BE(0) % glyph.variants.length];
+  return pool[digest.readUInt32BE(0) % pool.length];
 }
 
 @Injectable()
@@ -152,6 +192,8 @@ export class HandwritingEngine {
     );
     const groupMap = new Map<string, StrokeGroup>();
     for (const page of layout.pages) {
+      // Exit point (mm) of the previous joined-writing letter on the page.
+      let previousExit: Point | null = null;
       for (const placement of page.glyphs) {
         const glyph = glyphs.get(placement.character);
         if (glyph === undefined) {
@@ -160,10 +202,19 @@ export class HandwritingEngine {
             placement.sourceReference,
           );
         }
-        const variant = variantFor(glyph, seed, placement.id);
+        const variant =
+          placement.variantId === undefined
+            ? variantFor(glyph, seed, placement.id)
+            : glyph.variants.find(
+                (candidate) => candidate.id === placement.variantId,
+              );
         if (variant === undefined)
           throw new CompilationError('MISSING_GLYPH_VARIANT');
         const scale = placement.heightMm / asset.unitsPerEm;
+        const toSheet = (point: { x: number; y: number }): Point => ({
+          xMm: placement.xMm + point.x * scale,
+          yMm: placement.baselineYMm - placement.heightMm + point.y * scale,
+        });
         const key = `${page.pageNumber}:${placement.dependencyKey}:${placement.toolId}`;
         const group = groupMap.get(key) ?? {
           pageNumber: page.pageNumber,
@@ -171,11 +222,39 @@ export class HandwritingEngine {
           toolId: placement.toolId,
           strokes: [],
         };
+        if (placement.joinPrevious === true && previousExit !== null) {
+          const entry =
+            variant.cursive === undefined
+              ? null
+              : toSheet(variant.cursive.entry);
+          if (
+            entry !== null &&
+            Math.hypot(
+              entry.xMm - previousExit.xMm,
+              entry.yMm - previousExit.yMm,
+            ) > CONNECTOR_MIN_GAP_MM
+          ) {
+            const connector: Polyline = {
+              sourceId: `${placement.id}:connector`,
+              sourceReference: placement.sourceReference,
+              category: placement.category,
+              pageNumber: page.pageNumber,
+              dependencyKey: placement.dependencyKey,
+              toolId: placement.toolId,
+              points: connectorPoints(previousExit, entry),
+              reversible: true,
+              closed: false,
+            };
+            this.assertInsideBounds(connector, page.printableBounds);
+            group.strokes.push(connector);
+          }
+        }
+        previousExit =
+          placement.variantId !== undefined && variant.cursive !== undefined
+            ? toSheet(variant.cursive.exit)
+            : null;
         for (const [strokeIndex, stroke] of variant.strokes.entries()) {
-          const points = stroke.points.map((point) => ({
-            xMm: placement.xMm + point.x * scale,
-            yMm: placement.baselineYMm - placement.heightMm + point.y * scale,
-          }));
+          const points = stroke.points.map(toSheet);
           const polyline: Polyline = {
             sourceId: `${placement.id}:stroke:${strokeIndex + 1}`,
             sourceReference: placement.sourceReference,

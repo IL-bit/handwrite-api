@@ -183,3 +183,66 @@ export function plotterSheetMarginsMm(
 export function describeAxisConvention(axes: AxisDirections): string {
   return `Оси: X${axes.x === 1 ? '+' : '−'} / Y${axes.y === 1 ? '+' : '−'}, ноль — верхний левый угол листа`;
 }
+
+function formatMm(value: number): string {
+  return String(Math.round(value * 10) / 10).replace('.', ',');
+}
+
+/**
+ * Operator line with the margins the layout actually uses on the sheet
+ * (max of the document and the clamp strip on every side), plus where the
+ * sheet sits on the machine, so a wrong `originXmm` is visible before print:
+ * with `originXmm = 0` the clamp strip would be added to the Word margin.
+ */
+export function describeSheetMargins(
+  document: SheetMarginsMm | null,
+  placement: MediaPlacement | null,
+  workspace: RectangleMm | null,
+  axes: AxisDirections = POSITIVE_AXES,
+): string[] {
+  const plotter =
+    placement === null || workspace === null
+      ? null
+      : plotterSheetMarginsMm(placement, workspace, axes);
+  if (document === null && plotter === null) return [];
+  const side = (name: keyof SheetMarginsMm) =>
+    Math.max(document?.[name] ?? 0, plotter?.[name] ?? 0);
+  const lines = [
+    `Поля листа, мм: ↑ ${formatMm(side('top'))} · ← ${formatMm(side('left'))} · → ${formatMm(side('right'))} · ↓ ${formatMm(side('bottom'))}`,
+    `  Word: ${document === null ? '—' : `↑ ${formatMm(document.top)} · ← ${formatMm(document.left)}`} · станок: ${plotter === null ? '—' : `↑ ${formatMm(plotter.top)} · ← ${formatMm(plotter.left)}`}`,
+  ];
+  if (placement !== null) {
+    lines.push(
+      `  Лист на станке: X ${formatMm(placement.originXmm)} / Y ${formatMm(placement.originYmm)} (ноль станка ↔ угол листа)`,
+    );
+  }
+  return lines;
+}
+
+/** Word margins of the first section from a compilation input snapshot. */
+export function documentMarginsFromSnapshot(
+  snapshot: unknown,
+): SheetMarginsMm | null {
+  if (typeof snapshot !== 'object' || snapshot === null) return null;
+  const paperSizes = (snapshot as { paperSizes?: unknown }).paperSizes;
+  const first: unknown = Array.isArray(paperSizes) ? paperSizes[0] : null;
+  if (typeof first !== 'object' || first === null) return null;
+  const margins = (first as { marginsMm?: unknown }).marginsMm;
+  if (typeof margins !== 'object' || margins === null) return null;
+  const values = margins as Record<string, unknown>;
+  const sides = ['top', 'right', 'bottom', 'left'] as const;
+  if (
+    sides.some(
+      (name) =>
+        typeof values[name] !== 'number' || !Number.isFinite(values[name]),
+    )
+  ) {
+    return null;
+  }
+  return {
+    top: values.top as number,
+    right: values.right as number,
+    bottom: values.bottom as number,
+    left: values.left as number,
+  };
+}

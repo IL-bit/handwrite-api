@@ -77,6 +77,164 @@ function twipsToMm(value: unknown): number {
   return twips / 56.6929133858;
 }
 
+/** Signed twips → mm (indentation may be negative); null when absent/invalid. */
+function signedTwipsToMm(value: unknown): number | null {
+  if (value === undefined) return null;
+  const twips = Number(value);
+  return Number.isFinite(twips) ? twips / 56.6929133858 : null;
+}
+
+function childNodes(node: OrderedNode | null): OrderedNode[] {
+  return node === null
+    ? []
+    : Object.values(node).flatMap((value) =>
+        Array.isArray(value)
+          ? value
+              .map(record)
+              .filter((item): item is OrderedNode => item !== null)
+          : [],
+      );
+}
+
+/** Partial `w:ind`: only the sides the element actually declares. */
+interface PartialIndent {
+  left?: number;
+  firstLine?: number;
+}
+
+function indentFrom(propertyNodes: OrderedNode[]): PartialIndent {
+  const ind = firstChild(propertyNodes, 'w:ind');
+  if (ind === null) return {};
+  const values = attributes(ind);
+  const result: PartialIndent = {};
+  const left = signedTwipsToMm(values['w:left'] ?? values['w:start']);
+  if (left !== null) result.left = left;
+  const hanging = signedTwipsToMm(values['w:hanging']);
+  const firstLine = signedTwipsToMm(values['w:firstLine']);
+  // `hanging` wins over `firstLine` when both are present (ECMA-376 17.3.1.12).
+  if (hanging !== null) result.firstLine = -hanging;
+  else if (firstLine !== null) result.firstLine = firstLine;
+  return result;
+}
+
+/** Word size in points from `w:sz` (half-points); null when absent/invalid. */
+function fontSizeFrom(runPropertyNodes: OrderedNode[]): number | null {
+  const value = propertyValue(runPropertyNodes, 'w:sz');
+  if (value === undefined) return null;
+  const halfPoints = Number(value);
+  return Number.isFinite(halfPoints) && halfPoints > 0 ? halfPoints / 2 : null;
+}
+
+interface StyleRecord {
+  basedOn: string | null;
+  indent: PartialIndent;
+  fontSizePt: number | null;
+}
+
+/**
+ * Formatting inherited through `styles.xml` (as Word does):
+ * docDefaults → style chain (`w:basedOn`) → direct properties.
+ * Paragraph styles give indentation and text size; character styles
+ * (`w:rStyle`) give text size.
+ */
+class DocumentStyleSheet {
+  private readonly paragraphStyles = new Map<string, StyleRecord>();
+  private readonly characterStyles = new Map<string, StyleRecord>();
+  private defaultIndent: PartialIndent = {};
+  private defaultFontSizePt: number | null = null;
+  private defaultParagraphStyleId: string | null = null;
+
+  constructor(parsed: unknown) {
+    if (parsed === null) return;
+    const paragraphDefaults = findAll(parsed, 'w:pPrDefault')[0];
+    if (paragraphDefaults !== undefined) {
+      const pPr = firstChild(childNodes(paragraphDefaults), 'w:pPr');
+      this.defaultIndent = indentFrom(childNodes(pPr));
+    }
+    const runDefaults = findAll(parsed, 'w:rPrDefault')[0];
+    if (runDefaults !== undefined) {
+      const rPr = firstChild(childNodes(runDefaults), 'w:rPr');
+      this.defaultFontSizePt = fontSizeFrom(childNodes(rPr));
+    }
+    for (const style of findAll(parsed, 'w:style')) {
+      const values = attributes(style);
+      const type = values['w:type'];
+      const id = values['w:styleId'];
+      if (typeof id !== 'string') continue;
+      const nodes = childNodes(style);
+      const basedOn = propertyValue(nodes, 'w:basedOn');
+      const record: StyleRecord = {
+        basedOn: typeof basedOn === 'string' ? basedOn : null,
+        indent: indentFrom(childNodes(firstChild(nodes, 'w:pPr'))),
+        fontSizePt: fontSizeFrom(childNodes(firstChild(nodes, 'w:rPr'))),
+      };
+      if (type === 'paragraph') {
+        this.paragraphStyles.set(id, record);
+        if (values['w:default'] === '1' || values['w:default'] === 'true') {
+          this.defaultParagraphStyleId = id;
+        }
+      } else if (type === 'character') {
+        this.characterStyles.set(id, record);
+      }
+    }
+  }
+
+  /** Style chain from the root ancestor down to `styleId`. */
+  private chain(
+    styles: Map<string, StyleRecord>,
+    styleId: string | null,
+  ): StyleRecord[] {
+    const chain: StyleRecord[] = [];
+    const seen = new Set<string>();
+    let current = styleId;
+    while (current !== null && !seen.has(current)) {
+      seen.add(current);
+      const style = styles.get(current);
+      if (style === undefined) break;
+      chain.push(style);
+      current = style.basedOn;
+    }
+    return chain.reverse();
+  }
+
+  private paragraphChain(styleId: string | null): StyleRecord[] {
+    return this.chain(
+      this.paragraphStyles,
+      styleId ?? this.defaultParagraphStyleId,
+    );
+  }
+
+  resolveIndent(styleId: string | null, direct: PartialIndent): PartialIndent {
+    return [
+      this.defaultIndent,
+      ...this.paragraphChain(styleId).map((style) => style.indent),
+      direct,
+    ].reduce<PartialIndent>((result, layer) => ({ ...result, ...layer }), {});
+  }
+
+  /**
+   * Text size of a run: direct `w:sz` → character style chain →
+   * paragraph style chain → docDefaults. Null when nothing declares it.
+   */
+  resolveFontSizePt(
+    paragraphStyleId: string | null,
+    characterStyleId: string | null,
+    direct: number | null,
+  ): number | null {
+    if (direct !== null) return direct;
+    // Nearest declaration wins: character style before paragraph style,
+    // the style itself before the styles it is based on.
+    const nearestFirst = [
+      ...this.chain(this.characterStyles, characterStyleId).reverse(),
+      ...this.paragraphChain(paragraphStyleId).reverse(),
+    ];
+    for (const style of nearestFirst) {
+      if (style.fontSizePt !== null) return style.fontSizePt;
+    }
+    return this.defaultFontSizePt;
+  }
+}
+
 function normalizedText(value: string, sourceReference: string): string {
   const normalized = value
     .normalize('NFC')
@@ -237,6 +395,12 @@ export class DocumentNormalizer {
       throw new CompilationError('UNSUPPORTED_MULTIPLE_SECTIONS');
     }
     const paper = parsePaper(sectionProperties.at(-1) ?? null);
+    const stylesXml = docx.parts.get('word/styles.xml');
+    const styleSheet = new DocumentStyleSheet(
+      stylesXml === undefined
+        ? null
+        : (this.parser.parse(stylesXml.toString('utf8')) as unknown),
+    );
     const blocks: NormalizedBlock[] = [];
     const warnings: CompilationWarning[] = [];
     let paragraphNumber = 0;
@@ -244,7 +408,13 @@ export class DocumentNormalizer {
     for (const child of bodyChildren) {
       if ('w:p' in child) {
         paragraphNumber += 1;
-        this.appendParagraph(child, paragraphNumber, blocks, warnings);
+        this.appendParagraph(
+          child,
+          paragraphNumber,
+          blocks,
+          warnings,
+          styleSheet,
+        );
       } else if (
         !('w:sectPr' in child) &&
         !(
@@ -276,6 +446,7 @@ export class DocumentNormalizer {
     paragraphNumber: number,
     blocks: NormalizedBlock[],
     warnings: CompilationWarning[],
+    styleSheet: DocumentStyleSheet,
   ): void {
     const sourceReference = `paragraph:${paragraphNumber}`;
     const paragraphChildren = Object.values(paragraph).flatMap((value) =>
@@ -297,6 +468,23 @@ export class DocumentNormalizer {
     const styleValue = propertyValue(propertyNodes, 'w:pStyle');
     const style = typeof styleValue === 'string' ? styleValue : '';
     const heading = /^(heading|title)/iu.test(style);
+    const resolvedIndent = styleSheet.resolveIndent(
+      style.length > 0 ? style : null,
+      indentFrom(propertyNodes),
+    );
+    const round = (value: number) => Math.round(value * 1000) / 1000;
+    const indentMm = {
+      leftMm: round(resolvedIndent.left ?? 0),
+      firstLineMm: round(resolvedIndent.firstLine ?? 0),
+    };
+    const hasIndent = indentMm.leftMm !== 0 || indentMm.firstLineMm !== 0;
+    const paragraphStyleId = style.length > 0 ? style : null;
+    // The paragraph mark's own size sets the height of an empty paragraph.
+    const paragraphMarkSize = styleSheet.resolveFontSizePt(
+      paragraphStyleId,
+      null,
+      fontSizeFrom(childNodes(firstChild(propertyNodes, 'w:rPr'))),
+    );
     const alignmentValue = propertyValue(propertyNodes, 'w:jc');
     if (
       typeof alignmentValue === 'string' &&
@@ -329,6 +517,10 @@ export class DocumentNormalizer {
         kind: heading ? 'heading' : 'paragraph',
         runs: currentRuns,
         sourceReference,
+        ...(hasIndent ? { indentMm } : {}),
+        ...(paragraphMarkSize === null
+          ? {}
+          : { fontSizePt: paragraphMarkSize }),
       });
       currentRuns = [];
     };
@@ -358,6 +550,13 @@ export class DocumentNormalizer {
       const italic = hasProperty(runPropertyNodes, 'w:i');
       const underline = hasProperty(runPropertyNodes, 'w:u');
       const colorValue = propertyValue(runPropertyNodes, 'w:color');
+      const runStyle = propertyValue(runPropertyNodes, 'w:rStyle');
+      const fontSizePt = styleSheet.resolveFontSizePt(
+        paragraphStyleId,
+        typeof runStyle === 'string' ? runStyle : null,
+        fontSizeFrom(runPropertyNodes),
+      );
+      const runSize = fontSizePt === null ? {} : { fontSizePt };
       const color =
         typeof colorValue === 'string' ? colorValue.toUpperCase() : null;
       if (bold || italic || underline || color !== null) {
@@ -384,6 +583,7 @@ export class DocumentNormalizer {
                 underline,
                 color,
                 sourceReference: runReference,
+                ...runSize,
               });
               text = '';
             }
@@ -406,6 +606,7 @@ export class DocumentNormalizer {
           underline,
           color,
           sourceReference: runReference,
+          ...runSize,
         });
       }
     }

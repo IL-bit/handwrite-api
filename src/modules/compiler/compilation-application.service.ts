@@ -37,6 +37,7 @@ import type {
 import { parsePlotterProfileConfiguration } from '../production/plotter-profile.validation.js';
 import type { PlotterProfileConfiguration } from '../production/production.types.js';
 import { plotterSheetMarginsMm } from '../production/workspace-placement.js';
+import { assetSupportsCursive } from './handwriting/cursive.js';
 import { HandwritingFontProvider } from '../handwriting/handwriting-font.provider.js';
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -319,6 +320,12 @@ export class CompilationApplicationService {
             transaction,
             order.selectedMediaType?.code ?? order.mediaType ?? null,
           );
+          if (
+            order.writingStyle === 'CURSIVE' &&
+            !assetSupportsCursive(handwritingFont.asset)
+          ) {
+            throw new ConflictException('CURSIVE_NOT_AVAILABLE');
+          }
           const compilationId = randomUUID();
           const createdAt = new Date();
           const input: CompilationInput = {
@@ -352,6 +359,9 @@ export class CompilationApplicationService {
               checksum: configurationRecord.checksum,
             },
             ...(plotterMarginsMm === null ? {} : { plotterMarginsMm }),
+            ...(order.writingStyle === 'CURSIVE'
+              ? { writingStyle: 'CURSIVE' as const }
+              : {}),
             createdAt: createdAt.toISOString(),
           };
           const compilation = await transaction.compilation.create({

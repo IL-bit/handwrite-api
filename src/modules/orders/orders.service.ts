@@ -15,7 +15,10 @@ import {
   OrderStatus,
   ProductionHoldReason,
   PricingConfigurationStatus,
+  WritingStyle,
 } from '../../generated/prisma/enums.js';
+import { parseHandwritingAsset } from '../compiler/handwriting/handwriting-engine.js';
+import { assetSupportsCursive } from '../compiler/handwriting/cursive.js';
 import { validatePricingRules } from '../pricing/pricing-rules.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { SYSTEM_HANDWRITING_CODES } from '../catalog/system-handwriting.js';
@@ -419,6 +422,8 @@ export class OrdersService {
           HandwritingPreparationStatus.COMPLETED;
       await this.updateSelection(transaction, order, {
         handwritingProfileId: handwriting.id,
+        // «пропись» depends on the handwriting: a new one starts as print
+        writingStyle: WritingStyle.PRINT,
         productionHoldReason: pending
           ? ProductionHoldReason.HANDWRITING_NOT_READY
           : null,
@@ -432,6 +437,84 @@ export class OrdersService {
           actorUserId: user.id,
           idempotencyKey,
           metadata: { handwritingProfileId: handwriting.id, pending },
+        },
+      });
+      return transaction.order.findUniqueOrThrow({ where: { id: orderId } });
+    });
+  }
+
+  /**
+   * True when «пропись» can be offered: the client's own ready handwriting
+   * whose active asset has the joined form of every Russian/Kyrgyz letter.
+   * System handwriting never supports it.
+   */
+  async supportsCursive(
+    user: User,
+    handwritingProfileId: string,
+    database: Prisma.TransactionClient | PrismaService = this.prisma,
+  ): Promise<boolean> {
+    const asset = await database.handwritingAsset.findFirst({
+      where: {
+        profileId: handwritingProfileId,
+        status: HandwritingAssetStatus.ACTIVE,
+        profile: {
+          type: HandwritingProfileType.CUSTOM,
+          ownerId: user.id,
+          status: HandwritingProfileStatus.ACTIVE,
+        },
+      },
+      orderBy: { version: 'desc' },
+      select: { data: true },
+    });
+    if (asset === null) return false;
+    try {
+      return assetSupportsCursive(parseHandwritingAsset(asset.data));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Print or «пропись». The price comes from the tariffs only, so the choice
+   * does not touch pricing.
+   */
+  async selectWritingStyle(
+    user: User,
+    orderId: string,
+    writingStyle: WritingStyle,
+    idempotencyKey: string,
+  ): Promise<Order> {
+    return this.prisma.$transaction(async (transaction) => {
+      const order = await transaction.order.findUnique({
+        where: { id: orderId },
+      });
+      this.assertOwned(order, user.id);
+      assertOrderMutable(order.status);
+      if (order.writingStyle === writingStyle) return order;
+      if (
+        writingStyle === WritingStyle.CURSIVE &&
+        (order.handwritingProfileId === null ||
+          !(await this.supportsCursive(
+            user,
+            order.handwritingProfileId,
+            transaction,
+          )))
+      ) {
+        throw new ConflictException('CURSIVE_NOT_AVAILABLE');
+      }
+      const updated = await transaction.order.updateMany({
+        where: { id: order.id, version: order.version },
+        data: { writingStyle, version: { increment: 1 } },
+      });
+      if (updated.count !== 1) throw new ConflictException('Order was changed');
+      await transaction.orderEvent.create({
+        data: {
+          orderId,
+          type: 'ORDER_WRITING_STYLE_SELECTED',
+          actorKind: OrderActorKind.USER,
+          actorUserId: user.id,
+          idempotencyKey,
+          metadata: { writingStyle },
         },
       });
       return transaction.order.findUniqueOrThrow({ where: { id: orderId } });
