@@ -14,7 +14,11 @@ try:
         CURSIVE_MARK_INSET_MM,
         PAGE_HEIGHT_MM,
         PAGE_WIDTH_MM,
+        CURSIVE_TEMPLATE_VERSION,
+        TEMPLATE_VERSION,
         all_cursive_characters,
+        control_page_number,
+        control_tops_mm,
         pages,
     )
     from worker import ProcessingError, generate_template, precheck_pdf, process_pdf
@@ -22,6 +26,8 @@ try:
     DEPENDENCIES_AVAILABLE = True
 except ImportError:
     DEPENDENCIES_AVAILABLE = False
+    TEMPLATE_VERSION = ""
+    CURSIVE_TEMPLATE_VERSION = ""
 
 
 @unittest.skipUnless(DEPENDENCIES_AVAILABLE, "handwriting engine dependencies are not installed")
@@ -189,7 +195,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             self.assertEqual("NEEDS_CORRECTION", result["status"])
             self.assertEqual("PAGE_COUNT_MISMATCH", result["problems"][0]["code"])
 
-    def _submission(self, root: Path, fill_cursive: bool) -> Path:
+    def _submission(self, root: Path, fill_cursive: bool, version: str = TEMPLATE_VERSION) -> Path:
         """Fills the generated template with synthetic pen strokes and scans it.
 
         Print cells get a «V»; cursive cells get a joined letter drawn from
@@ -197,17 +203,27 @@ class WorkerIntegrationTest(unittest.TestCase):
         """
         template = root / "template.pdf"
         submission = root / "submission.pdf"
-        generate_template("TESTREFERENCE", template)
+        generate_template("TESTREFERENCE", template, version)
         document = pdfium.PdfDocument(str(template))
-        page_specifications = pages()
+        page_specifications = pages(version)
         rendered: list[Image.Image] = []
         for page_index in range(len(document)):
             bitmap = document[page_index].render(scale=300 / 72)
             image = bitmap.to_pil().convert("RGB")
+            draw = ImageDraw.Draw(image)
+            scale_x = image.width / PAGE_WIDTH_MM
+            scale_y = image.height / PAGE_HEIGHT_MM
+            if page_index + 1 == control_page_number(version):
+                for top in control_tops_mm(version):
+                    draw.line(
+                        (
+                            (24 * scale_x, (top + 28) * scale_y),
+                            (180 * scale_x, (top + 42) * scale_y),
+                        ),
+                        fill="black",
+                        width=5,
+                    )
             if page_index > 0:
-                draw = ImageDraw.Draw(image)
-                scale_x = image.width / PAGE_WIDTH_MM
-                scale_y = image.height / PAGE_HEIGHT_MM
                 specification = (
                     page_specifications[page_index - 1]
                     if page_index <= len(page_specifications)
@@ -234,17 +250,6 @@ class WorkerIntegrationTest(unittest.TestCase):
                             ((cell.x_mm + 27) * scale_x, (cell.y_mm + 12) * scale_y),
                         )
                     draw.line(points, fill="black", width=5, joint="curve")
-                if page_index == len(page_specifications) + 1:
-                    for index in range(2):
-                        top = 48 + index * 88
-                        draw.line(
-                            (
-                                (24 * scale_x, (top + 28) * scale_y),
-                                (180 * scale_x, (top + 42) * scale_y),
-                            ),
-                            fill="black",
-                            width=5,
-                        )
             rendered.append(
                 image.rotate(
                     0.8,
@@ -284,6 +289,8 @@ class WorkerIntegrationTest(unittest.TestCase):
             self.assertTrue((root / "preview.png").is_file())
             self.assertTrue(result["cursiveRequested"])
             self.assertEqual(72, result["cursiveGlyphCount"])
+            self.assertEqual(176, result["glyphCount"])
+            self.assertEqual("HW-SFF-5.0", result["templateVersion"])
             asset = json.loads((root / "font.sff.json").read_text(encoding="utf-8"))
             joined = {
                 glyph["unicodeSequence"]: variant
@@ -321,6 +328,25 @@ class WorkerIntegrationTest(unittest.TestCase):
             self.assertFalse(
                 any("cursive" in variant for glyph in asset["glyphs"] for variant in glyph["variants"])
             )
+
+    def test_template_sent_before_5_0_is_still_processed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            submission = self._submission(root, fill_cursive=False, version=CURSIVE_TEMPLATE_VERSION)
+
+            result = process_pdf(
+                submission,
+                "TESTREFERENCE",
+                root / "font.sff.json",
+                root / "preview.png",
+                root / "report.json",
+            )
+
+            self.assertEqual("WAITING_FOR_USER_APPROVAL", result["status"], result.get("problems", [])[:10])
+            self.assertEqual(CURSIVE_TEMPLATE_VERSION, result["templateVersion"])
+            self.assertEqual(169, result["glyphCount"])
+            self.assertEqual([], result["missingGlyphs"])
+
 
 if __name__ == "__main__":
     unittest.main()

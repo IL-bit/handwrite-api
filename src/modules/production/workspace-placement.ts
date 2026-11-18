@@ -1,4 +1,5 @@
 import type { Point } from '../compiler/compilation.types.js';
+import type { MediaFormat } from '../document-processing/paper-size.js';
 import type {
   MediaPlacement,
   PlotterProfileConfiguration,
@@ -219,11 +220,50 @@ export function describeSheetMargins(
   return lines;
 }
 
-/** Word margins of the first section from a compilation input snapshot. */
+/**
+ * Placement of the order media in a plotter profile. A placement may name the
+ * media code (`NOTEBOOK_48`) or its format (`A4` / `A5`): the exact code wins,
+ * so one `A5` placement serves A5 sheets and every notebook unless a
+ * notebook needs its own.
+ */
+export function findMediaPlacement<
+  T extends { mediaTypeCode: string; isVerified: boolean },
+>(
+  placements: readonly T[],
+  mediaCode: string | null | undefined,
+  mediaFormat: MediaFormat | null,
+  verifiedOnly = false,
+): T | undefined {
+  const usable = verifiedOnly
+    ? placements.filter((placement) => placement.isVerified)
+    : placements;
+  return (
+    (mediaCode === null || mediaCode === undefined
+      ? undefined
+      : usable.find((placement) => placement.mediaTypeCode === mediaCode)) ??
+    (mediaFormat === null
+      ? undefined
+      : usable.find((placement) => placement.mediaTypeCode === mediaFormat))
+  );
+}
+
+/**
+ * Word margins the layout used, from a compilation input snapshot: the first
+ * section's margins, or zeros when the media ignores them (A5 / notebooks).
+ */
 export function documentMarginsFromSnapshot(
   snapshot: unknown,
 ): SheetMarginsMm | null {
   if (typeof snapshot !== 'object' || snapshot === null) return null;
+  const geometry = (snapshot as { pageGeometry?: unknown }).pageGeometry;
+  if (
+    typeof geometry === 'object' &&
+    geometry !== null &&
+    (geometry as { ignoreDocumentMargins?: unknown }).ignoreDocumentMargins ===
+      true
+  ) {
+    return { top: 0, right: 0, bottom: 0, left: 0 };
+  }
   const paperSizes = (snapshot as { paperSizes?: unknown }).paperSizes;
   const first: unknown = Array.isArray(paperSizes) ? paperSizes[0] : null;
   if (typeof first !== 'object' || first === null) return null;

@@ -12,7 +12,8 @@ import {
   type StoragePort,
 } from '../modules/storage/storage.port.js';
 
-export const REQUIRED_MIGRATION = '20261118100000_order_writing_style';
+export const REQUIRED_MIGRATION =
+  '20261119090000_document_analysis_a5_page_count';
 
 interface ReadinessResponse {
   status: 'ok' | 'error';

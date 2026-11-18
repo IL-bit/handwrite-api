@@ -22,7 +22,7 @@ export const SYSTEM_HANDWRITING_RELEASES: readonly SystemHandwritingRelease[] =
     {
       code: 'INTER',
       name: 'Inter',
-      release: '4.1-sff.1',
+      release: '4.1-sff.2',
       filename: 'inter.sff.json',
       sourceSha256:
         '40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82',
@@ -30,7 +30,7 @@ export const SYSTEM_HANDWRITING_RELEASES: readonly SystemHandwritingRelease[] =
     {
       code: 'MONTSERRAT',
       name: 'Montserrat',
-      release: '7.222-sff.1',
+      release: '7.222-sff.2',
       filename: 'montserrat.sff.json',
       sourceSha256:
         '6eabd0fb8e3066b6155bac338ef5a6c35b9963ab3f39be7c67edc4a99d870699',

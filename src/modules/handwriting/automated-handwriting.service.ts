@@ -32,7 +32,7 @@ import type { EnvironmentVariables } from '../../config/app.config.js';
 import { STORAGE_PORT, type StoragePort } from '../storage/storage.port.js';
 import { sha256, stableJson } from '../compiler/compiler-configuration.js';
 import { parseHandwritingAsset } from '../compiler/handwriting/handwriting-engine.js';
-import { SUPPORTED_HANDWRITING_CHARACTERS } from '../compiler/handwriting/prototype-handwriting.asset.js';
+import { requiredHandwritingCharacters } from '../compiler/handwriting/prototype-handwriting.asset.js';
 import {
   CustomHandwritingService,
   type IncomingHandwritingSamples,
@@ -50,7 +50,7 @@ import {
   HANDWRITING_UPLOAD_STATUSES,
 } from './handwriting-preparation-state.js';
 
-const TEMPLATE_VERSION = 'HW-SFF-4.0';
+const TEMPLATE_VERSION = 'HW-SFF-5.0';
 const MAX_PDF_PAGES = 20;
 const MAX_ASSET_SIZE = 2_000_000;
 const PDF_MIME_TYPES = new Set(['application/pdf', 'application/octet-stream']);
@@ -72,6 +72,13 @@ export interface AcceptedHandwritingSamples {
 }
 
 type ProcessingJob = HandwritingPreparation & { profile: HandwritingProfile };
+
+/** `templateVersion` of the worker quality report stored in `preview`. */
+function reportTemplateVersion(preview: unknown): string | null {
+  if (typeof preview !== 'object' || preview === null) return null;
+  const version = (preview as { templateVersion?: unknown }).templateVersion;
+  return typeof version === 'string' ? version : null;
+}
 
 @Injectable()
 export class AutomatedHandwritingService
@@ -518,7 +525,14 @@ export class AutomatedHandwritingService
     }
     const present = new Set(asset.glyphs.map((glyph) => glyph.unicodeSequence));
     if (
-      [...SUPPORTED_HANDWRITING_CHARACTERS].some((item) => !present.has(item))
+      // The worker report (kept in `preview`) names the version it read from
+      // the filled pages: a template downloaded before HW-SFF-5.0 has no
+      // cells for the code symbols.
+      [
+        ...requiredHandwritingCharacters(
+          reportTemplateVersion(preparation.preview),
+        ),
+      ].some((item) => !present.has(item))
     ) {
       throw new ConflictException('Handwriting candidate is incomplete');
     }

@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from template_spec import (
+    CONTROL_BOX_HEIGHT_MM,
+    CONTROL_BOX_TOP_OFFSET_MM,
     CONTROL_SENTENCES,
     CURSIVE_MARK_INSET_MM,
     MARKER_MARGIN_MM,
@@ -23,9 +25,13 @@ from template_spec import (
     PAGE_HEIGHT_MM,
     PAGE_WIDTH_MM,
     TEMPLATE_VERSION,
+    TEMPLATE_VERSIONS,
     all_characters,
     all_cursive_characters,
+    control_page_number,
+    control_tops_mm,
     pages,
+    template_page_count,
     version_for_page_count,
 )
 
@@ -80,7 +86,8 @@ def _font_path() -> Path:
     )
 
 
-def generate_template(reference: str, output: Path) -> dict[str, Any]:
+def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERSION) -> dict[str, Any]:
+    """Clients always get TEMPLATE_VERSION; older grids are kept for tests."""
     _, _, _, _, reportlab, _ = _dependencies()
     Color, black, pdfmetrics, TTFont, canvas = reportlab
     from reportlab.graphics import renderPDF
@@ -92,10 +99,11 @@ def generate_template(reference: str, output: Path) -> dict[str, Any]:
     mm = 72.0 / 25.4
     output.parent.mkdir(parents=True, exist_ok=True)
     document = canvas.Canvas(str(output), pagesize=(PAGE_WIDTH_MM * mm, PAGE_HEIGHT_MM * mm), pageCompression=1)
-    document.setTitle(f"HandWrite {TEMPLATE_VERSION} {reference}")
+    document.setTitle(f"HandWrite {version} {reference}")
     document.setAuthor("HANDWRITE_KGZ")
-    template_pages = pages()
-    total_pages = len(template_pages) + 2
+    template_pages = pages(version)
+    total_pages = template_page_count(version)
+    control_on_first_page = control_page_number(version) == 1
 
     def marker(x_mm: float, y_mm: float) -> None:
         document.setFillColor(black)
@@ -106,7 +114,7 @@ def generate_template(reference: str, output: Path) -> dict[str, Any]:
         document.setFont(font_name, 12)
         document.drawString(18 * mm, (PAGE_HEIGHT_MM - 15) * mm, title)
         document.setFont(font_name, 7)
-        document.drawString(18 * mm, (PAGE_HEIGHT_MM - 21) * mm, f"{TEMPLATE_VERSION} · {reference} · страница {page_number}/{total_pages}")
+        document.drawString(18 * mm, (PAGE_HEIGHT_MM - 21) * mm, f"{version} · {reference} · страница {page_number}/{total_pages}")
         for x, y in (
             (MARKER_MARGIN_MM, MARKER_MARGIN_MM),
             (PAGE_WIDTH_MM - MARKER_MARGIN_MM - MARKER_SIZE_MM, MARKER_MARGIN_MM),
@@ -114,13 +122,33 @@ def generate_template(reference: str, output: Path) -> dict[str, Any]:
             (PAGE_WIDTH_MM - MARKER_MARGIN_MM - MARKER_SIZE_MM, PAGE_HEIGHT_MM - MARKER_MARGIN_MM - MARKER_SIZE_MM),
         ):
             marker(x, y)
-        payload = f"HWSFF|{TEMPLATE_VERSION}|{reference}|{page_number}|{total_pages}"
+        payload = f"HWSFF|{version}|{reference}|{page_number}|{total_pages}"
         qr = QrCodeWidget(payload)
         x1, y1, x2, y2 = qr.getBounds()
         size = 16 * mm
         drawing = Drawing(size, size, transform=[size / (x2 - x1), 0, 0, size / (y2 - y1), 0, 0])
         drawing.add(qr)
         renderPDF.draw(drawing, document, (PAGE_WIDTH_MM - 34) * mm, (PAGE_HEIGHT_MM - 35) * mm)
+
+    light = Color(0.72, 0.72, 0.72)
+
+    def control_boxes(tops: tuple[float, ...]) -> None:
+        for sentence, top in zip(CONTROL_SENTENCES, tops):
+            box_top = top + CONTROL_BOX_TOP_OFFSET_MM
+            document.setFillColor(black)
+            document.setFont(font_name, 10)
+            document.drawString(18 * mm, (PAGE_HEIGHT_MM - top) * mm, sentence)
+            document.setStrokeColor(light)
+            document.rect(
+                18 * mm,
+                (PAGE_HEIGHT_MM - box_top - CONTROL_BOX_HEIGHT_MM) * mm,
+                174 * mm,
+                CONTROL_BOX_HEIGHT_MM * mm,
+                fill=0,
+                stroke=1,
+            )
+            for offset in (30, 42):
+                document.line(22 * mm, (PAGE_HEIGHT_MM - top - offset) * mm, 188 * mm, (PAGE_HEIGHT_MM - top - offset) * mm)
 
     header(1, "Шаблон индивидуального почерка")
     document.setFont(font_name, 10)
@@ -136,13 +164,16 @@ def generate_template(reference: str, output: Path) -> dict[str, Any]:
         "   начиная от левой точки на линии и заканчивая у правой.",
         "   Если их не заполнить, почерк будет писать только печатными буквами.",
     )
+    if control_on_first_page:
+        instructions += ("9. Ниже на этой странице перепишите два контрольных предложения.",)
     y = PAGE_HEIGHT_MM - 45
     for line in instructions:
         document.drawString(18 * mm, y * mm, line)
-        y -= 10
+        y -= 5.5
+    if control_on_first_page:
+        control_boxes(control_tops_mm(version))
     document.showPage()
 
-    light = Color(0.72, 0.72, 0.72)
     for page_index, specification in enumerate(template_pages, start=2):
         header(page_index, specification.title)
         document.setFont(font_name, 7)
@@ -178,22 +209,14 @@ def generate_template(reference: str, output: Path) -> dict[str, Any]:
                     document.circle(x + mark_x * mm, baseline, 0.6 * mm, fill=1, stroke=0)
         document.showPage()
 
-    header(total_pages, "Контрольные предложения")
-    document.setFont(font_name, 8)
-    document.drawString(14 * mm, (PAGE_HEIGHT_MM - 28) * mm, "Перепишите каждое предложение своей обычной ручкой в поле под образцом.")
-    light = Color(0.72, 0.72, 0.72)
-    for index, sentence in enumerate(CONTROL_SENTENCES):
-        top = 48 + index * 88
-        document.setFillColor(black)
-        document.setFont(font_name, 10)
-        document.drawString(18 * mm, (PAGE_HEIGHT_MM - top) * mm, sentence)
-        document.setStrokeColor(light)
-        document.rect(18 * mm, (PAGE_HEIGHT_MM - top - 62) * mm, 174 * mm, 48 * mm, fill=0, stroke=1)
-        for offset in (30, 42):
-            document.line(22 * mm, (PAGE_HEIGHT_MM - top - offset) * mm, 188 * mm, (PAGE_HEIGHT_MM - top - offset) * mm)
-    document.showPage()
+    if not control_on_first_page:
+        header(total_pages, "Контрольные предложения")
+        document.setFont(font_name, 8)
+        document.drawString(14 * mm, (PAGE_HEIGHT_MM - 28) * mm, "Перепишите каждое предложение своей обычной ручкой в поле под образцом.")
+        control_boxes(control_tops_mm(version))
+        document.showPage()
     document.save()
-    return {"status": "OK", "templateVersion": TEMPLATE_VERSION, "reference": reference, "pageCount": total_pages}
+    return {"status": "OK", "templateVersion": version, "reference": reference, "pageCount": total_pages}
 
 
 def _order_points(points: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -385,8 +408,11 @@ LABEL_RIGHT_MM = 24.0
 # Characters that are small by nature: they get lenient size/ink thresholds
 # and a dot fallback instead of being rejected as empty or too small.
 SMALL_MARK_CHARACTERS = frozenset(
-    {".", ",", ":", ";", "'", '"', "-", "—", "−", "×", "÷", "_", "=", "+", "*", "«", "»", "°"}
+    {".", ",", ":", ";", "'", '"', "-", "—", "−", "×", "÷", "_", "=", "+", "*", "«", "»", "°", "~", "^", "`"}
 )
+# Tall thin strokes: a hand-drawn «|» or «l» is narrower than the width
+# threshold of a letter (6% of the cell ≈ 1.8 mm), so only height is checked.
+NARROW_CHARACTERS = frozenset({"|", "!", "1", "l", "I", "i", "j", "'", ":", ";"})
 
 
 def _cell_crop(aligned: Any, cell: Any, top_inset: float = STANDARD_TOP_INSET_MM) -> Any | None:
@@ -487,7 +513,7 @@ def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any)
     if small:
         if max(width_ratio, height_ratio) < 0.012:
             return None, "GLYPH_TOO_SMALL"
-    elif width_ratio < 0.06 or height_ratio < 0.08:
+    elif height_ratio < 0.08 or (width_ratio < 0.06 and cell.character not in NARROW_CHARACTERS):
         return None, "GLYPH_TOO_SMALL"
     if width_ratio > 0.98 or height_ratio > 1.2 or xs.min() == 0 or ys.min() == 0:
         return None, "GLYPH_TOUCHES_BORDER"
@@ -679,6 +705,41 @@ def _cursive_variant(glyph: dict[str, Any] | None) -> dict[str, Any] | None:
 PRECHECK_EMPTY_CELL_LIMIT = 0.10
 
 
+def _render_gray(document: Any, page_number: int, cv2: Any, np: Any) -> Any:
+    bitmap = document[page_number - 1].render(scale=RENDER_DPI / 72.0, grayscale=True)
+    gray = np.asarray(bitmap.to_numpy())
+    if gray.ndim == 3:
+        gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+    return gray
+
+
+def _detect_template_version(document: Any, qr_detector: Any, cv2: Any, np: Any) -> str:
+    """Version from the first readable page QR `HWSFF|version|…`; the page
+    count is only a fallback for an unreadable photo."""
+    for page_number in range(1, min(len(document), 3) + 1):
+        parts = _decode_template_qr(_render_gray(document, page_number, cv2, np), qr_detector, cv2).split("|")
+        if len(parts) == 5 and parts[0] == "HWSFF" and parts[1] in TEMPLATE_VERSIONS:
+            return parts[1]
+    return version_for_page_count(len(document)) or TEMPLATE_VERSION
+
+
+def _control_text_problems(control_page: Any, version: str, page_number: int, cv2: Any, np: Any) -> list[dict[str, Any]]:
+    pixels_per_mm_x = control_page.shape[1] / PAGE_WIDTH_MM
+    pixels_per_mm_y = control_page.shape[0] / PAGE_HEIGHT_MM
+    problems: list[dict[str, Any]] = []
+    for top in control_tops_mm(version)[: len(CONTROL_SENTENCES)]:
+        box_top = top + CONTROL_BOX_TOP_OFFSET_MM
+        crop = control_page[
+            int((box_top + 1) * pixels_per_mm_y) : int((box_top + CONTROL_BOX_HEIGHT_MM - 2) * pixels_per_mm_y),
+            int(20 * pixels_per_mm_x) : int(190 * pixels_per_mm_x),
+        ]
+        normalized = cv2.divide(crop, cv2.GaussianBlur(crop, (0, 0), 21), scale=255)
+        _, ink = cv2.threshold(normalized, 105, 255, cv2.THRESH_BINARY_INV)
+        if int(np.count_nonzero(ink)) < crop.size * 0.002:
+            problems.append({"page": page_number, "character": None, "code": "CONTROL_TEXT_EMPTY"})
+    return problems
+
+
 def precheck_pdf(input_pdf: Path, reference: str, output_report: Path, check_empty_cells: bool = True) -> dict[str, Any]:
     """Fast pre-payment check: QR reference, page markers, page count/order.
 
@@ -692,21 +753,20 @@ def precheck_pdf(input_pdf: Path, reference: str, output_report: Path, check_emp
     except Exception as error:
         raise ProcessingError("INVALID_PDF", "PDF cannot be opened") from error
     page_count = len(document)
-    template_version = version_for_page_count(page_count) or TEMPLATE_VERSION
+    qr_detector = cv2.QRCodeDetector()
+    template_version = (
+        _detect_template_version(document, qr_detector, cv2, np) if 0 < page_count <= MAX_PAGES else TEMPLATE_VERSION
+    )
     specifications = pages(template_version)
-    expected_pages = len(specifications) + 2
+    expected_pages = template_page_count(template_version)
     problems: list[dict[str, Any]] = []
     total_cells = 0
     empty_cells = 0
     if page_count != expected_pages:
         problems.append({"page": None, "character": None, "code": "PAGE_COUNT_MISMATCH"})
     else:
-        qr_detector = cv2.QRCodeDetector()
         for page_number in range(1, expected_pages + 1):
-            bitmap = document[page_number - 1].render(scale=RENDER_DPI / 72.0, grayscale=True)
-            gray = np.asarray(bitmap.to_numpy())
-            if gray.ndim == 3:
-                gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+            gray = _render_gray(document, page_number, cv2, np)
             expected_qr = f"HWSFF|{template_version}|{reference}|{page_number}|{expected_pages}"
             if _decode_template_qr(gray, qr_detector, cv2) != expected_qr:
                 problems.append({"page": page_number, "character": None, "code": "TEMPLATE_REFERENCE_MISMATCH"})
@@ -754,21 +814,19 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
     except Exception as error:
         raise ProcessingError("INVALID_PDF", "PDF cannot be opened") from error
     page_count = len(document)
-    template_version = version_for_page_count(page_count) or TEMPLATE_VERSION
+    qr_detector = cv2.QRCodeDetector()
+    template_version = (
+        _detect_template_version(document, qr_detector, cv2, np) if 0 < page_count <= MAX_PAGES else TEMPLATE_VERSION
+    )
     specifications = pages(template_version)
-    expected_pages = len(specifications) + 2
+    expected_pages = template_page_count(template_version)
     if page_count != expected_pages or page_count > MAX_PAGES:
         raise ProcessingError("PAGE_COUNT_MISMATCH", f"Expected {expected_pages} pages", {"expected": expected_pages, "actual": page_count})
     glyphs: list[dict[str, Any]] = []
     problems: list[dict[str, Any]] = []
-    qr_detector = cv2.QRCodeDetector()
 
     def aligned_page(page_number: int) -> Any | None:
-        page = document[page_number - 1]
-        bitmap = page.render(scale=RENDER_DPI / 72.0, grayscale=True)
-        gray = np.asarray(bitmap.to_numpy())
-        if gray.ndim == 3:
-            gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+        gray = _render_gray(document, page_number, cv2, np)
         expected_qr = f"HWSFF|{template_version}|{reference}|{page_number}|{expected_pages}"
         decoded = _decode_template_qr(gray, qr_detector, cv2)
         if decoded != expected_qr:
@@ -784,7 +842,8 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
     cursive_problems: list[dict[str, Any]] = []
     cursive_cells = 0
     cursive_empty = 0
-    aligned_page(1)
+    control_number = control_page_number(template_version)
+    first_page = aligned_page(1)
     for page_index, specification in enumerate(specifications, start=1):
         aligned = aligned_page(page_index + 1)
         if aligned is None:
@@ -805,27 +864,16 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
                 problems.append({"page": page_index + 1, "character": cell.character, "code": problem})
             else:
                 glyphs.append(glyph)
-    control_page = aligned_page(expected_pages)
+    control_page = first_page if control_number == 1 else aligned_page(control_number)
     if control_page is not None:
-        pixels_per_mm_x = control_page.shape[1] / PAGE_WIDTH_MM
-        pixels_per_mm_y = control_page.shape[0] / PAGE_HEIGHT_MM
-        for index in range(len(CONTROL_SENTENCES)):
-            top = 48 + index * 88
-            crop = control_page[
-                int((top + 15) * pixels_per_mm_y) : int((top + 60) * pixels_per_mm_y),
-                int(20 * pixels_per_mm_x) : int(190 * pixels_per_mm_x),
-            ]
-            normalized = cv2.divide(crop, cv2.GaussianBlur(crop, (0, 0), 21), scale=255)
-            _, ink = cv2.threshold(normalized, 105, 255, cv2.THRESH_BINARY_INV)
-            if int(np.count_nonzero(ink)) < crop.size * 0.002:
-                problems.append({"page": expected_pages, "character": None, "code": "CONTROL_TEXT_EMPTY"})
+        problems.extend(_control_text_problems(control_page, template_version, control_number, cv2, np))
     # «Пропись» is all-or-nothing: untouched pages mean print only; once the
     # client started them, every letter must be readable.
     cursive_requested = cursive_cells > 0 and cursive_empty < cursive_cells
     if cursive_requested:
         problems.extend(cursive_problems)
     present = {glyph["unicodeSequence"] for glyph in glyphs}
-    missing = [character for character in all_characters() if character not in present]
+    missing = [character for character in all_characters(template_version) if character not in present]
     report = {
         "schemaVersion": 1,
         "templateVersion": template_version,
@@ -835,7 +883,7 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
         "reference": reference,
         "pageCount": page_count,
         "glyphCount": len(glyphs),
-        "requiredGlyphCount": len(all_characters()),
+        "requiredGlyphCount": len(all_characters(template_version)),
         "missingGlyphs": missing,
         "problems": problems,
     }

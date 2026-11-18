@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { SUPPORTED_HANDWRITING_CHARACTERS } from '../compiler/handwriting/prototype-handwriting.asset.js';
+import { BASE_HANDWRITING_CHARACTERS } from '../compiler/handwriting/prototype-handwriting.asset.js';
 
 const REQUIRED_TABLES = [
   'cmap',
@@ -86,7 +86,7 @@ export class FontSourceAdapter {
       throw new BadRequestException('Invalid hmtx table');
     }
     const covered = this.coveredCodePoints(buffer, tables.get('cmap')!);
-    const missingGlyphs = [...SUPPORTED_HANDWRITING_CHARACTERS].filter(
+    const missingGlyphs = [...BASE_HANDWRITING_CHARACTERS].filter(
       (character) => !covered.has(character.codePointAt(0)!),
     );
     return { tableCount, glyphCount, missingGlyphs };
@@ -188,7 +188,7 @@ export class FontSourceAdapter {
       return;
     }
     const required = new Set(
-      [...SUPPORTED_HANDWRITING_CHARACTERS].map((character) =>
+      [...BASE_HANDWRITING_CHARACTERS].map((character) =>
         character.codePointAt(0)!,
       ),
     );

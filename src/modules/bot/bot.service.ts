@@ -47,6 +47,7 @@ import { describeAnalysisFailure } from '../document-processing/analysis-failure
 import {
   blockingAnalysisWarnings,
   formatPaperSize,
+  mediaFormatOf,
 } from '../document-processing/paper-size.js';
 import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
 import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
@@ -85,6 +86,7 @@ import {
   describeAxisConvention,
   describeSheetMargins,
   documentMarginsFromSnapshot,
+  findMediaPlacement,
 } from '../production/workspace-placement.js';
 import { describePageShifts, type PageShift } from '../production/page-fit.js';
 import {
@@ -2209,7 +2211,7 @@ export class BotService {
           '2. Пиши одной тёмной ручкой (синей или чёрной), не карандашом.',
           '3. Один символ в клетке, не касаясь рамки.',
           '4. Не обрезай края и четыре чёрных маркера по углам.',
-          '5. Отсканируй все 17 страниц по порядку в один PDF.',
+          '5. Отсканируй все 11 страниц по порядку в один PDF. На первой странице — два контрольных предложения, их тоже нужно переписать.',
           '',
           '<b>✍️ Пропись — конспекты твоим почерком</b>',
           'Страницы «Пропись» (по желанию): напиши каждую русскую и кыргызскую букву слитно, как в тетради, — от левой точки на линии до правой. Тогда текст можно будет писать связной прописью, а не отдельными буквами. Не заполнишь — почерк будет писать печатными.',
@@ -7803,7 +7805,7 @@ export class BotService {
             publicId: true,
             mediaType: true,
             writingStyle: true,
-            selectedMediaType: { select: { code: true } },
+            selectedMediaType: { select: { code: true, metadata: true } },
           },
         },
         artifacts: {
@@ -7824,6 +7826,9 @@ export class BotService {
     if (job === null) throw new NotFoundException('Production job not found');
     const mediaCode =
       job.order.selectedMediaType?.code ?? job.order.mediaType ?? '—';
+    const mediaFormat = mediaFormatOf(
+      job.order.selectedMediaType?.metadata ?? null,
+    );
     const [compilation, profileRecords] = await Promise.all([
       this.prisma.compilation.findFirst({
         where: { orderId: job.orderId },
@@ -7846,10 +7851,14 @@ export class BotService {
         profile,
         configuration,
         supportsMedia:
-          configuration?.supportedMediaPlacements.some(
-            (placement) =>
-              placement.mediaTypeCode === mediaCode && placement.isVerified,
-          ) ?? false,
+          configuration === null
+            ? false
+            : findMediaPlacement(
+                configuration.supportedMediaPlacements,
+                mediaCode,
+                mediaFormat,
+                true,
+              ) !== undefined,
       };
     });
     const ncArtifacts = job.artifacts.filter(
@@ -8002,10 +8011,15 @@ export class BotService {
             ]),
         ...describeSheetMargins(
           documentMarginsFromSnapshot(compilation?.inputSnapshot),
-          axisProfile?.configuration?.supportedMediaPlacements.find(
-            (placement) =>
-              placement.mediaTypeCode === mediaCode && placement.isVerified,
-          ) ?? null,
+          (axisProfile?.configuration === null ||
+          axisProfile?.configuration === undefined
+            ? undefined
+            : findMediaPlacement(
+                axisProfile.configuration.supportedMediaPlacements,
+                mediaCode,
+                mediaFormat,
+                true,
+              )) ?? null,
           axisProfile?.configuration?.workspace ?? null,
           axisProfile?.configuration?.axisDirections,
         ).map(escapeHtml),

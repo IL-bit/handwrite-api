@@ -36,7 +36,15 @@ import type {
 } from './compilation.types.js';
 import { parsePlotterProfileConfiguration } from '../production/plotter-profile.validation.js';
 import type { PlotterProfileConfiguration } from '../production/production.types.js';
-import { plotterSheetMarginsMm } from '../production/workspace-placement.js';
+import {
+  findMediaPlacement,
+  plotterSheetMarginsMm,
+} from '../production/workspace-placement.js';
+import {
+  type MediaFormat,
+  mediaFormatOf,
+  pageGeometryForMedia,
+} from '../document-processing/paper-size.js';
 import { assetSupportsCursive } from './handwriting/cursive.js';
 import { HandwritingFontProvider } from '../handwriting/handwriting-font.provider.js';
 
@@ -57,6 +65,7 @@ function isUniqueConstraintError(error: unknown): boolean {
 async function plotterMarginsFor(
   transaction: Prisma.TransactionClient,
   mediaCode: string | null,
+  mediaFormat: MediaFormat,
 ): Promise<PageMarginsMm | null> {
   if (mediaCode === null) return null;
   const profiles = await transaction.plotterProfile.findMany({
@@ -71,10 +80,13 @@ async function plotterMarginsFor(
     } catch {
       continue;
     }
-    for (const placement of configuration.supportedMediaPlacements) {
-      if (placement.mediaTypeCode !== mediaCode || !placement.isVerified) {
-        continue;
-      }
+    const placement = findMediaPlacement(
+      configuration.supportedMediaPlacements,
+      mediaCode,
+      mediaFormat,
+      true,
+    );
+    if (placement !== undefined) {
       const margins = plotterSheetMarginsMm(
         placement,
         configuration.workspace,
@@ -188,7 +200,9 @@ export class CompilationApplicationService {
           }
           const order = await transaction.order.findUnique({
             where: { id: orderId },
-            include: { selectedMediaType: { select: { code: true } } },
+            include: {
+              selectedMediaType: { select: { code: true, metadata: true } },
+            },
           });
           if (order === null) throw new NotFoundException('Order not found');
           if (order.productionHoldReason === 'HANDWRITING_NOT_READY') {
@@ -316,9 +330,12 @@ export class CompilationApplicationService {
               `Tool mapping is required for ${missingCategory}`,
             );
           }
+          const mediaMetadata = order.selectedMediaType?.metadata ?? null;
+          const pageGeometry = pageGeometryForMedia(mediaMetadata);
           const plotterMarginsMm = await plotterMarginsFor(
             transaction,
             order.selectedMediaType?.code ?? order.mediaType ?? null,
+            mediaFormatOf(mediaMetadata),
           );
           if (
             order.writingStyle === 'CURSIVE' &&
@@ -359,6 +376,9 @@ export class CompilationApplicationService {
               checksum: configurationRecord.checksum,
             },
             ...(plotterMarginsMm === null ? {} : { plotterMarginsMm }),
+            ...(pageGeometry === null
+              ? {}
+              : { pageGeometry: { ...pageGeometry } }),
             ...(order.writingStyle === 'CURSIVE'
               ? { writingStyle: 'CURSIVE' as const }
               : {}),

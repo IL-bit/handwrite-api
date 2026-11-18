@@ -79,6 +79,18 @@
         "printableMarginMm": 5,
         "clampForbiddenZones": [],
         "isVerified": false
+      },
+      {
+        "mediaTypeCode": "A5",
+        "paperWidthMm": 135,
+        "paperHeightMm": 190,
+        "orientation": "PORTRAIT",
+        "originXmm": 20,
+        "originYmm": -10,
+        "rotationDegrees": 0,
+        "printableMarginMm": 0,
+        "clampForbiddenZones": [],
+        "isVerified": false
       }
     ]
   }

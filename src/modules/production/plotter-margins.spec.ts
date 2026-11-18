@@ -3,6 +3,7 @@ import type { MediaPlacement } from './production.types.js';
 import {
   describeSheetMargins,
   documentMarginsFromSnapshot,
+  findMediaPlacement,
   placePoint,
   plotterSheetMarginsMm,
   unplacePoint,
@@ -103,5 +104,54 @@ describe('sheet margins shown to the operator', () => {
     ).toEqual({ top: 20, right: 10, bottom: 20, left: 30 });
     expect(documentMarginsFromSnapshot({ paperSizes: [] })).toBeNull();
     expect(documentMarginsFromSnapshot(null)).toBeNull();
+  });
+});
+
+describe('media placement lookup', () => {
+  const a5: MediaPlacement = {
+    ...placement,
+    mediaTypeCode: 'A5',
+    paperWidthMm: 135,
+    paperHeightMm: 190,
+    printableMarginMm: 0,
+  };
+  const notebook: MediaPlacement = { ...a5, mediaTypeCode: 'NOTEBOOK_48' };
+
+  it('one A5 placement serves every A5 medium', () => {
+    const placements = [placement, a5];
+    expect(findMediaPlacement(placements, 'A5_SHEETS', 'A5')).toBe(a5);
+    expect(findMediaPlacement(placements, 'NOTEBOOK_48', 'A5')).toBe(a5);
+    expect(findMediaPlacement(placements, 'CLIENT_MEDIA', 'A5')).toBe(a5);
+    expect(findMediaPlacement(placements, 'A4_SHEETS', 'A4')).toBe(placement);
+  });
+
+  it('a placement for the exact media code wins over its format', () => {
+    expect(findMediaPlacement([a5, notebook], 'NOTEBOOK_48', 'A5')).toBe(
+      notebook,
+    );
+  });
+
+  it('skips unverified placements when asked', () => {
+    const draft = { ...a5, isVerified: false };
+    expect(
+      findMediaPlacement([draft], 'A5_SHEETS', 'A5', true),
+    ).toBeUndefined();
+    expect(findMediaPlacement([draft], 'A5_SHEETS', 'A5')).toBe(draft);
+    expect(findMediaPlacement([placement], 'A5_SHEETS', 'A5')).toBeUndefined();
+  });
+
+  it('A5 compilations ignore Word margins on the operator screen', () => {
+    expect(
+      documentMarginsFromSnapshot({
+        pageGeometry: {
+          widthMm: 135,
+          heightMm: 190,
+          ignoreDocumentMargins: true,
+        },
+        paperSizes: [
+          { marginsMm: { top: 20, right: 10, bottom: 20, left: 30 } },
+        ],
+      }),
+    ).toEqual({ top: 0, right: 0, bottom: 0, left: 0 });
   });
 });

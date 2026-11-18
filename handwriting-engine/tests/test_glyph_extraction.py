@@ -105,6 +105,49 @@ class GlyphExtractionTest(unittest.TestCase):
         self.assertIsNone(glyph)
         self.assertIn(problem, {"EMPTY_CELL", "GLYPH_TOO_SMALL"})
 
+    def test_thin_vertical_bar_is_accepted(self) -> None:
+        page = blank_page()
+        x, y = CELL[0], CELL[1]
+        # 0.5 mm pen, 15 mm tall: far narrower than the letter width threshold
+        cv2.line(page, px(x + 16, y + 9), px(x + 16, y + 24), 0, 6)
+
+        glyph, problem = extract(page, "|")
+
+        self.assertIsNone(problem)
+        self.assertIsNotNone(glyph)
+
+    def test_same_thin_stroke_in_a_letter_cell_is_too_small(self) -> None:
+        page = blank_page()
+        x, y = CELL[0], CELL[1]
+        cv2.line(page, px(x + 16, y + 9), px(x + 16, y + 24), 0, 6)
+
+        _, problem = extract(page, "Ж")
+
+        self.assertEqual("GLYPH_TOO_SMALL", problem)
+
+    def test_small_code_marks_are_accepted(self) -> None:
+        x, y = CELL[0], CELL[1]
+        strokes = {
+            "~": ((x + 11, y + 18), (x + 14, y + 16), (x + 17, y + 18), (x + 20, y + 16)),
+            "^": ((x + 12, y + 14), (x + 15, y + 10), (x + 18, y + 14)),
+            "`": ((x + 14, y + 9), (x + 16, y + 12)),
+        }
+        for character, points in strokes.items():
+            with self.subTest(character=character):
+                page = blank_page()
+                for start, end in zip(points, points[1:]):
+                    cv2.line(page, px(*start), px(*end), 0, 5)
+
+                glyph, problem = extract(page, character)
+
+                self.assertIsNone(problem)
+                self.assertIsNotNone(glyph)
+
+    def test_empty_bar_cell_is_empty(self) -> None:
+        _, problem = extract(blank_page(), "|")
+
+        self.assertEqual("EMPTY_CELL", problem)
+
 
 CURSIVE_CELL = (18.0, 42.0, 56.0, 33.0)
 

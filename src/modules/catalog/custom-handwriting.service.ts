@@ -28,7 +28,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { STORAGE_PORT, type StoragePort } from '../storage/storage.port.js';
 import { sha256, stableJson } from '../compiler/compiler-configuration.js';
 import { parseHandwritingAsset } from '../compiler/handwriting/handwriting-engine.js';
-import { SUPPORTED_HANDWRITING_CHARACTERS } from '../compiler/handwriting/prototype-handwriting.asset.js';
+import { BASE_HANDWRITING_CHARACTERS } from '../compiler/handwriting/prototype-handwriting.asset.js';
 import { CatalogReadinessService } from './catalog-readiness.service.js';
 import { FontSourceAdapter } from './font-source.adapter.js';
 
@@ -356,7 +356,7 @@ export class CustomHandwritingService
     const document = await PDFDocument.create();
     const font = await document.embedFont(StandardFonts.Helvetica);
     const bold = await document.embedFont(StandardFonts.HelveticaBold);
-    const characters = [...SUPPORTED_HANDWRITING_CHARACTERS];
+    const characters = [...BASE_HANDWRITING_CHARACTERS];
     const cellsPerPage = 30;
     const pageCount = Math.ceil(characters.length / cellsPerPage);
     for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
@@ -625,7 +625,7 @@ export class CustomHandwritingService
     }
     const preview = this.preview(asset);
     const present = new Set(asset.glyphs.map((glyph) => glyph.unicodeSequence));
-    const missingGlyphs = [...SUPPORTED_HANDWRITING_CHARACTERS].filter(
+    const missingGlyphs = [...BASE_HANDWRITING_CHARACTERS].filter(
       (character) => !present.has(character),
     );
     if (missingGlyphs.length > 0) {
