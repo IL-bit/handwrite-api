@@ -44,6 +44,7 @@ import {
 import { PageLayoutEngine } from './layout/page-layout.engine.js';
 import { PathOptimizer } from './toolpath/path-optimizer.js';
 import { ToolpathGenerator } from './toolpath/toolpath-generator.js';
+import { encodeToolpathArtifact } from './toolpath/toolpath-artifact.js';
 import { SvgPreviewGenerator } from './preview/svg-preview.generator.js';
 import {
   describeWorkerError,
@@ -552,12 +553,7 @@ export class CompilationWorkerService
         compilation,
         'toolpath.json',
         CompilationArtifactKind.TOOLPATH,
-        {
-          schemaVersion: 1,
-          commands: toolpath.commands,
-          statistics: toolpath.statistics,
-          estimate: toolpath.estimate,
-        },
+        encodeToolpathArtifact(toolpath),
       );
       for (const page of layout.pages) {
         const svg = this.previewGenerator.generate(
