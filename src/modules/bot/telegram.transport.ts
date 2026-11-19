@@ -717,6 +717,27 @@ export class TelegramTransport
             },
           ]);
         }
+      } else if (notification.type === 'ARCHIVE_READY') {
+        const archiveId =
+          typeof payload.archiveId === 'string' ? payload.archiveId : '';
+        const publicId =
+          typeof payload.orderPublicId === 'string'
+            ? payload.orderPublicId
+            : '—';
+        const version =
+          typeof payload.version === 'number' ? payload.version : null;
+        const sizeBytes =
+          typeof payload.sizeBytes === 'number' ? payload.sizeBytes : null;
+        text = [
+          `🗄 <b>Архив заказа <code>#${escapeHtml(publicId)}</code> готов</b>`,
+          '',
+          `ZIP${version === null ? '' : ` · версия ${version}`}${sizeBytes === null ? '' : ` · ${(sizeBytes / 1024 / 1024).toFixed(1)} МБ`}`,
+          'Заказ передан клиенту. Скачайте архив и подтвердите получение.',
+        ].join('\n');
+        inlineKeyboard = [
+          [{ text: '⬇️ Скачать ZIP', callback_data: `a:d:${archiveId}` }],
+          [{ text: '🗄 Все архивы', callback_data: 'admin:archive' }],
+        ];
       } else if (notification.type === 'DRAWING_ASSESSMENT_COMPLETED') {
         const orderId =
           typeof payload.orderId === 'string' ? payload.orderId : '';
