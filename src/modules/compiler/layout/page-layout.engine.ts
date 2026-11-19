@@ -338,11 +338,12 @@ export class PageLayoutEngine {
           : undefined;
       if (
         variant === undefined &&
-        gridMetrics !== null &&
         glyph !== undefined
       ) {
-        // Notebook: the letter starts where its ink starts, whatever empty
-        // space it had in the template cell.
+        // The letter starts where its ink starts, whatever empty space it
+        // had in the template cell: letters stand as close as handwriting,
+        // `letterSpacingMm` apart (a template cell is much wider than a
+        // letter, so its advance would leave gaps like «П р и в е т»).
         const scale = metrics.emMm / asset.unitsPerEm;
         const right =
           cursor + (glyph.boundingBox.maxX - glyph.boundingBox.minX) * scale;
