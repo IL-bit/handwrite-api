@@ -20,6 +20,12 @@ from template_spec import (
     CONTROL_BOX_TOP_OFFSET_MM,
     CONTROL_SENTENCES,
     CURSIVE_MARK_INSET_MM,
+    FORM_ALONE,
+    FORM_FINAL,
+    FORM_INITIAL,
+    FORM_LEGACY,
+    FORM_MEDIAL,
+    FORM_TITLES,
     MARKER_MARGIN_MM,
     MARKER_SIZE_MM,
     PAGE_HEIGHT_MM,
@@ -29,6 +35,9 @@ from template_spec import (
     all_characters,
     all_cursive_characters,
     control_page_number,
+    cursive_cell_count,
+    has_entry,
+    has_exit,
     control_tops_mm,
     pages,
     template_page_count,
@@ -160,10 +169,17 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
         "5. Сканируйте или фотографируйте при ровном освещении.",
         "6. Не обрезайте края и четыре чёрных контрольных маркера.",
         "7. Соберите все страницы по порядку в один PDF.",
-        "8. «Пропись» — по желанию: в каждой клетке ОДНА буква, как в тетради:",
-        "   начните у точки на линии, в конце — короткий хвостик вправо.",
+        "8. «Пропись» — по желанию: в каждой клетке ОДНА буква, как в тетради.",
+        "   Строчные — три раза: в начале слова, в середине и в конце.",
+        "   Точка слева — соединение входит в букву, точка справа — выходит из неё.",
         "   Если их не заполнить, почерк будет писать только печатными буквами.",
     )
+    if version != TEMPLATE_VERSION:
+        instructions = instructions[:7] + (
+            "8. «Пропись» — по желанию: в каждой клетке ОДНА буква, как в тетради:",
+            "   начните у точки на линии, в конце — короткий хвостик вправо.",
+            "   Если их не заполнить, почерк будет писать только печатными буквами.",
+        )
     if control_on_first_page:
         instructions += ("9. Ниже на этой странице перепишите два контрольных предложения.",)
     y = PAGE_HEIGHT_MM - 45
@@ -177,7 +193,14 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
     for page_index, specification in enumerate(template_pages, start=2):
         header(page_index, specification.title)
         document.setFont(font_name, 7)
-        if specification.cursive:
+        if specification.cursive and version == TEMPLATE_VERSION:
+            document.drawString(14 * mm, (PAGE_HEIGHT_MM - 28) * mm, "Пропись (по желанию): одна буква в клетке, не цепочка.")
+            document.drawString(
+                14 * mm,
+                (PAGE_HEIGHT_MM - 32) * mm,
+                "Точка слева — начните соединением от неё, точка справа — закончите соединением к ней.",
+            )
+        elif specification.cursive:
             document.drawString(
                 14 * mm,
                 (PAGE_HEIGHT_MM - 28) * mm,
@@ -197,7 +220,14 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
             document.line(x + 2 * mm, baseline, x + width - 2 * mm, baseline)
             document.setFillColor(light)
             document.setFont(font_name, 8)
-            label = f"{cell.character} · U+{ord(cell.character):04X}"
+            if cell.form == FORM_INITIAL and cell.character.isupper():
+                label = f"{cell.character} · соединение справа"
+            elif cell.form in FORM_TITLES:
+                label = f"{cell.character} · {FORM_TITLES[cell.form]}"
+            elif cell.form == FORM_ALONE:
+                label = f"{cell.character} · без соединения"
+            else:
+                label = f"{cell.character} · U+{ord(cell.character):04X}"
             document.drawString(x + 2 * mm, bottom + height - 5 * mm, label)
             if specification.cursive:
                 # x-height guide and the entry/exit marks on the baseline
@@ -205,8 +235,11 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
                 x_height = baseline + CURSIVE_X_HEIGHT_MM * mm
                 document.line(x + 2 * mm, x_height, x + width - 2 * mm, x_height)
                 document.setDash()
-                # where the entry stroke starts; the exit is the letter's own tail
-                document.circle(x + CURSIVE_MARK_INSET_MM * mm, baseline, 0.6 * mm, fill=1, stroke=0)
+                # where the entry stroke starts and (HW-SFF-6.0) where the exit ends
+                if has_entry(cell.form):
+                    document.circle(x + CURSIVE_MARK_INSET_MM * mm, baseline, 0.6 * mm, fill=1, stroke=0)
+                if cell.form != FORM_LEGACY and has_exit(cell.form):
+                    document.circle(x + width - CURSIVE_MARK_INSET_MM * mm, baseline, 0.6 * mm, fill=1, stroke=0)
         document.showPage()
 
     if not control_on_first_page:
@@ -551,8 +584,9 @@ CURSIVE_ANCHOR_RADIUS_MM = 6.0
 CURSIVE_ANCHOR_BAND_MM = 3.0
 CURSIVE_MIN_SPAN_MM = 3.0
 # Widest joined letter with its entry and exit strokes: real capitals «Ю»,
-# «Ө», «Щ» reach 33 mm; a row of even three letters is wider than 36 mm.
-CURSIVE_MAX_WIDTH_MM = 35.0
+# «Ө», «Щ» reach 33 mm, a HW-SFF-6.0 middle form spans the 36 mm between
+# its marks; a row of even three letters is wider than 42 mm.
+CURSIVE_MAX_WIDTH_MM = 40.0
 
 
 def _print_crop_width_px(aligned: Any) -> int:
@@ -608,18 +642,24 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
     endpoints = [
         point for point in _skeleton_endpoints(clean, np, skeletonize) if band_top <= point[0] <= band_bottom
     ]
-    # Entry: the leftmost stroke end that starts at the left baseline mark.
-    entry = min(
-        (point for point in endpoints if abs(point[1] - entry_mark_x) <= CURSIVE_ANCHOR_RADIUS_MM * pixels_per_mm_x),
-        key=lambda point: point[1],
-        default=None,
-    )
-    if entry is None:
-        return None, "CURSIVE_ANCHOR_MISSING"
-    # Exit: the rightmost stroke end — the tail towards the next letter.
-    exit_point = max(endpoints, key=lambda point: point[1])
-    if exit_point[1] - entry[1] < CURSIVE_MIN_SPAN_MM * pixels_per_mm_x:
-        return None, "CURSIVE_ANCHOR_MISSING"
+    form = cell.form
+    entry = None
+    exit_point = None
+    if has_entry(form):
+        # Entry: the leftmost stroke end that starts at the left baseline mark.
+        entry = min(
+            (point for point in endpoints if abs(point[1] - entry_mark_x) <= CURSIVE_ANCHOR_RADIUS_MM * pixels_per_mm_x),
+            key=lambda point: point[1],
+            default=None,
+        )
+        if entry is None:
+            return None, "CURSIVE_ANCHOR_MISSING"
+    if has_exit(form):
+        # Exit: the rightmost stroke end — the tail towards the next letter.
+        exit_point = max(endpoints, key=lambda point: point[1], default=None)
+        start_x = entry[1] if entry is not None else int(xs.min())
+        if exit_point is None or exit_point[1] - start_x < CURSIVE_MIN_SPAN_MM * pixels_per_mm_x:
+            return None, "CURSIVE_ANCHOR_MISSING"
 
     def to_units(point: tuple[int, int]) -> dict[str, float]:
         y, x = point
@@ -628,78 +668,169 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
             "y": round(float(y - y_offset) / max(standard_height - 1, 1) * UNITS_PER_EM, 3),
         }
 
+    anchors: dict[str, Any] = {}
+    if entry is not None:
+        anchors["entry"] = to_units(entry)
+    if exit_point is not None:
+        anchors["exit"] = to_units(exit_point)
+    if form != FORM_LEGACY:
+        # a capital written alone starts a word like an initial form
+        anchors["form"] = FORM_INITIAL if form == FORM_ALONE else form
     return {
         "unicodeSequence": cell.character,
         "strokes": strokes,
-        "cursive": {"entry": to_units(entry), "exit": to_units(exit_point)},
+        "cursive": anchors,
     }, None
 
 
+# The medial form (or the only form of a capital) keeps the id «cursive».
+FORM_ORDER = {FORM_MEDIAL: 0, FORM_INITIAL: 1, FORM_FINAL: 2}
+
+
 def _attach_cursive(glyphs: list[dict[str, Any]], cursive: list[dict[str, Any]]) -> None:
-    """Adds the joined form as an extra variant of the print glyph."""
+    """Adds the joined forms as extra variants of the print glyph."""
     by_character = {glyph["unicodeSequence"]: glyph for glyph in glyphs}
-    for form in cursive:
+    ordered = sorted(cursive, key=lambda form: FORM_ORDER.get(form["cursive"].get("form", FORM_MEDIAL), 0))
+    for form in ordered:
         glyph = by_character.get(form["unicodeSequence"])
         if glyph is None:
             continue
-        glyph["variants"].append({"id": "cursive", "strokes": form["strokes"], "cursive": form["cursive"]})
+        taken = sum(1 for variant in glyph["variants"] if "cursive" in variant)
+        suffix = form["cursive"].get("form", str(taken))
+        variant_id = "cursive" if taken == 0 else f"cursive-{suffix}"
+        glyph["variants"].append({"id": variant_id, "strokes": form["strokes"], "cursive": form["cursive"]})
 
 
 # Capitals whose cursive form never joins the next letter (mirrors
 # NON_CONNECTING_CAPITALS of the compiler's cursive.ts).
 PREVIEW_NON_CONNECTING_CAPITALS = frozenset("ГПТ")
+CURSIVE_LETTER_SET = frozenset(all_cursive_characters())
 
 
-# Mirrors joinedForm of the compiler's cursive.ts: a letter joined to the
-# previous one loses most of its lead-in from the left dot of the cell.
-JOIN_LEAD_IN_TOLERANCE_EM = 0.03
-JOIN_LEAD_IN_KEEP_EM = 0.03
-JOIN_GAP_EM = 0.06
+# Mirrors cursive.ts of the compiler: the joined form for a letter's place
+# in a word, and the letter as written — its connections squeezed short.
+LEAD_IN_MAX_EM = 0.06
+TAIL_MAX_EM = 0.04
+JOIN_GAP_EM = 0.02
+JOIN_SLOPE_RATIO = 0.6
+MIN_SLOPE_RATIO = 0.5
+COLUMN_STEP_EM = 0.005
 
 
-def _joined_form(variant: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, float], bool]:
-    entry = variant["cursive"]["entry"]
-    strokes = variant["strokes"]
-    tolerance = JOIN_LEAD_IN_TOLERANCE_EM * UNITS_PER_EM
+def _cursive_forms(glyph: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if glyph is None:
+        return []
+    return [variant for variant in glyph["variants"] if "cursive" in variant]
 
-    def near(point: dict[str, float]) -> bool:
-        return math.hypot(point["x"] - entry["x"], point["y"] - entry["y"]) <= tolerance
 
-    def is_lead_in(stroke: dict[str, Any]) -> bool:
-        points = stroke["points"]
-        return not stroke["closed"] and len(points) >= 2 and (near(points[0]) or near(points[-1]))
+def _cursive_form(glyph: dict[str, Any] | None, join_previous: bool, join_next: bool) -> dict[str, Any] | None:
+    forms = _cursive_forms(glyph)
+    if not forms:
+        return None
+    wanted = ("medial" if join_next else "final") if join_previous else "initial"
 
-    body = [stroke for stroke in strokes if not is_lead_in(stroke)]
-    body_xs = [point["x"] for stroke in body for point in stroke["points"]]
-    if len(body) == len(strokes) or not body_xs:
-        return strokes, entry, False
-    cut_x = min(body_xs) - JOIN_LEAD_IN_KEEP_EM * UNITS_PER_EM
-    if entry["x"] >= cut_x:
-        return strokes, entry, False
-    result: list[dict[str, Any]] = []
-    new_entry: dict[str, float] | None = None
+    def find(form: str) -> dict[str, Any] | None:
+        return next((variant for variant in forms if variant["cursive"].get("form", "medial") == form), None)
+
+    return (
+        find(wanted)
+        or (find("final") if wanted == "initial" and not join_next else None)
+        or find("medial")
+        or forms[0]
+    )
+
+
+def _crossings(strokes: list[dict[str, Any]], x: float) -> int:
+    count = 0
     for stroke in strokes:
-        if not is_lead_in(stroke):
-            result.append(stroke)
-            continue
-        points = stroke["points"] if near(stroke["points"][-1]) else list(reversed(stroke["points"]))
-        kept: list[dict[str, float]] = []
-        for point in points:
-            if point["x"] >= cut_x:
-                kept.append(point)
-                continue
-            if kept:
-                last = kept[-1]
-                t = (last["x"] - cut_x) / (last["x"] - point["x"])
-                kept.append({"x": cut_x, "y": last["y"] + (point["y"] - last["y"]) * t})
-            break
-        if len(kept) >= 2:
-            result.append({"points": kept, "closed": False})
-            if new_entry is None or kept[-1]["x"] < new_entry["x"]:
-                new_entry = kept[-1]
-    if new_entry is None:
-        return strokes, entry, False
-    return result, new_entry, True
+        points = stroke["points"] + ([stroke["points"][0]] if stroke["closed"] else [])
+        for a, b in zip(points, points[1:]):
+            if (x == a["x"]) if a["x"] == b["x"] else (min(a["x"], b["x"]) <= x < max(a["x"], b["x"])):
+                count += 1
+    return count
+
+
+def _connection_height(strokes: list[dict[str, Any]], anchor: dict[str, float], inner: float) -> float:
+    low, high = min(anchor["x"], inner), max(anchor["x"], inner)
+    ys = [anchor["y"]] + [point["y"] for stroke in strokes for point in stroke["points"] if low < point["x"] < high]
+    near = inner + (-1e-6 if anchor["x"] < inner else 1e-6)
+    crossing = []
+    for stroke in strokes:
+        points = stroke["points"] + ([stroke["points"][0]] if stroke["closed"] else [])
+        for a, b in zip(points, points[1:]):
+            if a["x"] != b["x"] and min(a["x"], b["x"]) <= near <= max(a["x"], b["x"]):
+                crossing.append(a["y"] + (near - a["x"]) / (b["x"] - a["x"]) * (b["y"] - a["y"]))
+    if len(crossing) == 1:
+        ys.append(crossing[0])
+    return max(ys) - min(ys)
+
+
+def _written_form(variant: dict[str, Any]) -> dict[str, Any]:
+    """{strokes, entry?, exit?}: connections drawn to the cell marks become
+    short joins; the body of the letter keeps its shape."""
+    entry = variant["cursive"].get("entry")
+    exit_point = variant["cursive"].get("exit")
+    strokes = variant["strokes"]
+    xs = [point["x"] for stroke in strokes for point in stroke["points"]]
+    if not xs:
+        return {"strokes": strokes, "entry": entry, "exit": exit_point}
+    min_x, max_x = min(xs), max(xs)
+    step = COLUMN_STEP_EM * UNITS_PER_EM
+    entry_end = min_x
+    if entry is not None:
+        entry_end = entry["x"] + step
+        while entry_end < max_x and _crossings(strokes, entry_end) <= 1:
+            entry_end += step
+    exit_start = max_x
+    if exit_point is not None:
+        exit_start = exit_point["x"] - step
+        while exit_start > min_x and _crossings(strokes, exit_start) <= 1:
+            exit_start -= step
+    ranges: list[tuple[str, float, float, float]] = []
+    single_line = entry_end >= max_x or exit_start <= min_x or entry_end >= exit_start
+    if not single_line and entry is not None:
+        width = max(LEAD_IN_MAX_EM * UNITS_PER_EM, MIN_SLOPE_RATIO * _connection_height(strokes, entry, entry_end))
+        if entry_end - entry["x"] > width:
+            ranges.append(("entry", entry["x"], entry_end, width))
+    if not single_line and exit_point is not None:
+        width = max(TAIL_MAX_EM * UNITS_PER_EM, MIN_SLOPE_RATIO * _connection_height(strokes, exit_point, exit_start))
+        if exit_point["x"] - exit_start > width:
+            ranges.append(("exit", exit_start, exit_point["x"], width))
+    if not ranges:
+        return {"strokes": strokes, "entry": entry, "exit": exit_point}
+
+    def map_x(x: float) -> float:
+        mapped = x
+        for kind, low, high, width in ranges:
+            scale = width / (high - low)
+            if kind == "entry":
+                if x <= low:
+                    mapped += high - width - low
+                elif x < high:
+                    mapped = high - (high - x) * scale
+            elif x >= high:
+                mapped -= high - low - width
+            elif x > low:
+                mapped = low + (x - low) * scale
+        return mapped
+
+    def move(point: dict[str, float] | None) -> dict[str, float] | None:
+        return None if point is None else {"x": map_x(point["x"]), "y": point["y"]}
+
+    return {
+        "strokes": [{**stroke, "points": [move(point) for point in stroke["points"]]} for stroke in strokes],
+        "entry": move(entry),
+        "exit": move(exit_point),
+    }
+
+
+def _connects(previous: str, following: str) -> bool:
+    return (
+        previous in CURSIVE_LETTER_SET
+        and following in CURSIVE_LETTER_SET
+        and previous not in PREVIEW_NON_CONNECTING_CAPITALS
+        and following == following.lower()
+    )
 
 
 def _draw_print_line(draw: Any, glyphs: dict[str, Any], line: str, cursor_y: float, scale: float, width: int) -> float:
@@ -722,54 +853,55 @@ def _draw_print_line(draw: Any, glyphs: dict[str, Any], line: str, cursor_y: flo
     return cursor_y + 155
 
 
+def _layout_cursive_word(glyphs: dict[str, Any], word: str, start_x: float, scale: float) -> tuple[list[Any], float]:
+    """Pieces to draw for one word: (kind, data) and the right edge."""
+    characters = [character for character in word if character in glyphs]
+    pieces: list[Any] = []
+    cursor_x = start_x
+    previous: tuple[str, float, float] | None = None  # character, exit x, exit y (font units)
+    for index, character in enumerate(characters):
+        following = characters[index + 1] if index + 1 < len(characters) else None
+        join_next = following is not None and _connects(character, following)
+        join_previous = previous is not None and _connects(previous[0], character)
+        variant = _cursive_form(glyphs.get(character), join_previous, join_next)
+        if variant is None:
+            glyph = glyphs[character]
+            pieces.append(("print", cursor_x, _print_variant(glyph)["strokes"]))
+            cursor_x += glyph["advanceWidth"] * scale
+            previous = None
+            continue
+        written = _written_form(variant)
+        all_xs = [point["x"] for stroke in written["strokes"] for point in stroke["points"]] or [0.0]
+        entry = written["entry"]
+        if join_previous and previous is not None and entry is not None:
+            gap = (JOIN_GAP_EM * UNITS_PER_EM + JOIN_SLOPE_RATIO * abs(previous[2] - entry["y"])) * scale
+            origin = previous[1] + gap - entry["x"] * scale
+            pieces.append(("connector", previous[1], previous[2], origin + entry["x"] * scale, entry["y"]))
+        else:
+            origin = cursor_x - min(all_xs) * scale
+        pieces.append(("cursive", origin, written["strokes"]))
+        exit_point = written["exit"]
+        previous = None if exit_point is None else (character, origin + exit_point["x"] * scale, exit_point["y"])
+        cursor_x = origin + max(all_xs) * scale + 4
+    return pieces, cursor_x
+
+
 def _draw_cursive_line(draw: Any, glyphs: dict[str, Any], line: str, cursor_y: float, scale: float, width: int) -> float:
-    """The line as the compiler writes «пропись»: joined letters, the exit of
-    one letter linked to the entry of the next; other characters in print."""
+    """The line as the compiler writes «пропись»: joined letters in the form
+    for their place in the word, connections short; other characters in print."""
     cursor_x = 55.0
+    colour = (20, 45, 110)
     for word in line.split():
-        # pieces: (character, cursive variant or None)
-        pieces = [(character, _cursive_variant(glyphs.get(character))) for character in word if character in glyphs]
-        word_width = sum(
-            (variant["cursive"]["exit"]["x"] - variant["cursive"]["entry"]["x"]) * scale
-            if variant is not None
-            else glyphs[character]["advanceWidth"] * scale
-            for character, variant in pieces
-        )
-        if cursor_x > 55 and cursor_x + word_width > width - 55:
+        pieces, right = _layout_cursive_word(glyphs, word, cursor_x, scale)
+        if cursor_x > 55 and right > width - 55:
             cursor_x = 55.0
             cursor_y += 140
-        previous: tuple[str, float, float] | None = None  # character, exit x, exit y
-        for character, variant in pieces:
-            if variant is None:
-                glyph = glyphs[character]
-                for stroke in _print_variant(glyph)["strokes"]:
-                    points = [(cursor_x + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
-                    if len(points) >= 2:
-                        draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
-                cursor_x += glyph["advanceWidth"] * scale
-                previous = None
-                continue
-            exit_point = variant["cursive"]["exit"]
-            joins = (
-                previous is not None
-                and character == character.lower()
-                and previous[0] not in PREVIEW_NON_CONNECTING_CAPITALS
-            )
-            if joins and previous is not None:
-                letter_strokes, entry, trimmed = _joined_form(variant)
-                gap = JOIN_GAP_EM * UNITS_PER_EM * scale if trimmed else 0.0
-                origin = previous[1] + gap - entry["x"] * scale
-            else:
-                letter_strokes, entry = variant["strokes"], variant["cursive"]["entry"]
-                origin = cursor_x - entry["x"] * scale
-            for stroke in letter_strokes:
-                points = [(origin + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
-                if len(points) >= 2:
-                    draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
-            entry_y = cursor_y + entry["y"] * scale
-            if joins and previous is not None and math.hypot(origin + entry["x"] * scale - previous[1], previous[2] - entry_y) > 1:
-                # the connector the compiler draws between the two anchors
-                x0, y0, x1, y1 = previous[1], previous[2], origin + entry["x"] * scale, entry_y
+            pieces, right = _layout_cursive_word(glyphs, word, cursor_x, scale)
+        for piece in pieces:
+            if piece[0] == "connector":
+                _, x0, y0_units, x1, y1_units = piece
+                y0 = cursor_y + y0_units * scale
+                y1 = cursor_y + y1_units * scale
                 handle = max(abs(x1 - x0), 4) / 2
                 curve = [
                     (
@@ -778,11 +910,14 @@ def _draw_cursive_line(draw: Any, glyphs: dict[str, Any], line: str, cursor_y: f
                     )
                     for t in (step / 8 for step in range(9))
                 ]
-                draw.line(curve, fill=(20, 45, 110), width=3, joint="curve")
-            exit_x = origin + exit_point["x"] * scale
-            previous = (character, exit_x, cursor_y + exit_point["y"] * scale)
-            cursor_x = exit_x + 4
-        cursor_x += 55
+                draw.line(curve, fill=colour, width=3, joint="curve")
+                continue
+            _, origin, strokes = piece
+            for stroke in strokes:
+                points = [(origin + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
+                if len(points) >= 2:
+                    draw.line(points, fill=colour, width=3, joint="curve")
+        cursor_x = right + 55
     return cursor_y + 155
 
 
@@ -1023,7 +1158,7 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
         "templateVersion": template_version,
         "cursiveRequested": cursive_requested,
         "cursiveGlyphCount": len(cursive_forms) if cursive_requested else 0,
-        "requiredCursiveGlyphCount": len(all_cursive_characters()) if cursive_requested else 0,
+        "requiredCursiveGlyphCount": cursive_cell_count(template_version) if cursive_requested else 0,
         "reference": reference,
         "pageCount": page_count,
         "glyphCount": len(glyphs),

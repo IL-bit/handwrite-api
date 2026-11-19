@@ -30,6 +30,7 @@ export const SUPPORTED_HANDWRITING_CHARACTERS =
 
 /** Template versions whose grid has the code symbols. */
 const TEMPLATES_WITH_CODE_CHARACTERS: ReadonlySet<string> = new Set([
+  'HW-SFF-6.0',
   'HW-SFF-5.0',
 ]);
 

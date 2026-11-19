@@ -1,0 +1,126 @@
+import type { ValidatedDocx } from '../document-processing/docx-validator.service.js';
+import type { CompilationInput, LayoutGlyph } from './compilation.types.js';
+import { DEFAULT_COMPILER_CONFIGURATION } from './compiler-configuration.js';
+import { DocumentNormalizer } from './document/document-normalizer.js';
+import { createPrototypeHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
+import { hyphenationPoints, syllableBreaks } from './layout/hyphenation.js';
+import { PageLayoutEngine } from './layout/page-layout.engine.js';
+
+function hyphenate(word: string): string {
+  const breaks = new Set(syllableBreaks(word));
+  return [...word]
+    .map((letter, index) => (breaks.has(index) ? `-${letter}` : letter))
+    .join('');
+}
+
+describe('Russian and Kyrgyz hyphenation', () => {
+  it('breaks words between syllables', () => {
+    expect(hyphenate('мама')).toBe('ма-ма');
+    expect(hyphenate('работа')).toBe('ра-бо-та');
+    expect(hyphenate('кошка')).toBe('кош-ка');
+    expect(hyphenate('молодец')).toBe('мо-ло-дец');
+    expect(hyphenate('оптимизация')).toBe('оп-ти-ми-за-ция');
+    expect(hyphenate('Бүгүн')).toBe('Бү-гүн');
+    expect(hyphenate('мектепке')).toBe('мек-теп-ке');
+  });
+
+  it('keeps й, ь, ъ with the letter before and never leaves one letter', () => {
+    expect(hyphenate('бойкий')).toBe('бой-кий');
+    expect(hyphenate('только')).toBe('толь-ко');
+    expect(hyphenate('подъезд')).toBe('подъ-езд');
+    expect(hyphenate('окно')).toBe('ок-но');
+    expect(hyphenate('яма')).toBe('яма');
+    expect(hyphenate('ырайы')).toBe('ырайы');
+  });
+
+  it('hyphenates only Cyrillic words, past their punctuation', () => {
+    expect(hyphenationPoints([...'«работа»,'])).toEqual([3, 5]);
+    expect(hyphenationPoints([...'programming'])).toEqual([]);
+    expect(hyphenationPoints([...'print(мама)'])).toEqual([]);
+  });
+});
+
+function docx(text: string): ValidatedDocx {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1134" w:right="567" w:bottom="1134" w:left="1701"/>
+    </w:sectPr>
+  </w:body>
+</w:document>`;
+  return {
+    parts: new Map([['word/document.xml', Buffer.from(xml)]]),
+    entryCount: 3,
+    uncompressedBytes: xml.length,
+  };
+}
+
+function lines(text: string): string[] {
+  const input: CompilationInput = {
+    schemaVersion: 1,
+    compilationId: 'compilation-1',
+    orderId: 'order-1',
+    orderVersion: 1,
+    sourceFileId: 'source-1',
+    sourceSha256: 'a'.repeat(64),
+    documentAnalysisId: 'analysis-1',
+    documentAnalysisVersion: 1,
+    parserVersion: 'docx-normalizer-v2',
+    renderer: { name: 'test', version: '1' },
+    pageCount: 1,
+    paperSizes: [],
+    contentCategories: ['MAIN_TEXT'],
+    handwritingProfileId: 'profile-1',
+    handwritingAsset: { id: 'asset-1', version: 1, sha256: 'b'.repeat(64) },
+    toolsByCategory: { MAIN_TEXT: 'tool-main' },
+    density: { glyphHeightMm: 5, letterSpacingMm: 0.6 },
+    compilerConfiguration: { id: 'config-1', version: 1, checksum: 'c' },
+    createdAt: '2026-11-19T00:00:00.000Z',
+  };
+  const layout = new PageLayoutEngine().layout(
+    new DocumentNormalizer().normalize(docx(text), 'a'.repeat(64)),
+    createPrototypeHandwritingAsset(),
+    DEFAULT_COMPILER_CONFIGURATION,
+    input,
+    false,
+  );
+  const byLine = new Map<string, LayoutGlyph[]>();
+  for (const page of layout.pages)
+    for (const glyph of page.glyphs) {
+      const key = `${page.pageNumber}:${glyph.baselineYMm}`;
+      byLine.set(key, [...(byLine.get(key) ?? []), glyph]);
+    }
+  return [...byLine.values()].map((glyphs) =>
+    glyphs.map((glyph) => glyph.character).join(''),
+  );
+}
+
+describe('line breaking', () => {
+  it('hyphenates a Russian word that does not fit at the end of a line', () => {
+    const result = lines(
+      Array.from({ length: 30 }, () => 'оптимизация').join(' '),
+    );
+    const hyphenated = result.filter((line) => line.endsWith('-'));
+    expect(hyphenated.length).toBeGreaterThan(0);
+    // every break is a syllable break of the word
+    const parts = new Set(['оп-', 'опти-', 'оптими-', 'оптимиза-']);
+    for (const line of hyphenated) {
+      const tail = line.slice(line.lastIndexOf('оп'));
+      expect(parts.has(tail)).toBe(true);
+    }
+    // nothing is lost: the text reads the same without the breaks
+    expect(result.join('').replaceAll('-', '')).toBe('оптимизация'.repeat(30));
+  });
+
+  it('moves English words and code to the next line whole', () => {
+    const result = lines(
+      Array.from({ length: 30 }, () => 'optimization').join(' '),
+    );
+    expect(result.length).toBeGreaterThan(1);
+    expect(result.some((line) => line.includes('-'))).toBe(false);
+    for (const line of result) expect(line.length % 12).toBe(0);
+  });
+});

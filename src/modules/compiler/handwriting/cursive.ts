@@ -1,4 +1,5 @@
 import type {
+  CursiveForm,
   HandwritingAsset,
   HandwritingGlyph,
   HandwritingGlyphVariant,
@@ -101,101 +102,245 @@ export function connectorPoints(from: Point, to: Point, steps = 8): Point[] {
   return points;
 }
 
-/** The written form of a letter joined to the previous one. */
-export interface JoinedForm {
-  strokes: HandwritingStroke[];
-  /** Where the connector from the previous letter ends, in font units. */
-  entry: { x: number; y: number };
-  /** True when the lead-in stroke was shortened. */
-  trimmed: boolean;
+type CursiveVariant = HandwritingGlyphVariant &
+  Required<Pick<HandwritingGlyphVariant, 'cursive'>>;
+
+/**
+ * Joined form for a letter's place in a word. HW-SFF-6.0 handwriting has
+ * three forms of a lowercase letter (start, middle, end of a word) and one
+ * of a capital; older handwriting has one form for every place.
+ */
+export function cursiveFormVariant(
+  glyph: HandwritingGlyph,
+  joinPrevious: boolean,
+  joinNext: boolean,
+): CursiveVariant | undefined {
+  const forms = glyph.variants.filter(
+    (variant): variant is CursiveVariant => variant.cursive !== undefined,
+  );
+  if (forms.length === 0) return undefined;
+  const formOf = (variant: CursiveVariant): CursiveForm =>
+    variant.cursive.form ?? 'medial';
+  const find = (form: CursiveForm) =>
+    forms.find((variant) => formOf(variant) === form);
+  // a one-letter word is started like any word
+  const wanted: CursiveForm = joinPrevious
+    ? joinNext
+      ? 'medial'
+      : 'final'
+    : 'initial';
+  return (
+    find(wanted) ??
+    // «ъ», «ы», «ь» have no start form: a lone one is written as an end
+    (wanted === 'initial' && !joinNext ? find('final') : undefined) ??
+    find('medial') ??
+    forms[0]
+  );
 }
 
-/** A stroke end closer than this to the entry anchor is the lead-in (em). */
-const LEAD_IN_TOLERANCE_EM = 0.03;
-/** Lead-in left before the body of the letter once shortened (em). */
-const LEAD_IN_KEEP_EM = 0.03;
-/**
- * Horizontal length of the connector to a shortened lead-in (em): the pen
- * goes from the previous exit straight to the body of the next letter.
- */
-export const JOIN_GAP_EM = 0.06;
+/** The letter as it is written: its connections made short. */
+export interface WrittenForm {
+  strokes: HandwritingStroke[];
+  /** Start of the connection from the previous letter, in font units. */
+  entry?: { x: number; y: number };
+  /** End of the connection to the next letter, in font units. */
+  exit?: { x: number; y: number };
+}
 
-const joinedCache = new WeakMap<HandwritingGlyphVariant, JoinedForm>();
+/** Widest written connection into a letter (em). */
+export const LEAD_IN_MAX_EM = 0.06;
+/** Widest written tail out of a letter (em). */
+export const TAIL_MAX_EM = 0.04;
+/** Horizontal distance between a tail and the next letter's entry (em). */
+export const JOIN_GAP_EM = 0.02;
+/**
+ * Extra horizontal room per unit of height difference between an exit and
+ * the next entry, so the joining stroke slants instead of standing upright.
+ */
+export const JOIN_SLOPE_RATIO = 0.6;
+/** Column step when looking for where the connection meets the letter (em). */
+const COLUMN_STEP_EM = 0.005;
+
+const writtenCache = new WeakMap<HandwritingGlyphVariant, WrittenForm>();
+
+type FontPoint = { x: number; y: number };
+
+/** How many stroke segments cross the vertical line at `x`. */
+function crossings(strokes: readonly HandwritingStroke[], x: number): number {
+  let count = 0;
+  for (const stroke of strokes) {
+    const points = stroke.closed
+      ? [...stroke.points, stroke.points[0]!]
+      : stroke.points;
+    for (let index = 1; index < points.length; index += 1) {
+      const a = points[index - 1]!.x;
+      const b = points[index]!.x;
+      if (a === b ? x === a : Math.min(a, b) <= x && x < Math.max(a, b))
+        count += 1;
+    }
+  }
+  return count;
+}
+
+/** Heights where the strokes cross the vertical line at `x`. */
+function heightsAt(strokes: readonly HandwritingStroke[], x: number): number[] {
+  const heights: number[] = [];
+  for (const stroke of strokes) {
+    const points = stroke.closed
+      ? [...stroke.points, stroke.points[0]!]
+      : stroke.points;
+    for (let index = 1; index < points.length; index += 1) {
+      const a = points[index - 1]!;
+      const b = points[index]!;
+      if (a.x !== b.x && Math.min(a.x, b.x) <= x && x <= Math.max(a.x, b.x))
+        heights.push(a.y + ((x - a.x) / (b.x - a.x)) * (b.y - a.y));
+    }
+  }
+  return heights;
+}
 
 /**
- * The template letter carries its own lead-in from the left dot of the
- * cell, and the previous letter already ends with its tail: written one
- * after another the join would be twice as long as in real «пропись».
- * Joined to a previous letter, the lead-in is cut a little before the left
- * edge of the letter body and the connector goes there.
+ * Vertical extent of a connection between the anchor and the column where
+ * it meets the letter body (`inner`): its ink and where it reaches the body.
  */
-export function joinedForm(
-  variant: HandwritingGlyphVariant &
-    Required<Pick<HandwritingGlyphVariant, 'cursive'>>,
+function connectionHeight(
+  strokes: readonly HandwritingStroke[],
+  anchor: FontPoint,
+  inner: number,
+): number {
+  const low = Math.min(anchor.x, inner);
+  const high = Math.max(anchor.x, inner);
+  const ys = [anchor.y];
+  for (const stroke of strokes)
+    for (const point of stroke.points)
+      if (point.x > low && point.x < high) ys.push(point.y);
+  // just inside the connection, next to the body
+  const near = inner + (anchor.x < inner ? -1e-6 : 1e-6);
+  const crossing = heightsAt(strokes, near);
+  if (crossing.length === 1) ys.push(crossing[0]!);
+  return Math.max(...ys) - Math.min(...ys);
+}
+
+/**
+ * A squeezed connection is never steeper than this (width / height): the
+ * leg of «л» that starts at the entry must stay a slanted leg.
+ */
+const MIN_SLOPE_RATIO = 0.5;
+
+/**
+ * Template letters carry connections as long as the client drew them to the
+ * marks of the cell; written one after another they leave wide gaps inside
+ * words. The connection is the part of the letter where a single line runs
+ * from the anchor to the letter body: it is squeezed horizontally to a
+ * short school-style join. Its height is kept — the leg of «л» that starts
+ * at the entry stays a leg, only steeper — nothing is cut away.
+ */
+export function writtenForm(
+  variant: CursiveVariant,
   unitsPerEm: number,
-): JoinedForm {
-  const cached = joinedCache.get(variant);
+): WrittenForm {
+  const cached = writtenCache.get(variant);
   if (cached !== undefined) return cached;
-  const entry = variant.cursive.entry;
-  const original: JoinedForm = {
-    strokes: variant.strokes,
-    entry,
-    trimmed: false,
-  };
-  const tolerance = LEAD_IN_TOLERANCE_EM * unitsPerEm;
-  const near = (point: { x: number; y: number }) =>
-    Math.hypot(point.x - entry.x, point.y - entry.y) <= tolerance;
-  const isLeadIn = (stroke: HandwritingStroke) =>
-    !stroke.closed &&
-    stroke.points.length >= 2 &&
-    (near(stroke.points[0]!) || near(stroke.points.at(-1)!));
-  const body = variant.strokes.filter((stroke) => !isLeadIn(stroke));
-  let bodyLeft = Number.POSITIVE_INFINITY;
-  for (const stroke of body)
-    for (const point of stroke.points) bodyLeft = Math.min(bodyLeft, point.x);
-  const cutX = bodyLeft - LEAD_IN_KEEP_EM * unitsPerEm;
-  if (
-    body.length === variant.strokes.length ||
-    !Number.isFinite(bodyLeft) ||
-    entry.x >= cutX
-  ) {
-    joinedCache.set(variant, original);
-    return original;
+  const { entry, exit } = variant.cursive;
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  for (const stroke of variant.strokes)
+    for (const point of stroke.points) {
+      minX = Math.min(minX, point.x);
+      maxX = Math.max(maxX, point.x);
+    }
+  const step = COLUMN_STEP_EM * unitsPerEm;
+  // where a single line stops: the connection meets the letter body there
+  let entryEnd = minX;
+  if (entry !== undefined) {
+    entryEnd = entry.x + step;
+    while (entryEnd < maxX && crossings(variant.strokes, entryEnd) <= 1)
+      entryEnd += step;
+  }
+  let exitStart = maxX;
+  if (exit !== undefined) {
+    exitStart = exit.x - step;
+    while (exitStart > minX && crossings(variant.strokes, exitStart) <= 1)
+      exitStart -= step;
   }
 
-  let newEntry: { x: number; y: number } | null = null;
-  const strokes: HandwritingStroke[] = [];
-  for (const stroke of variant.strokes) {
-    if (!isLeadIn(stroke)) {
-      strokes.push(stroke);
-      continue;
-    }
-    // walk from the body towards the entry and stop at the cut
-    const points = near(stroke.points.at(-1)!)
-      ? stroke.points
-      : [...stroke.points].reverse();
-    const kept: { x: number; y: number }[] = [];
-    for (const point of points) {
-      if (point.x >= cutX) {
-        kept.push(point);
-        continue;
-      }
-      const last = kept.at(-1);
-      if (last !== undefined) {
-        const t = (last.x - cutX) / (last.x - point.x);
-        kept.push({ x: cutX, y: last.y + (point.y - last.y) * t });
-      }
-      break;
-    }
-    if (kept.length >= 2) {
-      strokes.push({ points: kept, closed: false });
-      // the leftmost cut is where the pen comes in
-      if (newEntry === null || kept.at(-1)!.x < newEntry.x)
-        newEntry = kept.at(-1)!;
-    }
+  // x-ranges [from, to] of the connections and their squeezed widths
+  const ranges: {
+    kind: 'entry' | 'exit';
+    from: number;
+    to: number;
+    width: number;
+  }[] = [];
+  // A letter drawn as one line from end to end (no part where strokes
+  // overlap) has no separate connection: it is written as it is.
+  const singleLine =
+    entryEnd >= maxX || exitStart <= minX || entryEnd >= exitStart;
+  if (!singleLine && entry !== undefined) {
+    const width = Math.max(
+      LEAD_IN_MAX_EM * unitsPerEm,
+      MIN_SLOPE_RATIO * connectionHeight(variant.strokes, entry, entryEnd),
+    );
+    if (entryEnd - entry.x > width)
+      ranges.push({
+        kind: 'entry',
+        from: entry.x,
+        to: entryEnd,
+        width,
+      });
   }
-  const form: JoinedForm =
-    newEntry === null ? original : { strokes, entry: newEntry, trimmed: true };
-  joinedCache.set(variant, form);
+  if (!singleLine && exit !== undefined) {
+    const width = Math.max(
+      TAIL_MAX_EM * unitsPerEm,
+      MIN_SLOPE_RATIO * connectionHeight(variant.strokes, exit, exitStart),
+    );
+    if (exit.x - exitStart > width)
+      ranges.push({
+        kind: 'exit',
+        from: exitStart,
+        to: exit.x,
+        width,
+      });
+  }
+  if (ranges.length === 0) {
+    const form: WrittenForm = {
+      strokes: variant.strokes,
+      ...(entry === undefined ? {} : { entry }),
+      ...(exit === undefined ? {} : { exit }),
+    };
+    writtenCache.set(variant, form);
+    return form;
+  }
+
+  // Monotone x map: each connection range shrinks to its width; the rest of
+  // the letter keeps its shape. The body stays where it is; ink left of a
+  // squeezed entry moves right, ink right of a squeezed tail moves left.
+  const map = (x: number): number => {
+    let mapped = x;
+    for (const range of ranges) {
+      const scale = range.width / (range.to - range.from);
+      if (range.kind === 'entry') {
+        if (x <= range.from) mapped += range.to - range.width - range.from;
+        else if (x < range.to) mapped = range.to - (range.to - x) * scale;
+      } else if (x >= range.to) {
+        mapped -= range.to - range.from - range.width;
+      } else if (x > range.from) {
+        mapped = range.from + (x - range.from) * scale;
+      }
+    }
+    return mapped;
+  };
+  const move = (point: FontPoint): FontPoint => ({
+    x: map(point.x),
+    y: point.y,
+  });
+  const form: WrittenForm = {
+    strokes: variant.strokes.map((stroke) => ({
+      ...stroke,
+      points: stroke.points.map(move),
+    })),
+    ...(entry === undefined ? {} : { entry: move(entry) }),
+    ...(exit === undefined ? {} : { exit: move(exit) }),
+  };
+  writtenCache.set(variant, form);
   return form;
 }

@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 # Pure helpers: worker imports its image libraries lazily.
 from template_spec import Cell
-from worker import JOIN_GAP_EM, _attach_cursive, _joined_form, _template_qr_problem
+from worker import _attach_cursive, _cursive_form, _template_qr_problem, _written_form
 
 try:
     import cv2
@@ -285,30 +285,35 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class JoinedFormTest(unittest.TestCase):
-    """Mirrors the compiler: a joined letter keeps only a short lead-in."""
+class WrittenFormTest(unittest.TestCase):
+    """Mirrors the compiler: connections drawn to the cell marks are squeezed."""
 
-    def test_lead_in_is_cut_before_the_body(self) -> None:
-        variant = {
+    def _variant(self, form: str | None = None) -> dict:
+        cursive = {"entry": {"x": 0, "y": 714}, "exit": {"x": 600, "y": 680}}
+        if form is not None:
+            cursive["form"] = form
+        return {
             "id": "cursive",
             "strokes": [
-                {"points": [{"x": 330, "y": 500}, {"x": 200, "y": 640}, {"x": 0, "y": 714}], "closed": False},
-                {"points": [{"x": 330, "y": 500}, {"x": 300, "y": 714}, {"x": 600, "y": 680}], "closed": False},
+                {"points": [{"x": 320, "y": 500}, {"x": 320, "y": 714}, {"x": 480, "y": 714}, {"x": 480, "y": 500}], "closed": True},
+                {"points": [{"x": 320, "y": 560}, {"x": 200, "y": 640}, {"x": 0, "y": 714}], "closed": False},
+                {"points": [{"x": 480, "y": 700}, {"x": 600, "y": 680}], "closed": False},
             ],
-            "cursive": {"entry": {"x": 0, "y": 714}, "exit": {"x": 600, "y": 680}},
+            "cursive": cursive,
         }
-        strokes, entry, trimmed = _joined_form(variant)
-        self.assertTrue(trimmed)
-        self.assertAlmostEqual(entry["x"], 270)
-        self.assertEqual(min(point["x"] for stroke in strokes for point in stroke["points"]), 270)
-        self.assertGreater(JOIN_GAP_EM, 0)
 
-    def test_single_stroke_letter_is_kept(self) -> None:
-        variant = {
-            "id": "cursive",
-            "strokes": [{"points": [{"x": 0, "y": 714}, {"x": 400, "y": 714}], "closed": False}],
-            "cursive": {"entry": {"x": 0, "y": 714}, "exit": {"x": 400, "y": 714}},
-        }
-        strokes, entry, trimmed = _joined_form(variant)
-        self.assertFalse(trimmed)
-        self.assertIs(strokes, variant["strokes"])
+    def test_connections_are_squeezed_and_the_body_kept(self) -> None:
+        variant = self._variant()
+        form = _written_form(variant)
+        self.assertEqual(variant["strokes"][0]["points"], form["strokes"][0]["points"])
+        # lead-in 320 wide, 154 high → max(60, 0.5 × 154) = 77; tail 20 high → 40
+        self.assertAlmostEqual(form["entry"]["x"], 320 - 77, delta=0.5)
+        self.assertEqual([714, 640, 560][::-1], [point["y"] for point in form["strokes"][1]["points"]])
+        self.assertAlmostEqual(form["exit"]["x"], 480 + 40, delta=0.5)
+
+    def test_form_is_chosen_by_the_place_in_the_word(self) -> None:
+        glyph = {"variants": [{"id": "default", "strokes": []}, self._variant("medial"), {**self._variant("initial"), "id": "cursive-initial"}, {**self._variant("final"), "id": "cursive-final"}]}
+        self.assertEqual("cursive-initial", _cursive_form(glyph, False, True)["id"])
+        self.assertEqual("cursive", _cursive_form(glyph, True, True)["id"])
+        self.assertEqual("cursive-final", _cursive_form(glyph, True, False)["id"])
+        self.assertEqual("cursive-initial", _cursive_form(glyph, False, False)["id"])

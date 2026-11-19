@@ -13,7 +13,7 @@ import type {
 import {
   CONNECTOR_MIN_GAP_MM,
   connectorPoints,
-  joinedForm,
+  writtenForm,
   printVariants,
 } from './cursive.js';
 
@@ -159,10 +159,23 @@ function assertCursiveAnchors(anchors: unknown): void {
   if (
     typeof anchors !== 'object' ||
     anchors === null ||
-    !exactKeys(anchors, ['entry', 'exit']) ||
-    !point((anchors as CursiveAnchors).entry) ||
-    !point((anchors as CursiveAnchors).exit) ||
-    (anchors as CursiveAnchors).exit.x <= (anchors as CursiveAnchors).entry.x
+    !Object.keys(anchors).every((key) =>
+      ['entry', 'exit', 'form'].includes(key),
+    )
+  ) {
+    throw new CompilationError('INVALID_HANDWRITING_ASSET');
+  }
+  const { entry, exit, form } = anchors as CursiveAnchors;
+  // a word start has no entry; a word end and «Г», «П», «Т» have no exit
+  const entryRequired = form !== 'initial';
+  const exitRequired = form === undefined || form === 'medial';
+  if (
+    (form !== undefined && !['initial', 'medial', 'final'].includes(form)) ||
+    (entry === undefined ? entryRequired : !point(entry)) ||
+    (form === 'initial' && entry !== undefined) ||
+    (exit === undefined ? exitRequired : !point(exit)) ||
+    (form === 'final' && exit !== undefined) ||
+    (entry !== undefined && exit !== undefined && exit.x <= entry.x)
   ) {
     throw new CompilationError('INVALID_HANDWRITING_ASSET');
   }
@@ -223,9 +236,10 @@ export class HandwritingEngine {
           toolId: placement.toolId,
           strokes: [],
         };
-        const joined =
-          placement.joinPrevious === true && variant.cursive !== undefined
-            ? joinedForm(
+        // a joined form is written with its connections made short
+        const written =
+          placement.variantId !== undefined && variant.cursive !== undefined
+            ? writtenForm(
                 variant as typeof variant & {
                   cursive: NonNullable<typeof variant.cursive>;
                 },
@@ -233,7 +247,8 @@ export class HandwritingEngine {
               )
             : null;
         if (placement.joinPrevious === true && previousExit !== null) {
-          const entry = joined === null ? null : toSheet(joined.entry);
+          const entry =
+            written?.entry === undefined ? null : toSheet(written.entry);
           if (
             entry !== null &&
             Math.hypot(
@@ -257,11 +272,9 @@ export class HandwritingEngine {
           }
         }
         previousExit =
-          placement.variantId !== undefined && variant.cursive !== undefined
-            ? toSheet(variant.cursive.exit)
-            : null;
+          written?.exit === undefined ? null : toSheet(written.exit);
         for (const [strokeIndex, stroke] of (
-          joined?.strokes ?? variant.strokes
+          written?.strokes ?? variant.strokes
         ).entries()) {
           const points = stroke.points.map(toSheet);
           const polyline: Polyline = {

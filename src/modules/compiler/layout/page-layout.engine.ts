@@ -2,10 +2,12 @@ import { Injectable } from '@nestjs/common';
 import { CompilationError } from '../compilation-errors.js';
 import {
   connects,
-  cursiveVariant,
+  cursiveFormVariant,
   isCursiveLetter,
   JOIN_GAP_EM,
-  joinedForm,
+  JOIN_SLOPE_RATIO,
+  writtenForm,
+  type WrittenForm,
 } from '../handwriting/cursive.js';
 import {
   clampFontSizePt,
@@ -15,7 +17,6 @@ import type {
   CompilationInput,
   CompilerConfiguration,
   HandwritingAsset,
-  HandwritingGlyphVariant,
   LayoutGlyph,
   LayoutPage,
   NormalizedDocument,
@@ -24,12 +25,15 @@ import type {
   PageSizeMm,
 } from '../compilation.types.js';
 import { describeCharacter, withGlyphFallbacks } from './glyph-fallbacks.js';
+import { hyphenationPoints } from './hyphenation.js';
 import { notebookMetrics } from './notebook-grid.js';
 
 /** Exit of the last joined-writing letter, for the next letter to attach. */
 interface JoinPoint {
   character: string;
   exitX: number;
+  /** Height of the exit in font units. */
+  exitY: number;
 }
 
 interface Placement {
@@ -44,25 +48,25 @@ interface Placement {
   variantId?: string;
 }
 
-const extentCache = new WeakMap<
-  HandwritingGlyphVariant,
+const writtenExtentCache = new WeakMap<
+  WrittenForm,
   { minX: number; maxX: number }
 >();
 
-function variantExtent(variant: HandwritingGlyphVariant): {
-  minX: number;
-  maxX: number;
-} {
-  const cached = extentCache.get(variant);
+/** Horizontal ink extent of a joined form as written (anchors included). */
+function writtenExtent(form: WrittenForm): { minX: number; maxX: number } {
+  const cached = writtenExtentCache.get(form);
   if (cached !== undefined) return cached;
-  const xs = variant.strokes.flatMap((stroke) =>
+  const xs = form.strokes.flatMap((stroke) =>
     stroke.points.map((point) => point.x),
   );
+  if (form.entry !== undefined) xs.push(form.entry.x);
+  if (form.exit !== undefined) xs.push(form.exit.x);
   const extent =
     xs.length === 0
       ? { minX: 0, maxX: 0 }
       : { minX: Math.min(...xs), maxX: Math.max(...xs) };
-  extentCache.set(variant, extent);
+  writtenExtentCache.set(form, extent);
   return extent;
 }
 
@@ -320,12 +324,15 @@ export class PageLayoutEngine {
       character: string,
       cursor: number,
       previous: JoinPoint | null,
+      joinNext: boolean,
       metrics: TextMetrics,
     ): Placement => {
       const glyph = character === ' ' ? undefined : glyphs.get(character);
+      const joinsPrevious =
+        previous !== null && connects(previous.character, character);
       const variant =
         cursive && glyph !== undefined && isCursiveLetter(character)
-          ? cursiveVariant(glyph)
+          ? cursiveFormVariant(glyph, joinsPrevious, joinNext)
           : undefined;
       if (
         variant === undefined &&
@@ -363,30 +370,32 @@ export class PageLayoutEngine {
         };
       }
       const scale = metrics.emMm / asset.unitsPerEm;
-      const extent = variantExtent(variant);
-      const joinPrevious =
-        previous !== null && connects(previous.character, character);
-      let originX: number;
-      if (joinPrevious) {
-        const joined = joinedForm(variant, asset.unitsPerEm);
-        originX =
-          previous.exitX +
-          (joined.trimmed ? JOIN_GAP_EM * metrics.emMm : 0) -
-          joined.entry.x * scale;
-      } else {
-        originX =
-          cursor - Math.min(variant.cursive.entry.x, extent.minX) * scale;
-      }
-      const right =
-        originX + Math.max(extent.maxX, variant.cursive.exit.x) * scale;
+      const written = writtenForm(variant, asset.unitsPerEm);
+      const extent = writtenExtent(written);
+      const joinPrevious = joinsPrevious && written.entry !== undefined;
+      // the joining stroke needs room to climb or drop between the anchors
+      const joinGap = joinPrevious
+        ? JOIN_GAP_EM * metrics.emMm +
+          JOIN_SLOPE_RATIO *
+            Math.abs(previous.exitY - written.entry!.y) *
+            scale
+        : 0;
+      const originX = joinPrevious
+        ? previous.exitX + joinGap - written.entry!.x * scale
+        : cursor - extent.minX * scale;
+      const right = originX + extent.maxX * scale;
       return {
         originX,
         right,
         nextCursor: right + metrics.letterSpacingMm,
-        join: {
-          character,
-          exitX: originX + variant.cursive.exit.x * scale,
-        },
+        join:
+          written.exit === undefined
+            ? null
+            : {
+                character,
+                exitX: originX + written.exit.x * scale,
+                exitY: written.exit.y,
+              },
         joinPrevious,
         variantId: variant.id,
       };
@@ -446,63 +455,115 @@ export class PageLayoutEngine {
           const characters = [...segment].map((character) =>
             character === '\t' ? ' ' : character,
           );
-          // Dry run from x = 0 gives the width of the whole word.
-          let measureCursor = 0;
-          let measurePrevious: JoinPoint | null = null;
-          for (const character of characters) {
-            const measured = place(
+          const emit = (character: string, placed: Placement) => {
+            if (character === ' ') return;
+            glyphIndex += 1;
+            pending.push({
+              id: `glyph:${glyphIndex}`,
               character,
-              measureCursor,
-              measurePrevious,
-              metrics,
+              xMm: placed.originX,
+              heightMm: metrics.emMm,
+              category: run.category,
+              toolId,
+              dependencyKey: `block:${blockIndex + 1}`,
+              sourceReference: run.sourceReference,
+              ...(placed.variantId === undefined
+                ? {}
+                : { variantId: placed.variantId }),
+              ...(placed.joinPrevious ? { joinPrevious: true } : {}),
+            });
+            lineEmBottomMm = Math.max(
+              lineEmBottomMm,
+              metrics.emBottomOffsetMm ?? metrics.emMm,
             );
-            measureCursor = measured.nextCursor;
-            measurePrevious = measured.join;
-          }
-          const segmentWidth = measureCursor;
-          if (
-            segment.trim().length > 0 &&
-            x > lineStartX &&
-            x + segmentWidth > bounds.maxX
-          ) {
-            closeLine(metrics);
-          }
-          let previous: JoinPoint | null = null;
-          for (const character of characters) {
-            let placed = place(character, x, previous, metrics);
-            if (character !== ' ' && placed.right > bounds.maxX + 1e-9) {
-              // A word longer than the line is split; the join breaks there.
-              closeLine(metrics);
-              placed = place(character, x, null, metrics);
-            }
-            if (character !== ' ') {
-              glyphIndex += 1;
-              pending.push({
-                id: `glyph:${glyphIndex}`,
+            lineInkBottomMm = Math.max(
+              lineInkBottomMm,
+              metrics.inkBottomOffsetMm ?? metrics.emMm,
+            );
+            lineHeightMm = Math.max(lineHeightMm, metrics.lineHeightMm);
+          };
+          /** Lays out a piece of a word from `cursor` (letters joined). */
+          const piece = (
+            pieceCharacters: readonly string[],
+            cursor: number,
+          ) => {
+            const placements: { character: string; placed: Placement }[] = [];
+            let previous: JoinPoint | null = null;
+            let right = cursor;
+            for (const [index, character] of pieceCharacters.entries()) {
+              const next = pieceCharacters[index + 1];
+              const placed = place(
                 character,
-                xMm: placed.originX,
-                heightMm: metrics.emMm,
-                category: run.category,
-                toolId,
-                dependencyKey: `block:${blockIndex + 1}`,
-                sourceReference: run.sourceReference,
-                ...(placed.variantId === undefined
-                  ? {}
-                  : { variantId: placed.variantId }),
-                ...(placed.joinPrevious ? { joinPrevious: true } : {}),
-              });
-              lineEmBottomMm = Math.max(
-                lineEmBottomMm,
-                metrics.emBottomOffsetMm ?? metrics.emMm,
+                cursor,
+                previous,
+                cursive && next !== undefined && connects(character, next),
+                metrics,
               );
-              lineInkBottomMm = Math.max(
-                lineInkBottomMm,
-                metrics.inkBottomOffsetMm ?? metrics.emMm,
-              );
-              lineHeightMm = Math.max(lineHeightMm, metrics.lineHeightMm);
+              placements.push({ character, placed });
+              if (character !== ' ') right = Math.max(right, placed.right);
+              cursor = placed.nextCursor;
+              previous = placed.join;
             }
-            x = placed.nextCursor;
-            previous = placed.join;
+            return { placements, right, nextCursor: cursor };
+          };
+          const fits = (right: number) => right <= bounds.maxX + 1e-9;
+          const write = (laid: ReturnType<typeof piece>) => {
+            for (const { character, placed } of laid.placements)
+              emit(character, placed);
+            x = laid.nextCursor;
+          };
+          if (segment.trim().length === 0) {
+            write(piece(characters, x));
+            continue;
+          }
+          let rest = characters;
+          while (rest.length > 0) {
+            const whole = piece(rest, x);
+            if (fits(whole.right)) {
+              write(whole);
+              break;
+            }
+            // Russian / Kyrgyz: the longest start of the word that fits with
+            // a hyphen stays on this line; other words move whole.
+            let hyphenated: ReturnType<typeof piece> | null = null;
+            let breakAt = 0;
+            if (glyphs.has('-')) {
+              for (const point of hyphenationPoints(rest).reverse()) {
+                const candidate = piece([...rest.slice(0, point), '-'], x);
+                if (fits(candidate.right)) {
+                  hyphenated = candidate;
+                  breakAt = point;
+                  break;
+                }
+              }
+            }
+            if (hyphenated !== null) {
+              write(hyphenated);
+              closeLine(metrics);
+              rest = rest.slice(breakAt);
+              continue;
+            }
+            if (x > lineStartX) {
+              closeLine(metrics);
+              continue;
+            }
+            // A word longer than the whole line is split where it overflows;
+            // the join breaks there.
+            let previous: JoinPoint | null = null;
+            for (const [index, character] of rest.entries()) {
+              const next = rest[index + 1];
+              const joinNext =
+                cursive && next !== undefined && connects(character, next);
+              let placed = place(character, x, previous, joinNext, metrics);
+              if (character !== ' ' && !fits(placed.right) && x > lineStartX) {
+                closeLine(metrics);
+                placed = place(character, x, null, joinNext, metrics);
+              }
+              emit(character, placed);
+              x = placed.nextCursor;
+              previous = placed.join;
+            }
+            break;
           }
         }
       }

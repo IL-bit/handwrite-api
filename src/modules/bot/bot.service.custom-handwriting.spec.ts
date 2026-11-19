@@ -166,7 +166,7 @@ describe('custom handwriting wizard', () => {
     );
     expect(response.text).toContain('2 из 5');
     expect(response.text).toContain('масштабе 100%');
-    expect(response.text).toContain('11 страниц');
+    expect(response.text).toContain('15 страниц');
     expect(response.document?.filename).toBe(
       'handwriting-template-Мой-почерк.pdf',
     );
