@@ -47,7 +47,7 @@ function handwritingProblemLabel(code: string): string {
     CONTROL_TEXT_EMPTY: 'не заполнено контрольное предложение',
     TOO_MANY_OBJECTS: 'в ячейке слишком много посторонних штрихов',
     PAGE_COUNT_MISMATCH:
-      'в PDF не все страницы шаблона (в новом — 15) или есть лишние',
+      'в PDF не все страницы шаблона (в новом — 11) или есть лишние',
     CURSIVE_ANCHOR_MISSING:
       'у буквы прописи нет соединения: начни у левой точки на линии и закончи у правой, если они есть в клетке',
     CURSIVE_TOO_WIDE:
