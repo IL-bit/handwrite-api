@@ -317,3 +317,25 @@ class WrittenFormTest(unittest.TestCase):
         self.assertEqual("cursive", _cursive_form(glyph, True, True)["id"])
         self.assertEqual("cursive-final", _cursive_form(glyph, True, False)["id"])
         self.assertEqual("cursive-initial", _cursive_form(glyph, False, False)["id"])
+
+
+@unittest.skipUnless(DEPENDENCIES_AVAILABLE, "handwriting engine dependencies are not installed")
+class SmallCursiveCellTest(unittest.TestCase):
+    def test_small_cell_letter_lands_on_the_print_baseline(self) -> None:
+        # HW-SFF-6.0 middle form: 28 × 30 mm, baseline 21 mm under the top
+        page = blank_page()
+        x, y = 30.0, 50.0
+        baseline = y + 21
+        cv2.line(page, px(x + 3.5, baseline), px(x + 9, baseline - 7), 0, 5)
+        cv2.line(page, px(x + 9, baseline - 7), px(x + 15, baseline), 0, 5)
+        cv2.line(page, px(x + 15, baseline), px(x + 24.5, baseline - 1), 0, 5)
+        small = Cell("м", x, y, 28.0, 30.0, 21.0, "medial")
+
+        form, problem = _extract_cursive(page, small, cv2, np, skeletonize)
+
+        self.assertIsNone(problem)
+        assert form is not None
+        self.assertEqual("medial", form["cursive"]["form"])
+        # same baseline (≈ 714 units) as a print glyph or a 33 mm cursive cell
+        self.assertAlmostEqual(form["cursive"]["entry"]["y"], 714, delta=40)
+        self.assertLess(form["cursive"]["entry"]["x"], form["cursive"]["exit"]["x"])

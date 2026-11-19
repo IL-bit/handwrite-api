@@ -75,9 +75,20 @@ def has_exit(form: str) -> bool:
 CURSIVE_CELL_WIDTH_MM = 56.0
 CURSIVE_COLUMNS = 3
 CURSIVE_ROWS = 6
-# HW-SFF-6.0: narrower cells with a mark on each side that has a join.
-FORM_CELL_WIDTH_MM = 44.0
-FORM_GAP_MM = 4.0
+# HW-SFF-6.0: small cells, a mark on each side that has a join, 3.5 mm from
+# the edge. 21 mm between the marks is a letter with short joins at the
+# x-height of 7 mm — a joined letter stretched across a wide cell came out
+# far too big. Two lowercase letters (3 forms each) or six capitals a row.
+FORM_CELL_WIDTH_MM = 28.0
+FORM_CELL_HEIGHT_MM = 30.0
+# 21 mm under the cell top: 14 mm of the standard crop above the baseline
+# for capitals and ascenders, 9 mm below for descender loops.
+FORM_BASELINE_MM = 21.0
+FORM_GAP_X_MM = 2.5
+FORM_GAP_Y_MM = 3.0
+FORM_COLUMNS = 6
+FORM_ROWS = 7
+FORM_MARK_INSET_MM = 3.5
 # Entry/exit marks on the baseline, measured from the cell's left/right edge.
 CURSIVE_MARK_INSET_MM = 4.0
 
@@ -179,61 +190,58 @@ def _cursive_cells_for(characters: tuple[str, ...]) -> tuple[Cell, ...]:
     return tuple(cells)
 
 
-def _form_cells(slots: tuple[tuple[str, str] | None, ...], columns: int) -> tuple[Cell, ...]:
-    """HW-SFF-6.0 cursive cells; a None slot leaves its place empty."""
-    cell_height = 33.0
-    gap_y = 4.0
-    left = (210.0 - columns * FORM_CELL_WIDTH_MM - (columns - 1) * FORM_GAP_MM) / 2
+def _form_cells(rows: list[tuple[tuple[str, str] | None, ...]]) -> tuple[Cell, ...]:
+    """HW-SFF-6.0 cursive cells, one page; a None slot leaves its place empty."""
+    left = (PAGE_WIDTH_MM - FORM_COLUMNS * FORM_CELL_WIDTH_MM - (FORM_COLUMNS - 1) * FORM_GAP_X_MM) / 2
     top = 42.0
     cells: list[Cell] = []
-    for index, slot in enumerate(slots):
-        if slot is None:
-            continue
-        character, form = slot
-        x = left + (index % columns) * (FORM_CELL_WIDTH_MM + FORM_GAP_MM)
-        y = top + (index // columns) * (cell_height + gap_y)
-        cells.append(Cell(character, x, y, FORM_CELL_WIDTH_MM, cell_height, 24.0, form))
+    for row_index, row in enumerate(rows):
+        for column, slot in enumerate(row):
+            if slot is None:
+                continue
+            character, form = slot
+            x = left + column * (FORM_CELL_WIDTH_MM + FORM_GAP_X_MM)
+            y = top + row_index * (FORM_CELL_HEIGHT_MM + FORM_GAP_Y_MM)
+            cells.append(Cell(character, x, y, FORM_CELL_WIDTH_MM, FORM_CELL_HEIGHT_MM, FORM_BASELINE_MM, form))
     return tuple(cells)
 
 
 def _form_pages(first_page: int) -> list[TemplatePage]:
-    """HW-SFF-6.0: a row per lowercase letter (start · middle · end of a
-    word), then the capitals three to a row."""
-    result: list[TemplatePage] = []
+    """HW-SFF-6.0: rows of two lowercase letters (start · middle · end of a
+    word each), then the capitals six to a row, seven rows a page."""
     lowercase_title, lowercase = CURSIVE_GROUPS[0]
     capitals_title, capitals = CURSIVE_GROUPS[1]
-    rows = [
+    letter_forms = [
         tuple(
             None if form == FORM_INITIAL and letter in NO_INITIAL_FORM else (letter, form)
             for form in LOWERCASE_FORMS
         )
         for letter in lowercase
     ]
-    chunks = [rows[offset : offset + CURSIVE_ROWS] for offset in range(0, len(rows), CURSIVE_ROWS)]
+    per_row = FORM_COLUMNS // len(LOWERCASE_FORMS)
+    rows: list[tuple[str, tuple[tuple[str, str] | None, ...]]] = [
+        (lowercase_title, tuple(slot for forms in letter_forms[offset : offset + per_row] for slot in forms))
+        for offset in range(0, len(letter_forms), per_row)
+    ]
+    capital_slots = [
+        (letter, FORM_ALONE if letter in NON_CONNECTING_CAPITALS else FORM_INITIAL) for letter in capitals
+    ]
+    rows += [
+        (capitals_title, tuple(capital_slots[offset : offset + FORM_COLUMNS]))
+        for offset in range(0, len(capital_slots), FORM_COLUMNS)
+    ]
+    chunks = [rows[offset : offset + FORM_ROWS] for offset in range(0, len(rows), FORM_ROWS)]
+    result: list[TemplatePage] = []
     for index, chunk in enumerate(chunks):
-        slots = tuple(slot for row in chunk for slot in row)
+        names = tuple(dict.fromkeys(title for title, _ in chunk))
+        short = ", ".join(name.split(": ", 1)[-1].replace(" буквы", "") for name in names)
         result.append(
             TemplatePage(
-                first_page + len(result),
-                f"{lowercase_title} · {index + 1}/{len(chunks)}",
-                _form_cells(slots, len(LOWERCASE_FORMS)),
+                first_page + index,
+                f"Пропись {index + 1}/{len(chunks)}: {short}",
+                _form_cells([row for _, row in chunk]),
                 cursive=True,
-                groups=(lowercase_title,),
-            )
-        )
-    per_page = CURSIVE_COLUMNS * CURSIVE_ROWS
-    for offset in range(0, len(capitals), per_page):
-        chunk = capitals[offset : offset + per_page]
-        slots = tuple(
-            (letter, FORM_ALONE if letter in NON_CONNECTING_CAPITALS else FORM_INITIAL) for letter in chunk
-        )
-        result.append(
-            TemplatePage(
-                first_page + len(result),
-                f"{capitals_title} · {offset // per_page + 1}",
-                _form_cells(slots, CURSIVE_COLUMNS),
-                cursive=True,
-                groups=(capitals_title,),
+                groups=names,
             )
         )
     return result
@@ -312,7 +320,8 @@ def cursive_cell_count(version: str = TEMPLATE_VERSION) -> int:
 
 
 def version_for_page_count(page_count: int) -> str | None:
-    """Fallback when no page QR can be read: versions differ in page count."""
+    """Fallback when no page QR can be read. HW-SFF-6.0 and 5.0 both have
+    11 pages: the current version wins (a page QR normally tells them apart)."""
     for version in TEMPLATE_VERSIONS:
         if template_page_count(version) == page_count:
             return version
@@ -326,9 +335,6 @@ def assert_spec() -> None:
     cursive = all_cursive_characters()
     if len(cursive) != len(set(cursive)) or not set(cursive) <= set(characters):
         raise RuntimeError("Cursive letters must be unique print characters")
-    counts = [template_page_count(version) for version in TEMPLATE_VERSIONS]
-    if len(counts) != len(set(counts)):
-        raise RuntimeError("Template versions must differ in page count")
     marker_top = PAGE_HEIGHT_MM - MARKER_MARGIN_MM - MARKER_SIZE_MM
     for top in CONTROL_TOPS_MM:
         if top + CONTROL_BOX_TOP_OFFSET_MM + CONTROL_BOX_HEIGHT_MM > marker_top:

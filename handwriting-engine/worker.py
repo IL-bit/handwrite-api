@@ -20,6 +20,7 @@ from template_spec import (
     CONTROL_BOX_TOP_OFFSET_MM,
     CONTROL_SENTENCES,
     CURSIVE_MARK_INSET_MM,
+    FORM_MARK_INSET_MM,
     FORM_ALONE,
     FORM_FINAL,
     FORM_INITIAL,
@@ -221,11 +222,11 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
             document.setFillColor(light)
             document.setFont(font_name, 8)
             if cell.form == FORM_INITIAL and cell.character.isupper():
-                label = f"{cell.character} · соединение справа"
+                label = cell.character
             elif cell.form in FORM_TITLES:
                 label = f"{cell.character} · {FORM_TITLES[cell.form]}"
             elif cell.form == FORM_ALONE:
-                label = f"{cell.character} · без соединения"
+                label = f"{cell.character} · отдельно"
             else:
                 label = f"{cell.character} · U+{ord(cell.character):04X}"
             document.drawString(x + 2 * mm, bottom + height - 5 * mm, label)
@@ -236,10 +237,11 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
                 document.line(x + 2 * mm, x_height, x + width - 2 * mm, x_height)
                 document.setDash()
                 # where the entry stroke starts and (HW-SFF-6.0) where the exit ends
+                inset = _mark_inset_mm(cell) * mm
                 if has_entry(cell.form):
-                    document.circle(x + CURSIVE_MARK_INSET_MM * mm, baseline, 0.6 * mm, fill=1, stroke=0)
+                    document.circle(x + inset, baseline, 0.6 * mm, fill=1, stroke=0)
                 if cell.form != FORM_LEGACY and has_exit(cell.form):
-                    document.circle(x + width - CURSIVE_MARK_INSET_MM * mm, baseline, 0.6 * mm, fill=1, stroke=0)
+                    document.circle(x + width - inset, baseline, 0.6 * mm, fill=1, stroke=0)
         document.showPage()
 
     if not control_on_first_page:
@@ -589,6 +591,16 @@ CURSIVE_MIN_SPAN_MM = 3.0
 CURSIVE_MAX_WIDTH_MM = 40.0
 
 
+def _mark_inset_mm(cell: Any) -> float:
+    """Distance of the join marks from the cell edge (HW-SFF-6.0 cells are small)."""
+    return CURSIVE_MARK_INSET_MM if cell.form == FORM_LEGACY else FORM_MARK_INSET_MM
+
+
+# Print cell geometry: cursive glyphs share its frame (scale and baseline).
+PRINT_CELL_HEIGHT_MM = 33.0
+PRINT_BASELINE_MM = 24.0
+
+
 def _print_crop_width_px(aligned: Any) -> int:
     """Width of a print-cell crop: cursive x units use the same scale."""
     pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
@@ -624,7 +636,12 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
     if ys.max() >= clean.shape[0] - 1:
         return None, "GLYPH_TOUCHES_BORDER"
     print_width = _print_crop_width_px(aligned)
-    frame = (y_offset, standard_height, print_width)
+    pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
+    # A cell lower than a print cell (HW-SFF-6.0) is mapped into the print
+    # frame: same height in mm per font unit, baselines at the same place.
+    frame_height = int(round((PRINT_CELL_HEIGHT_MM - STANDARD_TOP_INSET_MM - STANDARD_BOTTOM_INSET_MM) * pixels_per_mm_y))
+    frame_offset = y_offset + int(round((cell.baseline_mm - PRINT_BASELINE_MM) * pixels_per_mm_y))
+    frame = (frame_offset, frame_height, print_width)
     strokes = _trace_skeleton(clean, cv2, np, skeletonize, frame)
     if not strokes:
         return None, "VECTORIZATION_FAILED"
@@ -635,7 +652,7 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
     if (xs.max() - xs.min() + 1) / pixels_per_mm_x > CURSIVE_MAX_WIDTH_MM:
         return None, "CURSIVE_TOO_WIDE"
     baseline_y = y_offset + (cell.baseline_mm - STANDARD_TOP_INSET_MM) * pixels_per_mm_y
-    entry_mark_x = (CURSIVE_MARK_INSET_MM - 2.2) * pixels_per_mm_x
+    entry_mark_x = (_mark_inset_mm(cell) - 2.2) * pixels_per_mm_x
     # Joins run on the baseline or, after «о», «в», at the x-height.
     band_top = baseline_y - (CURSIVE_X_HEIGHT_MM + CURSIVE_ANCHOR_BAND_MM) * pixels_per_mm_y
     band_bottom = baseline_y + CURSIVE_ANCHOR_BAND_MM * pixels_per_mm_y
@@ -665,7 +682,7 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
         y, x = point
         return {
             "x": round(float(x) / max(print_width - 1, 1) * UNITS_PER_EM, 3),
-            "y": round(float(y - y_offset) / max(standard_height - 1, 1) * UNITS_PER_EM, 3),
+            "y": round(float(y - frame_offset) / max(frame_height - 1, 1) * UNITS_PER_EM, 3),
         }
 
     anchors: dict[str, Any] = {}
