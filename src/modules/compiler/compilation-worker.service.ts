@@ -150,11 +150,34 @@ function parseInput(value: Prisma.JsonValue): CompilationInput {
     (input.pageGeometry !== undefined &&
       (typeof input.pageGeometry !== 'object' ||
         input.pageGeometry === null ||
-        !exactKeys(input.pageGeometry, [
-          'widthMm',
-          'heightMm',
-          'ignoreDocumentMargins',
-        ]) ||
+        !(
+          exactKeys(input.pageGeometry, [
+            'widthMm',
+            'heightMm',
+            'ignoreDocumentMargins',
+          ]) ||
+          exactKeys(input.pageGeometry, [
+            'widthMm',
+            'heightMm',
+            'ignoreDocumentMargins',
+            'grid',
+          ])
+        ) ||
+        (input.pageGeometry.grid !== undefined &&
+          (typeof input.pageGeometry.grid !== 'object' ||
+            input.pageGeometry.grid === null ||
+            !exactKeys(input.pageGeometry.grid, [
+              'lineHeightMm',
+              'paragraphSpacingMm',
+              'xHeightMm',
+              'maxAscentMm',
+            ]) ||
+            Object.values(input.pageGeometry.grid).some(
+              (value) => !Number.isFinite(value) || value < 0 || value > 100,
+            ) ||
+            input.pageGeometry.grid.lineHeightMm <= 0 ||
+            input.pageGeometry.grid.xHeightMm <= 0 ||
+            input.pageGeometry.grid.maxAscentMm <= 0)) ||
         !Number.isFinite(input.pageGeometry.widthMm) ||
         !Number.isFinite(input.pageGeometry.heightMm) ||
         input.pageGeometry.widthMm < 50 ||

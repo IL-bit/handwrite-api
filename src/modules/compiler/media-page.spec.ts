@@ -84,6 +84,15 @@ function layout(
   );
 }
 
+/** Left edge of the first glyph's ink: notebook letters are set by ink. */
+function inkLeft(result: PageLayout): number {
+  const glyph = result.pages[0]!.glyphs[0]!;
+  const source = createPrototypeHandwritingAsset().glyphs.find(
+    (candidate) => candidate.unicodeSequence === glyph.character,
+  )!;
+  return glyph.xMm + (source.boundingBox.minX / 1000) * glyph.heightMm;
+}
+
 const paragraph = (text: string, ind = '') =>
   `<w:p>${ind === '' ? '' : `<w:pPr>${ind}</w:pPr>`}<w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`;
 
@@ -100,7 +109,7 @@ describe('A5 media page (sheets and notebooks)', () => {
       maxX: 135,
       maxY: 190,
     });
-    expect(result.pages[0]?.glyphs[0]?.xMm).toBeCloseTo(0, 6);
+    expect(inkLeft(result)).toBeCloseTo(0, 6);
   });
 
   it('keeps the plotter strips but not the Word margins', () => {
@@ -120,7 +129,7 @@ describe('A5 media page (sheets and notebooks)', () => {
       { pageGeometry: { ...A5 } },
     );
 
-    expect(result.pages[0]?.glyphs[0]?.xMm).toBeCloseTo(10.001 - 4.992, 2);
+    expect(inkLeft(result)).toBeCloseTo(10.001 - 4.992, 2);
   });
 
   it('a negative indent stops at the left edge', () => {
@@ -128,7 +137,7 @@ describe('A5 media page (sheets and notebooks)', () => {
       pageGeometry: { ...A5 },
     });
 
-    expect(result.pages[0]?.glyphs[0]?.xMm).toBeCloseTo(0, 6);
+    expect(inkLeft(result)).toBeCloseTo(0, 6);
   });
 
   it('a landscape document still becomes a portrait A5 page', () => {
@@ -153,6 +162,153 @@ describe('A5 media page (sheets and notebooks)', () => {
     expect(result.pages[0]?.sizeMm.width).toBeCloseTo(210, 1);
     expect(result.pages[0]?.sizeMm.height).toBeCloseTo(297, 1);
     expect(result.pages[0]?.printableBounds.minX).toBeCloseTo(30.003, 2);
+  });
+});
+
+/**
+ * Handwriting measured like a filled template: lowercase ink 400..700
+ * (x-height 300 units, baseline 700), capitals 200..700, «у» down to 850.
+ */
+function notebookAsset(): HandwritingAsset {
+  const asset = createPrototypeHandwritingAsset();
+  asset.glyphs = asset.glyphs.map((glyph) => {
+    const character = glyph.unicodeSequence;
+    const top = character !== character.toLowerCase() ? 200 : 400;
+    const bottom = character === 'у' ? 850 : 700;
+    return {
+      ...glyph,
+      advanceWidth: 500,
+      boundingBox: { minX: 100, minY: top, maxX: 400, maxY: bottom },
+      variants: [
+        {
+          id: 'default',
+          strokes: [
+            {
+              closed: false,
+              points: [
+                { x: 100, y: bottom },
+                { x: 250, y: top },
+                { x: 400, y: 700 },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+  });
+  return asset;
+}
+
+/** Handwriting baseline of a placed glyph on the sheet, mm. */
+function handwritingBaseline(glyph: {
+  baselineYMm: number;
+  heightMm: number;
+}): number {
+  return glyph.baselineYMm - glyph.heightMm + (700 / 1000) * glyph.heightMm;
+}
+
+describe('notebook grid (A5)', () => {
+  const words = (count: number) =>
+    Array.from({ length: count }, () => 'слову').join(' ');
+
+  it('a lowercase letter is one 5 mm cell, the baseline is the bottom of the first line', () => {
+    const result = layout(
+      document(paragraph('мама')),
+      {
+        pageGeometry: { ...A5 },
+      },
+      notebookAsset(),
+    );
+    const glyph = result.pages[0]!.glyphs[0]!;
+
+    // x-height 300 units → 5 mm; capitals (500 units) then reach 8.3 mm
+    expect((300 / 1000) * glyph.heightMm).toBeCloseTo(5, 6);
+    expect(handwritingBaseline(glyph)).toBeCloseTo(10, 6);
+  });
+
+  it('lines follow every 10 mm and a paragraph adds one 5 mm cell', () => {
+    const result = layout(
+      document(paragraph(words(20)) + paragraph('мама')),
+      { pageGeometry: { ...A5 } },
+      notebookAsset(),
+    );
+    const baselines = [
+      ...new Set(
+        result.pages[0]!.glyphs.map((glyph) =>
+          Number(handwritingBaseline(glyph).toFixed(6)),
+        ),
+      ),
+    ];
+
+    const firstParagraph = baselines.slice(0, -1);
+    firstParagraph.forEach((baseline, index) =>
+      expect(baseline).toBeCloseTo(10 * (index + 1), 6),
+    );
+    expect(baselines.at(-1)).toBeCloseTo(10 * baselines.length + 5, 6);
+  });
+
+  it('ignores the Word font size', () => {
+    const big = layout(
+      document(
+        '<w:p><w:r><w:rPr><w:sz w:val="56"/></w:rPr><w:t>мама</w:t></w:r></w:p>',
+      ),
+      { pageGeometry: { ...A5 } },
+      notebookAsset(),
+    );
+    const normal = layout(
+      document(paragraph('мама')),
+      {
+        pageGeometry: { ...A5 },
+      },
+      notebookAsset(),
+    );
+
+    expect(big.pages[0]!.glyphs[0]!.heightMm).toBeCloseTo(
+      normal.pages[0]!.glyphs[0]!.heightMm,
+      6,
+    );
+  });
+
+  it('shrinks the handwriting when capitals would rise above the line top', () => {
+    const asset = notebookAsset();
+    const capital = asset.glyphs.find(
+      (glyph) => glyph.unicodeSequence === 'Б',
+    )!;
+    capital.variants[0]!.strokes[0]!.points[1]!.y = 50; // 650 units tall
+    const result = layout(
+      document(paragraph('Бык')),
+      {
+        pageGeometry: { ...A5 },
+      },
+      asset,
+    );
+    const glyph = result.pages[0]!.glyphs[0]!;
+
+    // ascent 650 units must fit into the 10 mm line → x-height < 5 mm
+    expect((650 / 1000) * glyph.heightMm).toBeCloseTo(10, 6);
+    expect((300 / 1000) * glyph.heightMm).toBeLessThan(5);
+    expect(handwritingBaseline(glyph)).toBeCloseTo(10, 6);
+  });
+
+  it('puts as many lines on a page as fit with their descenders', () => {
+    const result = layout(
+      document(paragraph(words(400))),
+      {
+        pageGeometry: { ...A5 },
+      },
+      notebookAsset(),
+    );
+    const firstPage = result.pages[0]!.glyphs;
+    const lowest = Math.max(
+      ...firstPage.map(
+        (glyph) => handwritingBaseline(glyph) + (150 / 1000) * glyph.heightMm,
+      ),
+    );
+
+    expect(result.pages.length).toBeGreaterThan(1);
+    expect(lowest).toBeLessThanOrEqual(190 + 1e-9);
+    // 18 lines: baseline 180 + the «у» tail (2.5 mm) fits, line 19 would not
+    expect(Math.max(...firstPage.map(handwritingBaseline))).toBeCloseTo(180, 6);
   });
 });
 

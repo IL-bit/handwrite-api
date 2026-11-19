@@ -13,6 +13,7 @@ import type {
 import {
   CONNECTOR_MIN_GAP_MM,
   connectorPoints,
+  joinedForm,
   printVariants,
 } from './cursive.js';
 
@@ -222,11 +223,17 @@ export class HandwritingEngine {
           toolId: placement.toolId,
           strokes: [],
         };
+        const joined =
+          placement.joinPrevious === true && variant.cursive !== undefined
+            ? joinedForm(
+                variant as typeof variant & {
+                  cursive: NonNullable<typeof variant.cursive>;
+                },
+                asset.unitsPerEm,
+              )
+            : null;
         if (placement.joinPrevious === true && previousExit !== null) {
-          const entry =
-            variant.cursive === undefined
-              ? null
-              : toSheet(variant.cursive.entry);
+          const entry = joined === null ? null : toSheet(joined.entry);
           if (
             entry !== null &&
             Math.hypot(
@@ -253,7 +260,9 @@ export class HandwritingEngine {
           placement.variantId !== undefined && variant.cursive !== undefined
             ? toSheet(variant.cursive.exit)
             : null;
-        for (const [strokeIndex, stroke] of variant.strokes.entries()) {
+        for (const [strokeIndex, stroke] of (
+          joined?.strokes ?? variant.strokes
+        ).entries()) {
           const points = stroke.points.map(toSheet);
           const polyline: Polyline = {
             sourceId: `${placement.id}:stroke:${strokeIndex + 1}`,

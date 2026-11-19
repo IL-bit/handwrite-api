@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 # Pure helpers: worker imports its image libraries lazily.
 from template_spec import Cell
-from worker import _attach_cursive, _template_qr_problem
+from worker import JOIN_GAP_EM, _attach_cursive, _joined_form, _template_qr_problem
 
 try:
     import cv2
@@ -283,3 +283,32 @@ class AttachCursiveTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JoinedFormTest(unittest.TestCase):
+    """Mirrors the compiler: a joined letter keeps only a short lead-in."""
+
+    def test_lead_in_is_cut_before_the_body(self) -> None:
+        variant = {
+            "id": "cursive",
+            "strokes": [
+                {"points": [{"x": 330, "y": 500}, {"x": 200, "y": 640}, {"x": 0, "y": 714}], "closed": False},
+                {"points": [{"x": 330, "y": 500}, {"x": 300, "y": 714}, {"x": 600, "y": 680}], "closed": False},
+            ],
+            "cursive": {"entry": {"x": 0, "y": 714}, "exit": {"x": 600, "y": 680}},
+        }
+        strokes, entry, trimmed = _joined_form(variant)
+        self.assertTrue(trimmed)
+        self.assertAlmostEqual(entry["x"], 270)
+        self.assertEqual(min(point["x"] for stroke in strokes for point in stroke["points"]), 270)
+        self.assertGreater(JOIN_GAP_EM, 0)
+
+    def test_single_stroke_letter_is_kept(self) -> None:
+        variant = {
+            "id": "cursive",
+            "strokes": [{"points": [{"x": 0, "y": 714}, {"x": 400, "y": 714}], "closed": False}],
+            "cursive": {"entry": {"x": 0, "y": 714}, "exit": {"x": 400, "y": 714}},
+        }
+        strokes, entry, trimmed = _joined_form(variant)
+        self.assertFalse(trimmed)
+        self.assertIs(strokes, variant["strokes"])
