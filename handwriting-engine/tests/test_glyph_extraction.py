@@ -216,6 +216,29 @@ class CursiveExtractionTest(unittest.TestCase):
         assert form is not None
         self.assertLess(form["cursive"]["exit"]["y"], form["cursive"]["entry"]["y"])
 
+    def test_descender_loop_close_to_the_frame_is_kept(self) -> None:
+        # «д», «у»: the loop goes 7.5 mm below the baseline, 1.5 mm above the frame
+        page = blank_page()
+        joined_letter(page)
+        x, y = CURSIVE_CELL[0], CURSIVE_CELL[1]
+        baseline = y + 24
+        cv2.line(page, px(x + 16, baseline), px(x + 14, baseline + 7.5), 0, 5)
+        cv2.line(page, px(x + 14, baseline + 7.5), px(x + 18, baseline + 3), 0, 5)
+
+        form, problem = _extract_cursive(page, cursive_cell("д"), cv2, np, skeletonize)
+
+        self.assertIsNone(problem)
+        assert form is not None
+
+    def test_wide_capital_with_its_entry_stroke_is_one_letter(self) -> None:
+        # «Ю», «Ө» with a long entry stroke reach about 33 mm
+        page = blank_page()
+        joined_letter(page, exit_dx=37.0)
+
+        _, problem = _extract_cursive(page, cursive_cell("Ю"), cv2, np, skeletonize)
+
+        self.assertIsNone(problem)
+
     def test_a_row_of_the_same_letter_is_rejected(self) -> None:
         # «аааааааа» across the whole line would be stored as one «а»
         page = blank_page()
