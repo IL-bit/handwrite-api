@@ -21,6 +21,10 @@ import {
 import { PrismaService } from '../../database/prisma.service.js';
 import type { Point, ToolpathCommand } from '../compiler/compilation.types.js';
 import { sha256, stableJson } from '../compiler/compiler-configuration.js';
+import {
+  decodeToolpathArtifact,
+  TOOLPATH_ARTIFACT_SCHEMA_VERSION,
+} from '../compiler/toolpath/toolpath-artifact.js';
 import { STORAGE_PORT, type StoragePort } from '../storage/storage.port.js';
 import {
   parsePlotterProfileConfiguration,
@@ -69,6 +73,15 @@ interface StoredProductionArtifact {
 }
 
 function parseToolpath(value: unknown): ToolpathCommand[] {
+  // schema 2 is compact; schema 1 (older compilations) lists every command
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'schemaVersion' in value &&
+    value.schemaVersion === TOOLPATH_ARTIFACT_SCHEMA_VERSION
+  ) {
+    return decodeToolpathArtifact(value);
+  }
   if (
     typeof value !== 'object' ||
     value === null ||

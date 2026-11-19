@@ -16,6 +16,7 @@ import {
   writtenForm,
   printVariants,
 } from './cursive.js';
+import { GLYPH_SIMPLIFY_MM, simplifyPoints } from './simplify-points.js';
 
 const MAX_ASSET_GLYPHS = 512;
 const MAX_VARIANTS_PER_GLYPH = 8;
@@ -276,7 +277,10 @@ export class HandwritingEngine {
         for (const [strokeIndex, stroke] of (
           written?.strokes ?? variant.strokes
         ).entries()) {
-          const points = stroke.points.map(toSheet);
+          const points = simplifyPoints(
+            stroke.points.map(toSheet),
+            GLYPH_SIMPLIFY_MM,
+          );
           const polyline: Polyline = {
             sourceId: `${placement.id}:stroke:${strokeIndex + 1}`,
             sourceReference: placement.sourceReference,
