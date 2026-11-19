@@ -13,6 +13,8 @@ import {
   ContentCategory,
   DocumentAnalysisStatus,
   DrawingAssessmentStatus,
+  DrawingComplexity,
+  DrawingType,
   HandwritingAssetStatus,
   HandwritingPreparationStatus,
   HandwritingProfileStatus,
@@ -241,12 +243,27 @@ export class PricingApplicationService {
             (analysis.contentSummary as Record<string, unknown>).embeddedImages,
           )
         : 0;
-    const confirmedDrawings = analysis.drawingAssessments.filter(
-      (assessment) => assessment.status === DrawingAssessmentStatus.CONFIRMED,
-    );
-    if (confirmedDrawings.length !== embeddedImages) {
-      throw new ConflictException('DRAWING_ASSESSMENT_INCOMPLETE');
-    }
+    // Pictures are counted, not graded: the tariff includes some of them
+    // and each one beyond costs its flat extra price. Recorded assessments
+    // keep their type; pictures without one count as plain pictures.
+    const recordedDrawings = analysis.drawingAssessments
+      .filter(
+        (assessment) => assessment.status === DrawingAssessmentStatus.CONFIRMED,
+      )
+      .slice(0, embeddedImages);
+    const drawings = [
+      ...recordedDrawings.map((drawing) => ({
+        type: drawing.drawingType,
+        complexity: drawing.complexity,
+      })),
+      ...Array.from(
+        { length: embeddedImages - recordedDrawings.length },
+        () => ({
+          type: DrawingType.SKETCH,
+          complexity: DrawingComplexity.SIMPLE,
+        }),
+      ),
+    ];
     const configuration =
       await this.prisma.pricingConfigurationVersion.findFirst({
         where: { status: PricingConfigurationStatus.PUBLISHED },
@@ -289,10 +306,7 @@ export class PricingApplicationService {
         analysis.pageCount,
       paperSizes: analysis.paperSizes,
       contentCategories: categories,
-      drawings: confirmedDrawings.map((drawing) => ({
-        type: drawing.drawingType,
-        complexity: drawing.complexity,
-      })),
+      drawings,
       tariffVersionId: order.tariffVersion.id,
       tariffDisplayName: order.tariffVersion.displayName,
       ...(order.tariffVersion.includedDrawingType === null

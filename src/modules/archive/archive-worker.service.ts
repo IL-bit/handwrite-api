@@ -180,6 +180,7 @@ export class ArchiveWorkerService
       throw new Error('ARCHIVE_GENERATION_STATE_CHANGED');
     const archive = await this.prisma.archive.findUniqueOrThrow({
       where: { id: archiveId },
+      include: { order: { select: { publicId: true } } },
     });
     const result = await this.generator.generate(archive);
     const ready = await this.prisma.archive.updateMany({
@@ -198,6 +199,39 @@ export class ArchiveWorkerService
     if (ready.count !== 1) {
       await this.storage.delete(result.storageKey);
       throw new Error('ARCHIVE_GENERATION_STATE_CHANGED');
+    }
+    await this.notifyArchiveReady(
+      archive.id,
+      archive.order.publicId,
+      archive.version,
+      result.sizeBytes,
+    );
+  }
+
+  /** Every active administrator learns that the order ZIP can be downloaded. */
+  private async notifyArchiveReady(
+    archiveId: string,
+    orderPublicId: string,
+    version: number,
+    sizeBytes: number,
+  ): Promise<void> {
+    const admins = await this.prisma.user.findMany({
+      where: { role: 'ADMIN', isBlocked: false },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+    for (const admin of admins) {
+      const key = `archive-ready:${archiveId}:${admin.id}`;
+      await this.prisma.botNotification.upsert({
+        where: { idempotencyKey: key },
+        create: {
+          userId: admin.id,
+          type: 'ARCHIVE_READY',
+          idempotencyKey: key,
+          payload: { archiveId, orderPublicId, version, sizeBytes },
+        },
+        update: {},
+      });
     }
   }
 
