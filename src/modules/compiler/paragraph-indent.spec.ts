@@ -98,13 +98,26 @@ function layout(
     .pages.flatMap((page) => page.glyphs);
 }
 
-/** x of the first glyph on every distinct baseline, top to bottom. */
+const PROTOTYPE_MIN_X = new Map(
+  createPrototypeHandwritingAsset().glyphs.map((glyph) => [
+    glyph.unicodeSequence,
+    glyph.boundingBox.minX,
+  ]),
+);
+
+/**
+ * Left edge of the ink of the first glyph on every distinct baseline, top
+ * to bottom: letters are set by their ink, not by their template cell.
+ */
 function lineStarts(glyphs: LayoutGlyph[]): number[] {
   const starts = new Map<number, number>();
   for (const glyph of glyphs) {
+    const inkLeft =
+      glyph.xMm +
+      ((PROTOTYPE_MIN_X.get(glyph.character) ?? 0) * glyph.heightMm) / 1000;
     const current = starts.get(glyph.baselineYMm);
-    if (current === undefined || glyph.xMm < current) {
-      starts.set(glyph.baselineYMm, glyph.xMm);
+    if (current === undefined || inkLeft < current) {
+      starts.set(glyph.baselineYMm, inkLeft);
     }
   }
   return [...starts.entries()].sort(([a], [b]) => a - b).map(([, x]) => x);

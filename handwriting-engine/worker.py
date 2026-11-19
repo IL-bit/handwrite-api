@@ -850,6 +850,16 @@ def _connects(previous: str, following: str) -> bool:
     )
 
 
+# Mirrors the compiler: a print letter stands by its ink, not by its
+# template cell (the cell is far wider than the letter).
+PRINT_LETTER_GAP_UNITS = 70.0
+
+
+def _print_ink(glyph: dict[str, Any]) -> tuple[float, float]:
+    box = glyph.get("boundingBox") or {}
+    return float(box.get("minX", 0.0)), float(box.get("maxX", glyph["advanceWidth"]))
+
+
 def _draw_print_line(draw: Any, glyphs: dict[str, Any], line: str, cursor_y: float, scale: float, width: int) -> float:
     cursor_x = 55.0
     for character in line:
@@ -859,11 +869,13 @@ def _draw_print_line(draw: Any, glyphs: dict[str, Any], line: str, cursor_y: flo
         glyph = glyphs.get(character)
         if glyph is None:
             continue
+        ink_left, ink_right = _print_ink(glyph)
+        origin = cursor_x - ink_left * scale
         for stroke in _print_variant(glyph)["strokes"]:
-            points = [(cursor_x + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
+            points = [(origin + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
             if len(points) >= 2:
                 draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
-        cursor_x += glyph["advanceWidth"] * scale
+        cursor_x += (ink_right - ink_left + PRINT_LETTER_GAP_UNITS) * scale
         if cursor_x > width - 140:
             cursor_x = 55
             cursor_y += 140
@@ -883,8 +895,9 @@ def _layout_cursive_word(glyphs: dict[str, Any], word: str, start_x: float, scal
         variant = _cursive_form(glyphs.get(character), join_previous, join_next)
         if variant is None:
             glyph = glyphs[character]
-            pieces.append(("print", cursor_x, _print_variant(glyph)["strokes"]))
-            cursor_x += glyph["advanceWidth"] * scale
+            ink_left, ink_right = _print_ink(glyph)
+            pieces.append(("print", cursor_x - ink_left * scale, _print_variant(glyph)["strokes"]))
+            cursor_x += (ink_right - ink_left + PRINT_LETTER_GAP_UNITS) * scale
             previous = None
             continue
         written = _written_form(variant)
