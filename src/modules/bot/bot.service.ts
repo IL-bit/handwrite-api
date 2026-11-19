@@ -3276,19 +3276,14 @@ export class BotService {
     const categories = Array.isArray(content?.contentCategories)
       ? content.contentCategories
       : [];
-    const drawings =
-      typeof content?.embeddedImages === 'number' ? content.embeddedImages : 0;
-    const confirmed = analysis.drawingAssessments.filter(
-      ({ status }) => status === 'CONFIRMED',
-    ).length;
+    // pictures do not wait for anyone: the tariff counts them
     return (
       categories.length > 0 &&
       categories.every((category) =>
         analysis.toolSelections.some(
           (selection) => selection.category === category,
         ),
-      ) &&
-      confirmed >= drawings
+      )
     );
   }
 
@@ -11840,38 +11835,8 @@ export class BotService {
           ? content.embeddedImages
           : 0;
       if (drawingCount > 0) {
+        // pictures are recorded and counted by the tariff, nobody grades them
         await this.drawingAssessments?.ensureCandidates(orderId, analysis.id);
-        const confirmed = analysis.drawingAssessments.filter(
-          ({ status }) => status === 'CONFIRMED',
-        ).length;
-        if (confirmed < drawingCount) {
-          await this.setSession(
-            user.id,
-            BotSessionState.AWAITING_DRAWING_ASSESSMENT,
-            orderId,
-            undefined,
-            { analysisId: analysis.id },
-          );
-          return this.screen(
-            update,
-            `${text}\n\n<b>Оцениваем рисунки: ${confirmed}/${drawingCount}</b>\nРасчёт появится после подтверждения каждого объекта. Администратор уже получил одну задачу.`,
-            navigationKeyboard([
-              [
-                {
-                  text: '🔄 Проверить оценку',
-                  callback_data: BOT_CALLBACKS.ORDER_STATUS,
-                },
-              ],
-              [
-                {
-                  text: '📎 Заменить DOCX',
-                  callback_data: BOT_CALLBACKS.ORDER_REPLACE_DOCUMENT,
-                },
-              ],
-              [{ text: '📞 Поддержка', callback_data: BOT_CALLBACKS.SUPPORT }],
-            ]),
-          );
-        }
       }
       const categories = Array.isArray(content?.contentCategories)
         ? content.contentCategories.filter(

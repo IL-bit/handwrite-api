@@ -16,10 +16,18 @@ import {
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 
+const AUTOMATIC_REASON = 'Учтено по тарифу автоматически';
+
 @Injectable()
 export class DrawingAssessmentService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /**
+   * Records every picture of the DOCX as confirmed automatically. Pictures
+   * are not graded: a tariff includes a number of them and each one beyond
+   * it costs the tariff's flat extra price, whatever it shows. No
+   * administrator review is requested.
+   */
   async ensureCandidates(orderId: string, analysisId: string): Promise<number> {
     return this.prisma.$transaction(async (transaction) => {
       const analysis = await transaction.documentAnalysis.findFirst({
@@ -29,7 +37,6 @@ export class DrawingAssessmentService {
           status: DocumentAnalysisStatus.COMPLETED,
           orderFile: { isCurrent: true },
         },
-        include: { order: { select: { userId: true, publicId: true } } },
       });
       if (analysis === null) {
         throw new ConflictException('Drawing analysis is not current');
@@ -56,35 +63,20 @@ export class DrawingAssessmentService {
             drawingType: DrawingType.SKETCH,
             complexity: DrawingComplexity.SIMPLE,
             source: DrawingAssessmentSource.AUTOMATIC,
-            status: DrawingAssessmentStatus.PROPOSED,
-            reason: 'Ожидает оценки администратора',
+            status: DrawingAssessmentStatus.CONFIRMED,
+            reason: AUTOMATIC_REASON,
           },
           update: {},
         });
       }
-      if (count > 0) {
-        const admin = await transaction.user.findFirst({
-          where: { role: UserRole.ADMIN, isBlocked: false },
-          orderBy: { createdAt: 'asc' },
-        });
-        if (admin !== null) {
-          await transaction.botNotification.upsert({
-            where: { idempotencyKey: `drawing-review:${analysisId}` },
-            create: {
-              userId: admin.id,
-              type: 'DRAWING_ASSESSMENT_REQUIRED',
-              idempotencyKey: `drawing-review:${analysisId}`,
-              payload: {
-                orderId,
-                orderPublicId: analysis.order.publicId,
-                analysisId,
-                count,
-              },
-            },
-            update: {},
-          });
-        }
-      }
+      // pictures of orders that were waiting for the old manual review
+      await transaction.orderDrawingAssessment.updateMany({
+        where: { analysisId, status: DrawingAssessmentStatus.PROPOSED },
+        data: {
+          status: DrawingAssessmentStatus.CONFIRMED,
+          reason: AUTOMATIC_REASON,
+        },
+      });
       return count;
     });
   }
