@@ -10,6 +10,7 @@ import {
 import { CompilationError } from '../compilation-errors.js';
 import { vectorizePicture } from './image-vectorizer.js';
 import type {
+  ParagraphAlignment,
   CompilationWarning,
   ContentCategory,
   NormalizedBlock,
@@ -501,16 +502,21 @@ export class DocumentNormalizer {
       fontSizeFrom(childNodes(firstChild(propertyNodes, 'w:rPr'))),
     );
     const alignmentValue = propertyValue(propertyNodes, 'w:jc');
-    if (
-      typeof alignmentValue === 'string' &&
-      alignmentValue !== 'left' &&
-      alignmentValue !== 'start'
-    ) {
-      throw new CompilationError(
-        'UNSUPPORTED_PARAGRAPH_ALIGNMENT',
-        sourceReference,
-      );
-    }
+    // Handwriting is never stretched: justified text is written from the left.
+    const alignment: ParagraphAlignment | null =
+      typeof alignmentValue !== 'string' ||
+      ['left', 'start', 'both', 'distribute'].includes(alignmentValue)
+        ? null
+        : alignmentValue === 'center'
+          ? 'center'
+          : alignmentValue === 'right' || alignmentValue === 'end'
+            ? 'right'
+            : (() => {
+                throw new CompilationError(
+                  'UNSUPPORTED_PARAGRAPH_ALIGNMENT',
+                  sourceReference,
+                );
+              })();
     const pageBreakBefore = firstChild(propertyNodes, 'w:pageBreakBefore');
     const pageBreakValue =
       pageBreakBefore === null
@@ -533,6 +539,7 @@ export class DocumentNormalizer {
         runs: currentRuns,
         sourceReference,
         ...(hasIndent ? { indentMm } : {}),
+        ...(alignment === null ? {} : { alignment }),
         ...(paragraphMarkSize === null
           ? {}
           : { fontSizePt: paragraphMarkSize }),

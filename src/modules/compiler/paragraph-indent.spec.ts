@@ -197,3 +197,72 @@ describe('paragraph indentation (w:ind)', () => {
     ).toBeCloseTo(15, 6);
   });
 });
+
+describe('paragraph alignment (w:jc)', () => {
+  const BOXES = new Map(
+    createPrototypeHandwritingAsset().glyphs.map((glyph) => [
+      glyph.unicodeSequence,
+      glyph.boundingBox,
+    ]),
+  );
+  const inkSpan = (glyphs: LayoutGlyph[]) => ({
+    left: Math.min(
+      ...glyphs.map(
+        (g) =>
+          g.xMm + ((BOXES.get(g.character)?.minX ?? 0) * g.heightMm) / 1000,
+      ),
+    ),
+    right: Math.max(
+      ...glyphs.map(
+        (g) =>
+          g.xMm + ((BOXES.get(g.character)?.maxX ?? 0) * g.heightMm) / 1000,
+      ),
+    ),
+  });
+  const paragraph = (jc: string) =>
+    document(
+      `<w:p><w:pPr><w:jc w:val="${jc}"/></w:pPr><w:r><w:t>АБ АБ</w:t></w:r></w:p>`,
+    );
+  const columnLeft = 1701 * MM_PER_TWIP;
+  const columnRight = 210 - 567 * MM_PER_TWIP;
+
+  it('centres a centred paragraph in the text column', () => {
+    const span = inkSpan(layout(paragraph('center')));
+    expect(span.left - columnLeft).toBeCloseTo(columnRight - span.right, 1);
+  });
+
+  it('writes right-aligned text up to the right margin', () => {
+    for (const jc of ['right', 'end']) {
+      expect(inkSpan(layout(paragraph(jc))).right).toBeCloseTo(columnRight, 1);
+    }
+  });
+
+  it('writes justified text from the left', () => {
+    for (const jc of ['both', 'distribute']) {
+      expect(inkSpan(layout(paragraph(jc))).left).toBeCloseTo(columnLeft, 3);
+    }
+  });
+
+  it('centres every line of a wrapped centred paragraph', () => {
+    const glyphs = layout(
+      document(
+        `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>${LONG_TEXT}</w:t></w:r></w:p>`,
+      ),
+    );
+    const lines = new Map<number, LayoutGlyph[]>();
+    for (const glyph of glyphs) {
+      lines.set(glyph.baselineYMm, [
+        ...(lines.get(glyph.baselineYMm) ?? []),
+        glyph,
+      ]);
+    }
+    expect(lines.size).toBeGreaterThan(1);
+    for (const line of lines.values()) {
+      const span = inkSpan(line);
+      expect(span.left).toBeGreaterThanOrEqual(columnLeft - 0.05);
+      expect(span.right).toBeLessThanOrEqual(columnRight + 0.05);
+    }
+    const last = inkSpan([...lines.values()].at(-1)!);
+    expect(last.left - columnLeft).toBeCloseTo(columnRight - last.right, 1);
+  });
+});
