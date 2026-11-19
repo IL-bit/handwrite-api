@@ -79,7 +79,7 @@ function runs(xml: string, styles?: string): NormalizedTextRun[] {
   return new DocumentNormalizer()
     .normalize(docx(xml, styles), 'a'.repeat(64))
     .sections[0]!.blocks.flatMap((block) =>
-      block.kind === 'explicitPageBreak' ? [] : block.runs,
+      'runs' in block ? block.runs : [],
     );
 }
 

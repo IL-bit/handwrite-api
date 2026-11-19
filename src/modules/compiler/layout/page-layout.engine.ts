@@ -189,7 +189,7 @@ export class PageLayoutEngine {
               grid,
               input.writingStyle === 'CURSIVE',
               section.blocks.flatMap((block) =>
-                block.kind === 'explicitPageBreak'
+                !('runs' in block)
                   ? []
                   : block.runs.flatMap((run) => [
                       ...withGlyphFallbacks(run.text, (character) =>
@@ -276,7 +276,9 @@ export class PageLayoutEngine {
         Math.min(bounds.minX + offsetMm, bounds.maxX - MIN_LINE_WIDTH_MM),
       );
     const pageIsEmpty = () =>
-      page.glyphs.length === 0 && lineTopY <= bounds.minY + 1e-9;
+      page.glyphs.length === 0 &&
+      (page.pictures?.length ?? 0) === 0 &&
+      lineTopY <= bounds.minY + 1e-9;
     const newPage = () => {
       page = createPage();
       lineTopY = bounds.minY;
@@ -376,9 +378,7 @@ export class PageLayoutEngine {
       // the joining stroke needs room to climb or drop between the anchors
       const joinGap = joinPrevious
         ? JOIN_GAP_EM * metrics.emMm +
-          JOIN_SLOPE_RATIO *
-            Math.abs(previous.exitY - written.entry!.y) *
-            scale
+          JOIN_SLOPE_RATIO * Math.abs(previous.exitY - written.entry!.y) * scale
         : 0;
       const originX = joinPrevious
         ? previous.exitX + joinGap - written.entry!.x * scale
@@ -401,10 +401,59 @@ export class PageLayoutEngine {
       };
     };
 
+    let pictureIndex = 0;
     for (const [blockIndex, block] of section.blocks.entries()) {
       if (block.kind === 'explicitPageBreak') {
         lineStartX = bounds.minX;
         if (!pageIsEmpty()) newPage();
+        continue;
+      }
+      if (block.kind === 'picture') {
+        // Pictures are drawn with the «drawings» tool when the order has
+        // one, otherwise with the main text pen.
+        const toolId =
+          input.toolsByCategory.DRAWINGS ?? input.toolsByCategory.MAIN_TEXT;
+        if (toolId === undefined) {
+          throw new CompilationError(
+            'MISSING_TOOL_MAPPING',
+            block.sourceReference,
+          );
+        }
+        const left = indentX(block.indentMm?.leftMm ?? 0);
+        // Word size, shrunk to the text column and the page if larger
+        const scale = Math.min(
+          1,
+          (bounds.maxX - left) / block.widthMm,
+          (bounds.maxY - bounds.minY) / block.heightMm,
+        );
+        const heightMm = block.heightMm * scale;
+        if (lineTopY + heightMm > bounds.maxY + 1e-9 && !pageIsEmpty()) {
+          newPage();
+        }
+        const top = lineTopY;
+        pictureIndex += 1;
+        (page.pictures ??= []).push({
+          id: `picture:${pictureIndex}`,
+          lines: block.lines.map((line) =>
+            line.map((point) => ({
+              xMm: left + point.xMm * scale,
+              yMm: top + point.yMm * scale,
+            })),
+          ),
+          category: 'DRAWINGS',
+          toolId,
+          dependencyKey: `block:${blockIndex + 1}`,
+          sourceReference: block.sourceReference,
+        });
+        // notebooks: the text after the picture stays on the line grid
+        const occupied =
+          grid === undefined
+            ? heightMm
+            : Math.ceil(heightMm / grid.lineHeightMm - 1e-9) *
+              grid.lineHeightMm;
+        lineTopY += occupied;
+        lineStartX = bounds.minX;
+        x = bounds.minX;
         continue;
       }
       const paragraphMetrics = metricsFor(

@@ -8,7 +8,15 @@ const REQUIRED_PARTS = new Set([
   '_rels/.rels',
   'word/document.xml',
 ]);
-const CAPTURED_PARTS = new Set([...REQUIRED_PARTS, 'word/styles.xml']);
+const CAPTURED_PARTS = new Set([
+  ...REQUIRED_PARTS,
+  'word/styles.xml',
+  // pictures: the relationships name the media part of each one
+  'word/_rels/document.xml.rels',
+]);
+/** Picture files the compiler draws (PNG / JPEG; others are refused there). */
+const CAPTURED_MEDIA = /^word\/media\/[^/]+\.(png|jpe?g)$/iu;
+const MAX_MEDIA_PART_BYTES = 20_000_000;
 const DOCX_CONTENT_TYPE =
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml';
 const MAX_XML_PART_BYTES = 10_000_000;
@@ -153,10 +161,13 @@ export class DocxValidatorService {
           if (isXml && entry.uncompressedSize > MAX_XML_PART_BYTES) {
             throw new InvalidDocxError('DOCX_XML_PART_TOO_LARGE');
           }
-          if (isXml || CAPTURED_PARTS.has(entry.fileName)) {
+          const isMedia =
+            CAPTURED_MEDIA.test(entry.fileName) &&
+            entry.uncompressedSize <= MAX_MEDIA_PART_BYTES;
+          if (isXml || CAPTURED_PARTS.has(entry.fileName) || isMedia) {
             const body = await readEntry(zip, entry);
             if (isXml) assertSafeXml(body, entry.fileName.endsWith('.rels'));
-            if (CAPTURED_PARTS.has(entry.fileName)) {
+            if (CAPTURED_PARTS.has(entry.fileName) || isMedia) {
               parts.set(entry.fileName, body);
             }
           }
