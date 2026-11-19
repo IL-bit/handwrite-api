@@ -299,15 +299,11 @@ export class AutomatedHandwritingService
     if (preparation.templateSentAt === null) {
       throw new ConflictException('HANDWRITING_TEMPLATE_NOT_SENT');
     }
-    if (preparation.paidAt === null) {
-      if ((await this.setupPrice(profile.id)) === null) {
-        throw new ConflictException('HANDWRITING_SETUP_PRICE_UNAVAILABLE');
-      }
-    } else if (
-      (await this.paidUploadCount(this.prisma, preparation)) >=
-      this.maxPaidRetries
+    if (
+      preparation.paidAt === null &&
+      (await this.setupPrice(profile.id)) === null
     ) {
-      throw new ConflictException('HANDWRITING_PAID_RETRIES_EXHAUSTED');
+      throw new ConflictException('HANDWRITING_SETUP_PRICE_UNAVAILABLE');
     }
     // The precheck runs in the background worker; with the engine disabled it
     // is skipped (fail-open), while generation itself stays fail-closed.
@@ -350,6 +346,28 @@ export class AutomatedHandwritingService
     }
     const storageKey = `handwriting/${user.id}/${profile.id}/client-pdf/${randomUUID()}.pdf`;
     const bodyChecksum = createHash('sha256').update(body).digest('hex');
+    const previous = await this.prisma.handwritingSourceFile.findFirst({
+      where: {
+        preparationId: preparation.id,
+        kind: HandwritingSourceKind.CLIENT_PDF,
+      },
+      orderBy: { version: 'desc' },
+      select: { sha256: true },
+    });
+    // The same PDF again after a correction request: recognition may have
+    // been improved since, so it is checked again. It is not a new upload
+    // and does not use up a free paid retry.
+    const resubmission =
+      previous?.sha256 === bodyChecksum &&
+      preparation.status === HandwritingPreparationStatus.NEEDS_SAMPLES;
+    if (
+      !resubmission &&
+      preparation.paidAt !== null &&
+      (await this.paidUploadCount(this.prisma, preparation)) >=
+        this.maxPaidRetries
+    ) {
+      throw new ConflictException('HANDWRITING_PAID_RETRIES_EXHAUSTED');
+    }
     const oldCandidateKey =
       preparation.status === HandwritingPreparationStatus.AWAITING_CONFIRMATION
         ? preparation.storageKey
@@ -373,25 +391,27 @@ export class AutomatedHandwritingService
           },
           orderBy: { version: 'desc' },
         });
-        if (latest?.sha256 === bodyChecksum) {
+        if (latest?.sha256 === bodyChecksum && !resubmission) {
           throw new ConflictException(
             'This PDF has already been submitted for processing',
           );
         }
-        await transaction.handwritingSourceFile.create({
-          data: {
-            preparationId: preparation.id,
-            kind: HandwritingSourceKind.CLIENT_PDF,
-            version: (latest?.version ?? 0) + 1,
-            storageKey,
-            sha256: bodyChecksum,
-            sizeBytes: BigInt(body.length),
-            detectedMimeType: 'application/pdf',
-            pageCount,
-            templateVersion: TEMPLATE_VERSION,
-            uploadedByUserId: user.id,
-          },
-        });
+        if (!resubmission) {
+          await transaction.handwritingSourceFile.create({
+            data: {
+              preparationId: preparation.id,
+              kind: HandwritingSourceKind.CLIENT_PDF,
+              version: (latest?.version ?? 0) + 1,
+              storageKey,
+              sha256: bodyChecksum,
+              sizeBytes: BigInt(body.length),
+              detectedMimeType: 'application/pdf',
+              pageCount,
+              templateVersion: TEMPLATE_VERSION,
+              uploadedByUserId: user.id,
+            },
+          });
+        }
         await transaction.handwritingPreparation.update({
           where: { id: preparation.id },
           data: {

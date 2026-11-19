@@ -400,6 +400,9 @@ def _decode_template_qr(gray: Any, detector: Any, cv2: Any) -> str:
 # Н, У) often reach into that strip, so a glyph touching the top of the
 # standard crop is re-read from a crop that starts just under the cell frame.
 STANDARD_TOP_INSET_MM = 7.0
+STANDARD_BOTTOM_INSET_MM = 2.2
+# «д», «у», «з» loop below the baseline almost to the cell frame.
+CURSIVE_BOTTOM_INSET_MM = 1.0
 EXTENDED_TOP_INSET_MM = 2.2
 # Cell label «Ж · U+0416»: 8 pt text whose baseline is 5 mm under the cell top.
 LABEL_BOTTOM_MM = 5.8
@@ -415,11 +418,12 @@ SMALL_MARK_CHARACTERS = frozenset(
 NARROW_CHARACTERS = frozenset({"|", "!", "1", "l", "I", "i", "j", "'", ":", ";"})
 
 
-def _cell_crop(aligned: Any, cell: Any, top_inset: float = STANDARD_TOP_INSET_MM) -> Any | None:
+def _cell_crop(
+    aligned: Any, cell: Any, top_inset: float = STANDARD_TOP_INSET_MM, bottom_inset: float = STANDARD_BOTTOM_INSET_MM
+) -> Any | None:
     pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
     pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
     inset_x = 2.2
-    bottom_inset = 2.2
     x1 = int((cell.x_mm + inset_x) * pixels_per_mm_x)
     x2 = int((cell.x_mm + cell.width_mm - inset_x) * pixels_per_mm_x)
     y1 = int((cell.y_mm + top_inset) * pixels_per_mm_y)
@@ -467,21 +471,28 @@ def _drop_label_components(clean: Any, cv2: Any, pixels_per_mm_x: float, pixels_
     return result, kept
 
 
-def _read_cell(aligned: Any, cell: Any, cv2: Any, np: Any, small: bool) -> tuple[Any, int, int, int, int] | None:
+def _read_cell(
+    aligned: Any, cell: Any, cv2: Any, np: Any, small: bool, bottom_inset: float = STANDARD_BOTTOM_INSET_MM
+) -> tuple[Any, int, int, int, int] | None:
     """Clean ink of a cell: (mask, kept components, y offset, standard height, standard width).
 
     A glyph that runs into the label strip is read again from a taller crop;
     ``y offset`` is how many pixels that crop starts above the standard one.
+    A smaller ``bottom_inset`` reads further down (cursive descender loops)
+    while the standard height still defines the glyph frame.
     """
-    crop = _cell_crop(aligned, cell)
+    standard = _cell_crop(aligned, cell)
+    if standard is None:
+        return None
+    standard_height, standard_width = standard.shape
+    crop = standard if bottom_inset == STANDARD_BOTTOM_INSET_MM else _cell_crop(aligned, cell, bottom_inset=bottom_inset)
     if crop is None:
         return None
-    standard_height, standard_width = crop.shape
     clean, kept_components = _clean_ink(crop, cv2, np, small)
     y_offset = 0
     ys, xs = np.nonzero(clean)
     if xs.size > 0 and ys.min() == 0:
-        extended = _cell_crop(aligned, cell, EXTENDED_TOP_INSET_MM)
+        extended = _cell_crop(aligned, cell, EXTENDED_TOP_INSET_MM, bottom_inset)
         if extended is not None:
             clean, _ = _clean_ink(extended, cv2, np, small)
             clean, kept_components = _drop_label_components(
@@ -490,7 +501,7 @@ def _read_cell(aligned: Any, cell: Any, cv2: Any, np: Any, small: bool) -> tuple
                 aligned.shape[1] / PAGE_WIDTH_MM,
                 aligned.shape[0] / PAGE_HEIGHT_MM,
             )
-            y_offset = extended.shape[0] - standard_height
+            y_offset = extended.shape[0] - crop.shape[0]
     return clean, kept_components, y_offset, standard_height, standard_width
 
 
@@ -539,8 +550,9 @@ def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any)
 CURSIVE_ANCHOR_RADIUS_MM = 6.0
 CURSIVE_ANCHOR_BAND_MM = 3.0
 CURSIVE_MIN_SPAN_MM = 3.0
-# Widest joined letter with its entry and exit strokes («щ», «ж» ≈ 25 mm).
-CURSIVE_MAX_WIDTH_MM = 32.0
+# Widest joined letter with its entry and exit strokes: real capitals «Ю»,
+# «Ө», «Щ» reach 33 mm; a row of even three letters is wider than 36 mm.
+CURSIVE_MAX_WIDTH_MM = 35.0
 
 
 def _print_crop_width_px(aligned: Any) -> int:
@@ -564,7 +576,7 @@ def _skeleton_endpoints(mask: Any, np: Any, skeletonize: Any) -> list[tuple[int,
 
 def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any) -> tuple[dict[str, Any] | None, str | None]:
     """Joined («пропись») form of a letter with its entry and exit anchors."""
-    read = _read_cell(aligned, cell, cv2, np, False)
+    read = _read_cell(aligned, cell, cv2, np, False, CURSIVE_BOTTOM_INSET_MM)
     if read is None:
         return None, "CELL_OUTSIDE_PAGE"
     clean, kept_components, y_offset, standard_height, standard_width = read

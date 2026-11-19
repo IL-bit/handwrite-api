@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { ConflictException } from '@nestjs/common';
 import { jest } from '@jest/globals';
@@ -84,7 +85,8 @@ function job(overrides: Record<string, unknown> = {}) {
 }
 
 async function onePagePdf(): Promise<Buffer> {
-  const pdf = await PDFDocument.create();
+  // no creation date: the same call gives the same bytes (same sha256)
+  const pdf = await PDFDocument.create({ updateMetadata: false });
   pdf.addPage();
   return Buffer.from(await pdf.save({ useObjectStreams: false }));
 }
@@ -95,13 +97,20 @@ function uploadHarness(
     pricing?: unknown;
     paidUploads?: number;
     engineEnabled?: boolean;
+    /** sha256 of the PDF uploaded last time */
+    previousSha256?: string;
   } = {},
 ) {
+  const previous =
+    options.previousSha256 === undefined
+      ? null
+      : { sha256: options.previousSha256, version: 2 };
   const preparationUpdate = jest.fn().mockResolvedValue(undefined);
+  const sourceCreate = jest.fn().mockResolvedValue({ id: 'source-a' });
   const transaction = {
     handwritingSourceFile: {
-      findFirst: jest.fn().mockResolvedValue(null),
-      create: jest.fn().mockResolvedValue({ id: 'source-a' }),
+      findFirst: jest.fn().mockResolvedValue(previous),
+      create: sourceCreate,
     },
     handwritingPreparation: { update: preparationUpdate },
     handwritingProfile: { update: jest.fn().mockResolvedValue(undefined) },
@@ -112,6 +121,7 @@ function uploadHarness(
     },
     handwritingSourceFile: {
       count: jest.fn().mockResolvedValue(options.paidUploads ?? 0),
+      findFirst: jest.fn().mockResolvedValue(previous),
     },
     pricingConfigurationVersion: {
       findFirst: jest
@@ -143,7 +153,7 @@ function uploadHarness(
     {} as never,
     config as never,
   );
-  return { service, prisma, preparationUpdate };
+  return { service, prisma, preparationUpdate, sourceCreate };
 }
 
 async function upload(service: AutomatedHandwritingService) {
@@ -310,6 +320,37 @@ describe('AutomatedHandwritingService', () => {
       await expect(upload(service)).rejects.toThrow(
         'HANDWRITING_PAID_RETRIES_EXHAUSTED',
       );
+    });
+
+    it('checks the same PDF again after a correction without using a retry', async () => {
+      const sha256 = createHash('sha256')
+        .update(await onePagePdf())
+        .digest('hex');
+      const { service, preparationUpdate, sourceCreate } = uploadHarness(
+        { status: HandwritingPreparationStatus.NEEDS_SAMPLES, paidAt: PAID_AT },
+        { paidUploads: 3, previousSha256: sha256 },
+      );
+
+      await expect(upload(service)).resolves.toMatchObject({
+        status: HandwritingPreparationStatus.PRECHECKING,
+      });
+      expect(sourceCreate).not.toHaveBeenCalled();
+      expect(preparationUpdate).toHaveBeenCalled();
+    });
+
+    it('still refuses a duplicate PDF while the previous one is in work', async () => {
+      const sha256 = createHash('sha256')
+        .update(await onePagePdf())
+        .digest('hex');
+      const { service } = uploadHarness(
+        {
+          status: HandwritingPreparationStatus.AWAITING_CONFIRMATION,
+          paidAt: PAID_AT,
+        },
+        { previousSha256: sha256 },
+      );
+
+      await expect(upload(service)).rejects.toThrow('already been submitted');
     });
 
     it('does not replace a PDF while generation is running', async () => {
