@@ -378,7 +378,14 @@ export class CompilationApplicationService {
             ...(plotterMarginsMm === null ? {} : { plotterMarginsMm }),
             ...(pageGeometry === null
               ? {}
-              : { pageGeometry: { ...pageGeometry } }),
+              : {
+                  pageGeometry: {
+                    ...pageGeometry,
+                    ...(pageGeometry.grid === undefined
+                      ? {}
+                      : { grid: { ...pageGeometry.grid } }),
+                  },
+                }),
             ...(order.writingStyle === 'CURSIVE'
               ? { writingStyle: 'CURSIVE' as const }
               : {}),

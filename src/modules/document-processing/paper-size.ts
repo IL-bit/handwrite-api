@@ -186,13 +186,32 @@ export interface MediaPageGeometry {
   heightMm: number;
   /** Word's page margins are not applied; paragraph indents still are. */
   ignoreDocumentMargins: boolean;
+  /** Notebook lines; absent → line height and letter size from Word. */
+  grid?: {
+    lineHeightMm: number;
+    paragraphSpacingMm: number;
+    xHeightMm: number;
+    maxAscentMm: number;
+  };
 }
 
 export const MEDIA_PAGE_GEOMETRY: Readonly<
   Record<MediaFormat, MediaPageGeometry | null>
 > = {
   A4: null,
-  A5: { widthMm: 135, heightMm: 190, ignoreDocumentMargins: true },
+  // 5 mm cells: a line is two cells with no gap between lines, a paragraph
+  // gap is one cell, a lowercase letter fills one cell, capitals ≤ 2 cells.
+  A5: {
+    widthMm: 135,
+    heightMm: 190,
+    ignoreDocumentMargins: true,
+    grid: {
+      lineHeightMm: 10,
+      paragraphSpacingMm: 5,
+      xHeightMm: 5,
+      maxAscentMm: 10,
+    },
+  },
 };
 
 /** `format` from a media type's catalog metadata; anything else is A4. */

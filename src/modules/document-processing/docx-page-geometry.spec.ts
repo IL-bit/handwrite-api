@@ -117,6 +117,12 @@ describe('media formats', () => {
       widthMm: 135,
       heightMm: 190,
       ignoreDocumentMargins: true,
+      grid: {
+        lineHeightMm: 10,
+        paragraphSpacingMm: 5,
+        xHeightMm: 5,
+        maxAscentMm: 10,
+      },
     });
     expect(pageGeometryForMedia({ format: 'A4' })).toBeNull();
   });

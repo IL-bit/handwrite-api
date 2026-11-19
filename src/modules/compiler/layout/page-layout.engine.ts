@@ -22,6 +22,7 @@ import type {
   PageSizeMm,
 } from '../compilation.types.js';
 import { describeCharacter, withGlyphFallbacks } from './glyph-fallbacks.js';
+import { notebookMetrics } from './notebook-grid.js';
 
 /** Exit of the last joined-writing letter, for the next letter to attach. */
 interface JoinPoint {
@@ -70,6 +71,10 @@ interface TextMetrics {
   wordSpacingMm: number;
   paragraphSpacingMm: number;
   headingSpacingMm: number;
+  /** Line top → bottom of the em box; absent = `emMm` (box on the line top). */
+  emBottomOffsetMm?: number;
+  /** Line top → lowest ink, for the page fit; absent = `emMm`. */
+  inkBottomOffsetMm?: number;
 }
 
 /** Narrowest text column an indent may leave on the line. */
@@ -167,6 +172,39 @@ export class PageLayoutEngine {
     const warnings = [...document.warnings];
     const typography = configuration.typography;
     const metricsCache = new Map<number, TextMetrics>();
+    // A5 / notebooks: one fixed size on a 5 mm grid, Word sizes are ignored.
+    const grid = geometry?.grid;
+    const gridMetrics: TextMetrics | null =
+      grid === undefined
+        ? null
+        : (() => {
+            const notebook = notebookMetrics(
+              asset,
+              grid,
+              input.writingStyle === 'CURSIVE',
+              section.blocks.flatMap((block) =>
+                block.kind === 'explicitPageBreak'
+                  ? []
+                  : block.runs.flatMap((run) => [
+                      ...withGlyphFallbacks(run.text, (character) =>
+                        glyphs.has(character),
+                      ),
+                    ]),
+              ),
+            );
+            return {
+              emMm: notebook.emMm,
+              lineHeightMm: grid.lineHeightMm,
+              // letters are set by their ink (see `place`): a fifth of a
+              // lowercase letter between letters, one cell between words
+              letterSpacingMm: notebook.xHeightMm * 0.2,
+              wordSpacingMm: grid.xHeightMm,
+              paragraphSpacingMm: grid.paragraphSpacingMm,
+              headingSpacingMm: grid.paragraphSpacingMm,
+              emBottomOffsetMm: notebook.emBottomOffsetMm,
+              inkBottomOffsetMm: notebook.inkBottomOffsetMm,
+            };
+          })();
     /**
      * Sizes of one Word size on the sheet. Without `typography`
      * (configuration v1) every size uses the fixed density as before.
@@ -175,6 +213,7 @@ export class PageLayoutEngine {
       fontSizePt: number | undefined,
       sourceReference?: string,
     ): TextMetrics => {
+      if (gridMetrics !== null) return gridMetrics;
       if (typography === undefined) {
         return {
           emMm: input.density.glyphHeightMm,
@@ -216,7 +255,9 @@ export class PageLayoutEngine {
     // line is complete (the largest size on the line decides it).
     let lineTopY = bounds.minY;
     let pending: Array<Omit<LayoutGlyph, 'baselineYMm'>> = [];
-    let lineEmMm = 0;
+    // Line top → em box bottom / lowest ink, the largest size on the line.
+    let lineEmBottomMm = 0;
+    let lineInkBottomMm = 0;
     let lineHeightMm = 0;
     let x = bounds.minX;
     // Where wrapped lines of the current paragraph start (left indent).
@@ -236,14 +277,25 @@ export class PageLayoutEngine {
     };
     /** Places the filled line; `empty` sizes a line without glyphs. */
     const closeLine = (empty: TextMetrics) => {
-      const emMm = pending.length === 0 ? empty.emMm : lineEmMm;
+      const emBottomMm =
+        pending.length === 0
+          ? (empty.emBottomOffsetMm ?? empty.emMm)
+          : lineEmBottomMm;
+      const inkBottomMm =
+        pending.length === 0
+          ? (empty.inkBottomOffsetMm ?? empty.emMm)
+          : lineInkBottomMm;
       const heightMm = pending.length === 0 ? empty.lineHeightMm : lineHeightMm;
-      if (lineTopY + emMm > bounds.maxY + 1e-9 && !pageIsEmpty()) newPage();
-      const baselineYMm = lineTopY + emMm;
+      if (lineTopY + inkBottomMm > bounds.maxY + 1e-9 && !pageIsEmpty()) {
+        newPage();
+      }
+      // `baselineYMm` of a layout glyph is the bottom of its em box
+      const baselineYMm = lineTopY + emBottomMm;
       for (const glyph of pending) page.glyphs.push({ ...glyph, baselineYMm });
       lineTopY += heightMm;
       pending = [];
-      lineEmMm = 0;
+      lineEmBottomMm = 0;
+      lineInkBottomMm = 0;
       lineHeightMm = 0;
       x = lineStartX;
     };
@@ -273,11 +325,36 @@ export class PageLayoutEngine {
         cursive && glyph !== undefined && isCursiveLetter(character)
           ? cursiveVariant(glyph)
           : undefined;
+      if (
+        variant === undefined &&
+        gridMetrics !== null &&
+        glyph !== undefined
+      ) {
+        // Notebook: the letter starts where its ink starts, whatever empty
+        // space it had in the template cell.
+        const scale = metrics.emMm / asset.unitsPerEm;
+        const right =
+          cursor + (glyph.boundingBox.maxX - glyph.boundingBox.minX) * scale;
+        return {
+          originX: cursor - glyph.boundingBox.minX * scale,
+          right,
+          nextCursor: right + metrics.letterSpacingMm,
+          join: null,
+          joinPrevious: false,
+        };
+      }
       if (variant === undefined) {
         const advance = advanceFor(character, metrics);
+        // Ink may reach past the advance (a dot written at the right of
+        // its cell): the line wraps on whichever ends further right.
+        const inkRight =
+          glyph === undefined
+            ? cursor
+            : cursor +
+              (glyph.boundingBox.maxX / asset.unitsPerEm) * metrics.emMm;
         return {
           originX: cursor,
-          right: cursor + advance,
+          right: Math.max(cursor + advance, inkRight),
           nextCursor: cursor + advance,
           join: null,
           joinPrevious: false,
@@ -404,7 +481,14 @@ export class PageLayoutEngine {
                   : { variantId: placed.variantId }),
                 ...(placed.joinPrevious ? { joinPrevious: true } : {}),
               });
-              lineEmMm = Math.max(lineEmMm, metrics.emMm);
+              lineEmBottomMm = Math.max(
+                lineEmBottomMm,
+                metrics.emBottomOffsetMm ?? metrics.emMm,
+              );
+              lineInkBottomMm = Math.max(
+                lineInkBottomMm,
+                metrics.inkBottomOffsetMm ?? metrics.emMm,
+              );
               lineHeightMm = Math.max(lineHeightMm, metrics.lineHeightMm);
             }
             x = placed.nextCursor;

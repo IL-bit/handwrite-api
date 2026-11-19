@@ -50,10 +50,27 @@ export interface CompilationInput {
     widthMm: number;
     heightMm: number;
     ignoreDocumentMargins: boolean;
+    /** Notebook lines: fixed line height and letter size, Word sizes ignored. */
+    grid?: NotebookGrid;
   };
   /** Absent = PRINT (all snapshots before «пропись»). */
   writingStyle?: WritingStyle;
   createdAt: string;
+}
+
+/**
+ * Notebook writing grid (A5 sheets and notebooks, 5 mm cells): every line
+ * is `lineHeightMm` (two cells) with no gap between lines, the first line
+ * starts at the top-left corner of the writing area, paragraphs are
+ * separated by `paragraphSpacingMm` (one cell). A lowercase letter is
+ * `xHeightMm` (one cell) tall unless the tallest character would then rise
+ * more than `maxAscentMm` above the baseline.
+ */
+export interface NotebookGrid {
+  lineHeightMm: number;
+  paragraphSpacingMm: number;
+  xHeightMm: number;
+  maxAscentMm: number;
 }
 
 export interface PageSizeMm {
