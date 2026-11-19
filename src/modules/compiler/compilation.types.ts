@@ -107,6 +107,9 @@ export interface ParagraphIndentMm {
   firstLineMm: number;
 }
 
+/** DOCX `w:jc` other than left; justified text is written from the left. */
+export type ParagraphAlignment = 'center' | 'right';
+
 export type NormalizedBlock =
   | {
       kind: 'paragraph' | 'heading';
@@ -114,6 +117,8 @@ export type NormalizedBlock =
       sourceReference: string;
       /** Absent when the paragraph has no indentation. */
       indentMm?: ParagraphIndentMm;
+      /** Absent for left (and justified) paragraphs. */
+      alignment?: ParagraphAlignment;
       /** Size of the paragraph mark: height of an empty paragraph. */
       fontSizePt?: number;
     }

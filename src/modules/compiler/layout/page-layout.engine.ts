@@ -268,6 +268,10 @@ export class PageLayoutEngine {
     let x = bounds.minX;
     // Where wrapped lines of the current paragraph start (left indent).
     let lineStartX = bounds.minX;
+    // Right edge of the ink on the line being filled, and how the finished
+    // line is moved into the free space (0 left, 0.5 centre, 1 right).
+    let lineRightX = -Infinity;
+    let lineShiftShare = 0;
     let glyphIndex = 0;
     // Indents live inside the effective margin and never reach under it.
     const indentX = (offsetMm: number) =>
@@ -299,9 +303,15 @@ export class PageLayoutEngine {
       }
       // `baselineYMm` of a layout glyph is the bottom of its em box
       const baselineYMm = lineTopY + emBottomMm;
-      for (const glyph of pending) page.glyphs.push({ ...glyph, baselineYMm });
+      const shiftMm =
+        pending.length === 0
+          ? 0
+          : lineShiftShare * Math.max(0, bounds.maxX - lineRightX);
+      for (const glyph of pending)
+        page.glyphs.push({ ...glyph, xMm: glyph.xMm + shiftMm, baselineYMm });
       lineTopY += heightMm;
       pending = [];
+      lineRightX = -Infinity;
       lineEmBottomMm = 0;
       lineInkBottomMm = 0;
       lineHeightMm = 0;
@@ -336,10 +346,7 @@ export class PageLayoutEngine {
         cursive && glyph !== undefined && isCursiveLetter(character)
           ? cursiveFormVariant(glyph, joinsPrevious, joinNext)
           : undefined;
-      if (
-        variant === undefined &&
-        glyph !== undefined
-      ) {
+      if (variant === undefined && glyph !== undefined) {
         // The letter starts where its ink starts, whatever empty space it
         // had in the template cell: letters stand as close as handwriting,
         // `letterSpacingMm` apart (a template cell is much wider than a
@@ -464,6 +471,12 @@ export class PageLayoutEngine {
       const indent = block.indentMm ?? { leftMm: 0, firstLineMm: 0 };
       lineStartX = indentX(indent.leftMm);
       x = indentX(indent.leftMm + indent.firstLineMm);
+      lineShiftShare =
+        block.alignment === 'center'
+          ? 0.5
+          : block.alignment === 'right'
+            ? 1
+            : 0;
       for (const run of block.runs) {
         const toolId = input.toolsByCategory[run.category];
         if (toolId === undefined) {
@@ -531,6 +544,7 @@ export class PageLayoutEngine {
               metrics.inkBottomOffsetMm ?? metrics.emMm,
             );
             lineHeightMm = Math.max(lineHeightMm, metrics.lineHeightMm);
+            lineRightX = Math.max(lineRightX, placed.right);
           };
           /** Lays out a piece of a word from `cursor` (letters joined). */
           const piece = (
@@ -622,6 +636,7 @@ export class PageLayoutEngine {
         block.kind === 'heading'
           ? paragraphMetrics.headingSpacingMm
           : paragraphMetrics.paragraphSpacingMm;
+      lineShiftShare = 0;
       lineStartX = bounds.minX;
       x = bounds.minX;
     }
