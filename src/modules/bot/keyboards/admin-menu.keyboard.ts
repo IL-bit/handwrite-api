@@ -4,6 +4,7 @@ import type { BotInlineKeyboard } from './main-menu.keyboard.js';
 export function createAdminMenu(): BotInlineKeyboard {
   return {
     inline_keyboard: [
+      [{ text: '📦 Заказы', callback_data: BOT_CALLBACKS.ADMIN_ORDERS }],
       [{ text: '💳 Оплаты', callback_data: BOT_CALLBACKS.ADMIN_PAYMENTS }],
       [
         {

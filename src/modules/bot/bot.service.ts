@@ -180,6 +180,18 @@ import {
   formatKgs,
   navigationKeyboard,
 } from './telegram-ui.js';
+import {
+  ADMIN_DELIVERY_STATUS,
+  ADMIN_INVOICE_STATUS,
+  ADMIN_ORDER_SEARCH_HINT,
+  ADMIN_ORDERS_PAGE_SIZE,
+  ADMIN_PRODUCTION_STATUS,
+  type AdminOrderQuery,
+  clientLabel,
+  clientShort,
+  formatAdminDate,
+  parseAdminOrderQuery,
+} from './admin-orders.view.js';
 
 const PROCESSING_LEASE_MS = 5 * 60 * 1000;
 const MAX_PROCESSING_ATTEMPTS = 5;
@@ -1444,6 +1456,28 @@ export class BotService {
         customHandwritingDisable[1] ?? '',
       );
     }
+    const adminOrders =
+      /^admin:orders:(?:(all)|p:(\d{1,5})|v:([a-z0-9]{1,40}))$/u.exec(callback);
+    if (adminOrders !== null) {
+      if (adminOrders[3] !== undefined) {
+        return this.showAdminOrder(update, user, adminOrders[3]);
+      }
+      let search: string | null = null;
+      if (adminOrders[2] !== undefined) {
+        const session = await this.getSession(user.id);
+        const flow =
+          session?.state === BotSessionState.ADMIN_AWAITING_ORDER_SEARCH
+            ? this.record(session.flowData)
+            : null;
+        search = typeof flow?.search === 'string' ? flow.search : null;
+      }
+      return this.showAdminOrders(
+        update,
+        user,
+        search,
+        Number(adminOrders[2] ?? 0),
+      );
+    }
     const supportTicketAction =
       /^(support:view|support:reply|admin:support:view|admin:support:reply|admin:support:close):([a-z0-9-]{1,40})$/u.exec(
         callback,
@@ -1823,15 +1857,20 @@ export class BotService {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
         return this.showPricingDraft(update, user);
-      case BOT_CALLBACKS.ADMIN_ORDERS:
-        if (!(await this.adminGuard.canActivate(user.telegramId))) {
-          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
-        }
-        return this.showAdminPlaceholder(
+      case BOT_CALLBACKS.ADMIN_ORDERS: {
+        // back from an order keeps the search the administrator made
+        const session = await this.getSession(user.id);
+        const flow =
+          session?.state === BotSessionState.ADMIN_AWAITING_ORDER_SEARCH
+            ? this.record(session.flowData)
+            : null;
+        return this.showAdminOrders(
           update,
-          '📦 Заказы',
-          'Используйте клиентские карточки заказов для просмотра состояния. Массовые административные действия пока не включены.',
+          user,
+          typeof flow?.search === 'string' ? flow.search : null,
+          0,
         );
+      }
       case BOT_CALLBACKS.ADMIN_COMPILER:
         if (!(await this.adminGuard.canActivate(user.telegramId))) {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
@@ -5302,6 +5341,258 @@ export class BotService {
         ? `×${value}`
         : formatKgs(value)
       : 'не настроено';
+  }
+
+  /**
+   * «📦 Заказы»: every order, newest first, or the ones the administrator
+   * searched for. While the screen is open a typed message is a search.
+   */
+  private async showAdminOrders(
+    update: ParsedBotUpdate,
+    user: User,
+    search: string | null,
+    page: number,
+  ): Promise<BotResponse> {
+    if (!(await this.adminGuard.canActivate(user.telegramId))) {
+      return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const query = search === null ? null : parseAdminOrderQuery(search);
+    await this.setSession(
+      user.id,
+      BotSessionState.ADMIN_AWAITING_ORDER_SEARCH,
+      undefined,
+      undefined,
+      { search },
+    );
+    const header = ['<b>📦 Заказы</b>', ''];
+    if (search !== null && query === null) {
+      return this.screen(
+        update,
+        [
+          ...header,
+          `Не понял запрос «${escapeHtml(search.slice(0, 64))}».`,
+          '',
+          ADMIN_ORDER_SEARCH_HINT,
+        ].join('\n'),
+        navigationKeyboard(
+          [[{ text: '📋 Все заказы', callback_data: 'admin:orders:p:0' }]],
+          BOT_CALLBACKS.ADMIN_OPEN,
+        ),
+      );
+    }
+    const where = query === null ? {} : await this.adminOrderWhere(query);
+    const [total, orders] = await Promise.all([
+      this.prisma.order.count({ where }),
+      this.prisma.order.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: page * ADMIN_ORDERS_PAGE_SIZE,
+        take: ADMIN_ORDERS_PAGE_SIZE,
+        select: {
+          id: true,
+          publicId: true,
+          status: true,
+          createdAt: true,
+          user: {
+            select: {
+              id: true,
+              telegramId: true,
+              username: true,
+              firstName: true,
+              lastName: true,
+            },
+          },
+        },
+      }),
+    ]);
+    // one match: straight to the order
+    if (query !== null && total === 1 && orders.length === 1) {
+      return this.showAdminOrder(update, user, orders[0]!.id);
+    }
+    const pages = Math.max(1, Math.ceil(total / ADMIN_ORDERS_PAGE_SIZE));
+    const lines = [
+      ...header,
+      search === null
+        ? `Всего заказов: ${total}`
+        : `По запросу «${escapeHtml(search.trim())}» найдено: ${total}`,
+      ...(total > ADMIN_ORDERS_PAGE_SIZE
+        ? [`Страница ${page + 1} из ${pages}`]
+        : []),
+      '',
+      ...orders.map(
+        (order) =>
+          `<code>${escapeHtml(order.publicId.slice(0, 8))}</code> · ${this.orderStatus(order.status)} · ${formatAdminDate(order.createdAt)}\n   ${clientLabel(order.user)}`,
+      ),
+      ...(orders.length === 0 ? ['Заказов нет.'] : []),
+      '',
+      ADMIN_ORDER_SEARCH_HINT,
+    ];
+    const paging = [
+      ...(page > 0
+        ? [{ text: '⬅️ Новее', callback_data: `admin:orders:p:${page - 1}` }]
+        : []),
+      ...(page + 1 < pages
+        ? [{ text: 'Старее ➡️', callback_data: `admin:orders:p:${page + 1}` }]
+        : []),
+    ];
+    return this.screen(
+      update,
+      lines.join('\n'),
+      navigationKeyboard(
+        [
+          ...orders.map((order) => [
+            {
+              text: `📦 ${order.publicId.slice(0, 8)} · ${clientShort(order.user)}`,
+              callback_data: `admin:orders:v:${order.id}`,
+            },
+          ]),
+          ...(paging.length > 0 ? [paging] : []),
+          ...(search === null
+            ? []
+            : [[{ text: '📋 Все заказы', callback_data: 'admin:orders:all' }]]),
+        ],
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
+    );
+  }
+
+  /** Orders matching a parsed search: order IDs or the client's IDs. */
+  private async adminOrderWhere(
+    query: AdminOrderQuery,
+  ): Promise<Prisma.OrderWhereInput> {
+    const conditions: Prisma.OrderWhereInput[] = [];
+    if (query.publicId !== undefined)
+      conditions.push({ publicId: query.publicId });
+    if (query.publicIdPrefix !== undefined) {
+      // the public ID is a UUID column: match its text form
+      const rows = await this.prisma.$queryRaw<{ id: string }[]>`
+        SELECT "id" FROM "orders"
+        WHERE "public_id"::text LIKE ${`${query.publicIdPrefix}%`}
+        LIMIT 200`;
+      if (rows.length > 0)
+        conditions.push({ id: { in: rows.map((row) => row.id) } });
+    }
+    if (query.internalId !== undefined) {
+      conditions.push({ id: query.internalId }, { userId: query.internalId });
+    }
+    if (query.telegramId !== undefined) {
+      conditions.push({ user: { telegramId: query.telegramId } });
+    }
+    if (query.username !== undefined) {
+      conditions.push({
+        user: { username: { equals: query.username, mode: 'insensitive' } },
+      });
+    }
+    return conditions.length === 0 ? { id: '' } : { OR: conditions };
+  }
+
+  /** One order for the administrator, with the client's Telegram identity. */
+  private async showAdminOrder(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    if (!(await this.adminGuard.canActivate(user.telegramId))) {
+      return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      include: {
+        user: true,
+        tariffVersion: { select: { displayName: true } },
+        selectedMediaType: { select: { displayName: true } },
+        handwritingProfile: { select: { name: true } },
+        invoices: {
+          orderBy: { createdAt: 'asc' },
+          select: { kind: true, status: true, amountKgs: true },
+        },
+        productionJobs: {
+          orderBy: { createdAt: 'asc' },
+          select: { kind: true, status: true },
+        },
+        deliveries: {
+          orderBy: { createdAt: 'asc' },
+          select: { type: true, status: true },
+        },
+        analyses: {
+          where: { status: 'COMPLETED', orderFile: { isCurrent: true } },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: { pageCount: true, a5PageCount: true },
+        },
+      },
+    });
+    if (order === null) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const client = order.user;
+    const analysis = order.analyses[0];
+    const lines = [
+      `<b>📦 Заказ</b> <code>${escapeHtml(order.publicId)}</code>`,
+      '',
+      `Статус: <b>${this.orderStatus(order.status)}</b>`,
+      `Создан: ${formatAdminDate(order.createdAt)}`,
+      ...(order.requestedDeadline === null
+        ? []
+        : [`Срок: ${formatAdminDate(order.requestedDeadline)}`]),
+      '',
+      '<b>Клиент</b>',
+      clientLabel(client),
+      `Telegram ID: <code>${client.telegramId.toString()}</code>`,
+      `Аккаунт: <code>${escapeHtml(client.id)}</code>`,
+      ...(client.isBlocked ? ['⛔ Заблокирован'] : []),
+      '',
+      '<b>Параметры</b>',
+      `Тариф: ${escapeHtml(order.tariffVersion?.displayName ?? '—')}`,
+      `Носитель: ${escapeHtml(order.selectedMediaType?.displayName ?? '—')}`,
+      `Почерк: ${escapeHtml(order.handwritingProfile?.name ?? '—')} · ${order.writingStyle === 'CURSIVE' ? 'пропись' : 'печатный'}`,
+      ...(analysis === undefined
+        ? []
+        : [
+            `Страниц: ${analysis.pageCount ?? '—'}${analysis.a5PageCount === null ? '' : ` (A5: ${analysis.a5PageCount})`}`,
+          ]),
+      '',
+      '<b>Счета</b>',
+      ...(order.invoices.length === 0
+        ? ['—']
+        : order.invoices.map(
+            (invoice) =>
+              `${invoice.kind === 'INITIAL' ? 'Основной' : 'Доплата'} · ${formatKgs(invoice.amountKgs.toString())} · ${ADMIN_INVOICE_STATUS[invoice.status] ?? invoice.status}`,
+          )),
+      ...(order.productionJobs.length === 0
+        ? []
+        : [
+            '',
+            `<b>Производство:</b> ${order.productionJobs
+              .map((job) => ADMIN_PRODUCTION_STATUS[job.status] ?? job.status)
+              .join(', ')}`,
+          ]),
+      ...(order.deliveries.length === 0
+        ? []
+        : [
+            `<b>Выдача:</b> ${order.deliveries
+              .map(
+                (delivery) =>
+                  `${delivery.type === 'CLIENT_NOTEBOOK_INTAKE' ? 'приём тетради' : 'выдача'} — ${ADMIN_DELIVERY_STATUS[delivery.status] ?? delivery.status}`,
+              )
+              .join(', ')}`,
+          ]),
+    ];
+    return this.screen(
+      update,
+      lines.join('\n'),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '📋 Скопировать ID заказа',
+              copy_text: { text: order.publicId },
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_ORDERS,
+      ),
+    );
   }
 
   private showAdminPlaceholder(
@@ -10303,6 +10594,12 @@ export class BotService {
     }
     if (session?.state === BotSessionState.CUSTOM_HANDWRITING_WIZARD) {
       return this.handleCustomHandwritingText(update, user, session.flowData);
+    }
+    if (
+      session?.state === BotSessionState.ADMIN_AWAITING_ORDER_SEARCH &&
+      update.action.kind === 'text'
+    ) {
+      return this.showAdminOrders(update, user, update.action.text, 0);
     }
     if (
       session?.state === BotSessionState.ADMIN_TARIFF_WIZARD ||

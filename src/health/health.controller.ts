@@ -13,7 +13,7 @@ import {
 } from '../modules/storage/storage.port.js';
 
 export const REQUIRED_MIGRATION =
-  '20261119090000_document_analysis_a5_page_count';
+  '20261119120000_admin_order_search';
 
 interface ReadinessResponse {
   status: 'ok' | 'error';
