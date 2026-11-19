@@ -289,23 +289,35 @@ class WorkerIntegrationTest(unittest.TestCase):
             self.assertTrue((root / "font.sff.json").is_file())
             self.assertTrue((root / "preview.png").is_file())
             self.assertTrue(result["cursiveRequested"])
-            self.assertEqual(72, result["cursiveGlyphCount"])
+            self.assertEqual(141, result["cursiveGlyphCount"])
+            self.assertEqual(141, result["requiredCursiveGlyphCount"])
             self.assertEqual(176, result["glyphCount"])
-            self.assertEqual("HW-SFF-5.0", result["templateVersion"])
+            self.assertEqual("HW-SFF-6.0", result["templateVersion"])
             asset = json.loads((root / "font.sff.json").read_text(encoding="utf-8"))
             joined = {
-                glyph["unicodeSequence"]: variant
+                (glyph["unicodeSequence"], variant["id"]): variant
                 for glyph in asset["glyphs"]
                 for variant in glyph["variants"]
                 if "cursive" in variant
             }
-            self.assertEqual(set(all_cursive_characters()), set(joined))
-            for variant in joined.values():
-                entry, exit_point = variant["cursive"]["entry"], variant["cursive"]["exit"]
-                self.assertLess(entry["x"], exit_point["x"])
-                # both anchors on the shared baseline (≈ 714 units)
-                self.assertAlmostEqual(entry["y"], 714, delta=80)
-                self.assertAlmostEqual(exit_point["y"], 714, delta=80)
+            self.assertEqual(set(all_cursive_characters()), {character for character, _ in joined})
+            # a lowercase letter: start, middle and end of a word
+            self.assertEqual("medial", joined[("м", "cursive")]["cursive"]["form"])
+            self.assertEqual("initial", joined[("м", "cursive-initial")]["cursive"]["form"])
+            self.assertEqual("final", joined[("м", "cursive-final")]["cursive"]["form"])
+            self.assertNotIn(("ь", "cursive-initial"), joined)
+            self.assertEqual("initial", joined[("М", "cursive")]["cursive"]["form"])
+            for (character, _), variant in joined.items():
+                anchors = variant["cursive"]
+                form = anchors["form"]
+                self.assertEqual(form != "initial", "entry" in anchors, character)
+                self.assertEqual(form != "final" and character not in "ГПТ", "exit" in anchors, character)
+                # anchors on the shared baseline (≈ 714 units)
+                for anchor in ("entry", "exit"):
+                    if anchor in anchors:
+                        self.assertAlmostEqual(anchors[anchor]["y"], 714, delta=80)
+                if "entry" in anchors and "exit" in anchors:
+                    self.assertLess(anchors["entry"]["x"], anchors["exit"]["x"])
             # print forms stay the first variant
             for glyph in asset["glyphs"]:
                 self.assertNotIn("cursive", glyph["variants"][0])

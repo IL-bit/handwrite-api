@@ -1,7 +1,9 @@
 import type { ValidatedDocx } from '../document-processing/docx-validator.service.js';
 import type {
   CompilationInput,
+  CursiveForm,
   HandwritingAsset,
+  HandwritingGlyphVariant,
   LayoutGlyph,
   Polyline,
   WritingStyle,
@@ -13,8 +15,11 @@ import {
   connectorPoints,
   connects,
   CURSIVE_LETTERS,
+  cursiveFormVariant,
   JOIN_GAP_EM,
-  joinedForm,
+  JOIN_SLOPE_RATIO,
+  TAIL_MAX_EM,
+  writtenForm,
 } from './handwriting/cursive.js';
 import {
   HandwritingEngine,
@@ -65,52 +70,87 @@ function cursiveAsset(exitY = BASELINE_Y): HandwritingAsset {
 }
 
 /**
- * Joined forms as they come from a filled template: a long lead-in stroke
- * from the left dot (x = 0) up to the letter body (x 300…500), the body
- * ending with its tail at the exit (x = 600).
+ * Joined forms as they come from a filled template: a long lead-in from the
+ * left mark (x = 0) to the letter body (a closed loop over x 320…480) and a
+ * long tail from the body to the right mark (x = 600).
  */
-function templateCursiveAsset(): HandwritingAsset {
+function templateForm(
+  id: string,
+  form: CursiveForm | undefined,
+): HandwritingGlyphVariant {
+  const withEntry = form !== 'initial';
+  const withExit = form !== 'final';
+  return {
+    id,
+    strokes: [
+      {
+        closed: true,
+        points: [
+          { x: 320, y: 500 },
+          { x: 320, y: BASELINE_Y },
+          { x: 480, y: BASELINE_Y },
+          { x: 480, y: 500 },
+        ],
+      },
+      ...(withEntry
+        ? [
+            {
+              closed: false,
+              points: [
+                { x: 320, y: 560 },
+                { x: 200, y: 640 },
+                { x: 0, y: BASELINE_Y },
+              ],
+            },
+          ]
+        : []),
+      ...(withExit
+        ? [
+            {
+              closed: false,
+              points: [
+                { x: 480, y: 700 },
+                { x: 600, y: 680 },
+              ],
+            },
+          ]
+        : []),
+    ],
+    cursive: {
+      ...(withEntry ? { entry: { x: 0, y: BASELINE_Y } } : {}),
+      ...(withExit ? { exit: { x: 600, y: 680 } } : {}),
+      ...(form === undefined ? {} : { form }),
+    },
+  };
+}
+
+/** Template asset; `threeForms` gives lowercase letters HW-SFF-6.0 forms. */
+function templateCursiveAsset(threeForms = false): HandwritingAsset {
   const asset = createPrototypeHandwritingAsset();
   return {
     ...asset,
-    glyphs: asset.glyphs.map((glyph) =>
-      CURSIVE_LETTERS.has(glyph.unicodeSequence)
-        ? {
-            ...glyph,
-            variants: [
-              ...glyph.variants,
-              {
-                id: 'cursive',
-                strokes: [
-                  {
-                    closed: false,
-                    points: [
-                      { x: 330, y: 500 },
-                      { x: 200, y: 640 },
-                      { x: 0, y: BASELINE_Y },
-                    ],
-                  },
-                  {
-                    closed: false,
-                    points: [
-                      { x: 330, y: 500 },
-                      { x: 300, y: BASELINE_Y },
-                      { x: 500, y: 500 },
-                      { x: 600, y: 680 },
-                    ],
-                  },
-                ],
-                cursive: {
-                  entry: { x: 0, y: BASELINE_Y },
-                  exit: { x: 600, y: 680 },
-                },
-              },
-            ],
-          }
-        : glyph,
-    ),
+    glyphs: asset.glyphs.map((glyph) => {
+      if (!CURSIVE_LETTERS.has(glyph.unicodeSequence)) return glyph;
+      const lowercase =
+        glyph.unicodeSequence === glyph.unicodeSequence.toLowerCase();
+      const forms =
+        threeForms && lowercase
+          ? [
+              templateForm('cursive', 'medial'),
+              templateForm('cursive-initial', 'initial'),
+              templateForm('cursive-final', 'final'),
+            ]
+          : threeForms
+            ? [templateForm('cursive', 'initial')]
+            : [templateForm('cursive', undefined)];
+      return { ...glyph, variants: [...glyph.variants, ...forms] };
+    }),
   };
 }
+
+type Joined = HandwritingGlyphVariant & {
+  cursive: NonNullable<HandwritingGlyphVariant['cursive']>;
+};
 
 function docx(text: string): ValidatedDocx {
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -183,8 +223,9 @@ function anchorX(glyph: LayoutGlyph, fontX: number): number {
 }
 
 describe('cursive («пропись») compilation', () => {
-  it('joins the letters of a Cyrillic word: each entry lands on the previous exit', () => {
-    const { glyphs, strokes } = compile('мама', 'CURSIVE');
+  it('joins the letters of a Cyrillic word: each entry follows the previous exit', () => {
+    const asset = cursiveAsset();
+    const { glyphs, strokes } = compile('мама', 'CURSIVE', asset);
     expect(glyphs.map((glyph) => glyph.variantId)).toEqual([
       'cursive',
       'cursive',
@@ -197,16 +238,27 @@ describe('cursive («пропись») compilation', () => {
       true,
       true,
     ]);
+    const form = (character: string) =>
+      writtenForm(
+        asset.glyphs.find((glyph) => glyph.unicodeSequence === character)!
+          .variants[1] as Joined,
+        1000,
+      );
     for (let index = 1; index < glyphs.length; index += 1) {
-      expect(anchorX(glyphs[index]!, 0)).toBeCloseTo(
-        anchorX(glyphs[index - 1]!, 400),
+      expect(
+        anchorX(glyphs[index]!, form(glyphs[index]!.character).entry!.x),
+      ).toBeCloseTo(
+        anchorX(
+          glyphs[index - 1]!,
+          form(glyphs[index - 1]!.character).exit!.x,
+        ) +
+          JOIN_GAP_EM * glyphs[0]!.heightMm,
         9,
       );
     }
-    // anchors coincide → the letters touch, no extra connector stroke
     expect(
-      strokes.some((stroke) => stroke.sourceId.endsWith(':connector')),
-    ).toBe(false);
+      strokes.filter((stroke) => stroke.sourceId.endsWith(':connector')),
+    ).toHaveLength(3);
   });
 
   it('draws a smooth connector when the exit is off the entry height', () => {
@@ -220,55 +272,76 @@ describe('cursive («пропись») compilation', () => {
     }
   });
 
-  it('shortens the lead-in of a joined letter: one short join, not lead-in plus tail', () => {
-    const asset = templateCursiveAsset();
-    const { glyphs, strokes } = compile('мама', 'CURSIVE', asset);
-    const scale = glyphs[0]!.heightMm / 1000;
-    // first letter keeps its whole lead-in, the others start near the body
-    const leadIns = strokes.filter((stroke) =>
-      stroke.sourceId.endsWith(':stroke:1'),
+  it('squeezes long connections of template letters, keeping the body and the height', () => {
+    const variant = templateForm('cursive', undefined) as Joined;
+    const form = writtenForm(variant, 1000);
+    const xs = (index: number) =>
+      form.strokes[index]!.points.map((point) => point.x);
+    // body untouched
+    expect(form.strokes[0]!.points).toEqual(variant.strokes[0]!.points);
+    // lead-in: 320 units wide, 154 high → no steeper than 2 : 1, i.e. 77
+    expect(Math.max(...xs(1)) - Math.min(...xs(1))).toBeCloseTo(77, 6);
+    expect(form.strokes[1]!.points.map((point) => point.y)).toEqual(
+      variant.strokes[1]!.points.map((point) => point.y),
     );
-    expect(leadIns).toHaveLength(4);
-    const leadInWidth = (index: number) => {
-      const xs = leadIns[index]!.points.map((point) => point.xMm);
-      return Math.max(...xs) - Math.min(...xs);
-    };
-    expect(leadInWidth(0)).toBeCloseTo(330 * scale, 6);
-    for (let index = 1; index < 4; index += 1)
-      expect(leadInWidth(index)).toBeCloseTo(60 * scale, 6);
-    // connector spans the join gap from the previous exit
-    const connectors = strokes.filter((stroke) =>
-      stroke.sourceId.endsWith(':connector'),
-    );
-    expect(connectors).toHaveLength(3);
-    for (const [index, connector] of connectors.entries()) {
-      expect(connector.points[0]!.xMm).toBeCloseTo(
-        anchorX(glyphs[index]!, 600),
-        9,
-      );
-      expect(connector.points.at(-1)!.xMm).toBeCloseTo(
-        anchorX(glyphs[index]!, 600) + JOIN_GAP_EM * glyphs[0]!.heightMm,
-        9,
-      );
-    }
-    // each next letter starts ~ the tail + gap after the previous body,
-    // not a whole lead-in (330 units) further
-    const step = glyphs[1]!.xMm - glyphs[0]!.xMm;
-    expect(step).toBeCloseTo((600 + JOIN_GAP_EM * 1000 - 270) * scale, 9);
+    expect(form.entry!.x).toBeCloseTo(320 - 77, 4);
+    expect(form.entry!.y).toBe(714);
+    // tail: from the body edge (480) to the exit, only 20 high → TAIL_MAX_EM
+    expect(form.exit!.x - 480).toBeCloseTo(TAIL_MAX_EM * 1000, 6);
   });
 
-  it('leaves a joined form without a separate lead-in as it is', () => {
-    const variant = cursiveAsset().glyphs.find(
-      (glyph) => glyph.unicodeSequence === 'м',
-    )!.variants[1]!;
-    const form = joinedForm(
-      variant as typeof variant & {
-        cursive: NonNullable<typeof variant.cursive>;
-      },
-      1000,
+  it('writes a word with short joins: body to body is tail + gap + lead-in', () => {
+    const { glyphs } = compile('мама', 'CURSIVE', templateCursiveAsset());
+    const scale = glyphs[0]!.heightMm / 1000;
+    const bodyGap =
+      glyphs[1]!.xMm + 320 * scale - (glyphs[0]!.xMm + 480 * scale);
+    expect(bodyGap).toBeCloseTo(
+      // tail + gap (+ room for the 34-unit drop) + lead-in
+      (TAIL_MAX_EM * 1000 + JOIN_GAP_EM * 1000 + JOIN_SLOPE_RATIO * 34 + 77) *
+        scale,
+      6,
     );
-    expect(form.trimmed).toBe(false);
-    expect(form.strokes).toBe(variant.strokes);
+  });
+
+  it('takes the start, middle and end forms by the place in the word', () => {
+    const asset = templateCursiveAsset(true);
+    expect(() => parseHandwritingAsset(asset)).not.toThrow();
+    const { glyphs } = compile('мама и Мама', 'CURSIVE', asset);
+    expect(glyphs.map((glyph) => glyph.variantId)).toEqual([
+      'cursive-initial',
+      'cursive',
+      'cursive',
+      'cursive-final',
+      // a one-letter word starts like any word
+      'cursive-initial',
+      // a capital has one form, joined to the right
+      'cursive',
+      'cursive',
+      'cursive',
+      'cursive-final',
+    ]);
+    expect(glyphs.map((glyph) => glyph.joinPrevious ?? false)).toEqual([
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+    ]);
+    const glyph = asset.glyphs.find((item) => item.unicodeSequence === 'ь')!;
+    // «ь» never starts a word: without a start form the end form is used
+    const withoutInitial = {
+      ...glyph,
+      variants: glyph.variants.filter(
+        (variant) => variant.id !== 'cursive-initial',
+      ),
+    };
+    expect(cursiveFormVariant(withoutInitial, false, false)?.id).toBe(
+      'cursive-final',
+    );
   });
 
   it('keeps print text free of joined-writing forms', () => {
@@ -339,6 +412,13 @@ describe('cursive asset', () => {
 
   it('validates anchors and accepts assets without them', () => {
     expect(() => parseHandwritingAsset(cursiveAsset())).not.toThrow();
+    const noExit = cursiveAsset();
+    noExit.glyphs.find(
+      (item) => item.unicodeSequence === 'м',
+    )!.variants[1]!.cursive = { entry: { x: 0, y: 714 } };
+    expect(() => parseHandwritingAsset(noExit)).toThrow(
+      'INVALID_HANDWRITING_ASSET',
+    );
     const broken = cursiveAsset();
     const glyph = broken.glyphs.find((item) => item.unicodeSequence === 'м')!;
     glyph.variants[1]!.cursive = {

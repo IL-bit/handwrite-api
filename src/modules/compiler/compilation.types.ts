@@ -157,9 +157,19 @@ export interface HandwritingGlyphVariant {
   cursive?: CursiveAnchors;
 }
 
+/**
+ * Place of a joined form in a word: `initial` starts a word (joined only to
+ * the right), `medial` is joined on both sides, `final` ends a word.
+ */
+export type CursiveForm = 'initial' | 'medial' | 'final';
+
 export interface CursiveAnchors {
-  entry: { x: number; y: number };
-  exit: { x: number; y: number };
+  /** Absent on a form that starts a word. */
+  entry?: { x: number; y: number };
+  /** Absent on a form that ends a word (and on «Г», «П», «Т»). */
+  exit?: { x: number; y: number };
+  /** HW-SFF-6.0 forms; older handwriting has one form, used as `medial`. */
+  form?: CursiveForm;
 }
 
 /** PRINT — letters apart (default); CURSIVE — joined Cyrillic «пропись». */

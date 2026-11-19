@@ -8,12 +8,19 @@ from template_spec import (
     CONTROL_BOX_HEIGHT_MM,
     CONTROL_BOX_TOP_OFFSET_MM,
     CURSIVE_TEMPLATE_VERSION,
+    FLOW_TEMPLATE_VERSION,
+    FORM_ALONE,
+    FORM_FINAL,
+    FORM_INITIAL,
+    FORM_LEGACY,
+    FORM_MEDIAL,
     LEGACY_TEMPLATE_VERSION,
     TEMPLATE_VERSION,
     all_characters,
     all_cursive_characters,
     control_page_number,
     control_tops_mm,
+    cursive_cell_count,
     pages,
     template_page_count,
     version_for_page_count,
@@ -45,13 +52,41 @@ class TemplateSpecTest(unittest.TestCase):
         # a group continues on the same page instead of starting a new one
         self.assertIn("Символы для кода", print_pages[-1].groups)
         self.assertIn("Знаки препинания", print_pages[-1].groups)
-        self.assertEqual(list(range(2, 12)), [page.page_number for page in pages()])
+        self.assertEqual(list(range(2, 16)), [page.page_number for page in pages()])
 
-    def test_every_russian_and_kyrgyz_letter_has_one_cursive_cell(self) -> None:
-        cells = [cell.character for page in pages() if page.cursive for cell in page.cells]
-        self.assertEqual(list(all_cursive_characters()), cells)
-        self.assertEqual(len(cells), 72)
-        self.assertFalse(any(character.isascii() for character in cells))
+    def test_lowercase_letters_have_three_forms_and_capitals_one(self) -> None:
+        cells = [(cell.character, cell.form) for page in pages() if page.cursive for cell in page.cells]
+        self.assertEqual(141, len(cells))
+        self.assertEqual(141, cursive_cell_count())
+        self.assertEqual(
+            [("а", FORM_INITIAL), ("а", FORM_MEDIAL), ("а", FORM_FINAL)],
+            cells[:3],
+        )
+        # «ъ», «ы», «ь» never start a word
+        for letter in "ъыь":
+            self.assertEqual([FORM_MEDIAL, FORM_FINAL], [form for character, form in cells if character == letter])
+        for letter in "ңөү":
+            self.assertEqual([FORM_INITIAL, FORM_MEDIAL, FORM_FINAL], [form for character, form in cells if character == letter])
+        capitals = {character: form for character, form in cells if character.isupper()}
+        self.assertEqual(36, len(capitals))
+        self.assertEqual({FORM_ALONE}, {capitals[letter] for letter in "ГПТ"})
+        self.assertEqual({FORM_INITIAL}, {form for letter, form in capitals.items() if letter not in "ГПТ"})
+        self.assertEqual(set(all_cursive_characters()), {character for character, _ in cells})
+
+    def test_a_row_holds_the_three_forms_of_one_letter(self) -> None:
+        page = next(page for page in pages() if page.cursive)
+        self.assertEqual(18, len(page.cells))
+        first_row = [cell for cell in page.cells if cell.y_mm == page.cells[0].y_mm]
+        self.assertEqual(["а", "а", "а"], [cell.character for cell in first_row])
+        for cell in page.cells:
+            self.assertLessEqual(cell.x_mm + cell.width_mm, 210 - 14)
+            self.assertGreaterEqual(cell.x_mm, 14)
+
+    def test_cells_sent_before_6_0_have_one_form_per_letter(self) -> None:
+        for version in (FLOW_TEMPLATE_VERSION, CURSIVE_TEMPLATE_VERSION):
+            cells = [cell for page in pages(version) if page.cursive for cell in page.cells]
+            self.assertEqual(list(all_cursive_characters()), [cell.character for cell in cells])
+            self.assertEqual({FORM_LEGACY}, {cell.form for cell in cells})
 
     def test_cursive_cells_share_the_print_baseline(self) -> None:
         print_cell = next(page for page in pages() if not page.cursive).cells[0]
@@ -61,10 +96,12 @@ class TemplateSpecTest(unittest.TestCase):
         self.assertGreater(cursive_cell.width_mm, print_cell.width_mm)
 
     def test_versions_are_recognised_by_page_count(self) -> None:
-        self.assertEqual(template_page_count(TEMPLATE_VERSION), 11)
+        self.assertEqual(template_page_count(TEMPLATE_VERSION), 15)
+        self.assertEqual(template_page_count(FLOW_TEMPLATE_VERSION), 11)
+        self.assertEqual(version_for_page_count(15), TEMPLATE_VERSION)
         self.assertEqual(template_page_count(CURSIVE_TEMPLATE_VERSION), 17)
         self.assertEqual(template_page_count(LEGACY_TEMPLATE_VERSION), 13)
-        self.assertEqual(version_for_page_count(11), TEMPLATE_VERSION)
+        self.assertEqual(version_for_page_count(11), FLOW_TEMPLATE_VERSION)
         self.assertEqual(version_for_page_count(17), CURSIVE_TEMPLATE_VERSION)
         self.assertEqual(version_for_page_count(13), LEGACY_TEMPLATE_VERSION)
         self.assertIsNone(version_for_page_count(14))
@@ -91,8 +128,8 @@ class TemplateSpecTest(unittest.TestCase):
     def test_control_boxes_share_page_one_with_the_instructions(self) -> None:
         self.assertEqual(1, control_page_number())
         tops = control_tops_mm()
-        # 11 instruction lines, 5.5 mm apart, start 45 mm from the top
-        self.assertGreater(tops[0] - 4, 45 + 10 * 5.5)
+        # 12 instruction lines, 5.5 mm apart, start 45 mm from the top
+        self.assertGreater(tops[0] - 4, 45 + 11 * 5.5)
         for upper, lower in zip(tops, tops[1:]):
             self.assertLess(upper + CONTROL_BOX_TOP_OFFSET_MM + CONTROL_BOX_HEIGHT_MM, lower - 4)
 

@@ -20,10 +20,12 @@ describe('handwriting character sets', () => {
     expect(new Set(SUPPORTED_HANDWRITING_CHARACTERS).size).toBe(176);
   });
 
-  it('asks a client for the code symbols only from a 5.0 template', () => {
-    expect(requiredHandwritingCharacters('HW-SFF-5.0')).toBe(
-      SUPPORTED_HANDWRITING_CHARACTERS,
-    );
+  it('asks a client for the code symbols only from a 5.0+ template', () => {
+    for (const version of ['HW-SFF-6.0', 'HW-SFF-5.0']) {
+      expect(requiredHandwritingCharacters(version)).toBe(
+        SUPPORTED_HANDWRITING_CHARACTERS,
+      );
+    }
     for (const version of ['HW-SFF-4.0', 'HW-SFF-3.1', null, undefined]) {
       expect(requiredHandwritingCharacters(version)).toBe(
         BASE_HANDWRITING_CHARACTERS,
@@ -49,6 +51,13 @@ describe('handwriting character sets', () => {
     for (const character of CODE_HANDWRITING_CHARACTERS) {
       expect(spec).toContain(`"${character}"`);
     }
-    expect(spec).toContain('TEMPLATE_VERSION = "HW-SFF-5.0"');
+    expect(spec).toContain('TEMPLATE_VERSION = "HW-SFF-6.0"');
+    // the service hands out the version the engine generates
+    expect(
+      readFileSync(
+        'src/modules/handwriting/automated-handwriting.service.ts',
+        'utf8',
+      ),
+    ).toContain("const TEMPLATE_VERSION = 'HW-SFF-6.0';");
   });
 });
