@@ -650,6 +650,58 @@ def _attach_cursive(glyphs: list[dict[str, Any]], cursive: list[dict[str, Any]])
 PREVIEW_NON_CONNECTING_CAPITALS = frozenset("ГПТ")
 
 
+# Mirrors joinedForm of the compiler's cursive.ts: a letter joined to the
+# previous one loses most of its lead-in from the left dot of the cell.
+JOIN_LEAD_IN_TOLERANCE_EM = 0.03
+JOIN_LEAD_IN_KEEP_EM = 0.03
+JOIN_GAP_EM = 0.06
+
+
+def _joined_form(variant: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, float], bool]:
+    entry = variant["cursive"]["entry"]
+    strokes = variant["strokes"]
+    tolerance = JOIN_LEAD_IN_TOLERANCE_EM * UNITS_PER_EM
+
+    def near(point: dict[str, float]) -> bool:
+        return math.hypot(point["x"] - entry["x"], point["y"] - entry["y"]) <= tolerance
+
+    def is_lead_in(stroke: dict[str, Any]) -> bool:
+        points = stroke["points"]
+        return not stroke["closed"] and len(points) >= 2 and (near(points[0]) or near(points[-1]))
+
+    body = [stroke for stroke in strokes if not is_lead_in(stroke)]
+    body_xs = [point["x"] for stroke in body for point in stroke["points"]]
+    if len(body) == len(strokes) or not body_xs:
+        return strokes, entry, False
+    cut_x = min(body_xs) - JOIN_LEAD_IN_KEEP_EM * UNITS_PER_EM
+    if entry["x"] >= cut_x:
+        return strokes, entry, False
+    result: list[dict[str, Any]] = []
+    new_entry: dict[str, float] | None = None
+    for stroke in strokes:
+        if not is_lead_in(stroke):
+            result.append(stroke)
+            continue
+        points = stroke["points"] if near(stroke["points"][-1]) else list(reversed(stroke["points"]))
+        kept: list[dict[str, float]] = []
+        for point in points:
+            if point["x"] >= cut_x:
+                kept.append(point)
+                continue
+            if kept:
+                last = kept[-1]
+                t = (last["x"] - cut_x) / (last["x"] - point["x"])
+                kept.append({"x": cut_x, "y": last["y"] + (point["y"] - last["y"]) * t})
+            break
+        if len(kept) >= 2:
+            result.append({"points": kept, "closed": False})
+            if new_entry is None or kept[-1]["x"] < new_entry["x"]:
+                new_entry = kept[-1]
+    if new_entry is None:
+        return strokes, entry, False
+    return result, new_entry, True
+
+
 def _draw_print_line(draw: Any, glyphs: dict[str, Any], line: str, cursor_y: float, scale: float, width: int) -> float:
     cursor_x = 55.0
     for character in line:
@@ -697,20 +749,25 @@ def _draw_cursive_line(draw: Any, glyphs: dict[str, Any], line: str, cursor_y: f
                 cursor_x += glyph["advanceWidth"] * scale
                 previous = None
                 continue
-            entry = variant["cursive"]["entry"]
             exit_point = variant["cursive"]["exit"]
             joins = (
                 previous is not None
                 and character == character.lower()
                 and previous[0] not in PREVIEW_NON_CONNECTING_CAPITALS
             )
-            origin = (previous[1] if joins and previous is not None else cursor_x) - entry["x"] * scale
-            for stroke in variant["strokes"]:
+            if joins and previous is not None:
+                letter_strokes, entry, trimmed = _joined_form(variant)
+                gap = JOIN_GAP_EM * UNITS_PER_EM * scale if trimmed else 0.0
+                origin = previous[1] + gap - entry["x"] * scale
+            else:
+                letter_strokes, entry = variant["strokes"], variant["cursive"]["entry"]
+                origin = cursor_x - entry["x"] * scale
+            for stroke in letter_strokes:
                 points = [(origin + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
                 if len(points) >= 2:
                     draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
             entry_y = cursor_y + entry["y"] * scale
-            if joins and previous is not None and abs(previous[2] - entry_y) > 1:
+            if joins and previous is not None and math.hypot(origin + entry["x"] * scale - previous[1], previous[2] - entry_y) > 1:
                 # the connector the compiler draws between the two anchors
                 x0, y0, x1, y1 = previous[1], previous[2], origin + entry["x"] * scale, entry_y
                 handle = max(abs(x1 - x0), 4) / 2

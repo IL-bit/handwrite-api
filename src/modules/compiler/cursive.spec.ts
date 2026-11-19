@@ -13,6 +13,8 @@ import {
   connectorPoints,
   connects,
   CURSIVE_LETTERS,
+  JOIN_GAP_EM,
+  joinedForm,
 } from './handwriting/cursive.js';
 import {
   HandwritingEngine,
@@ -53,6 +55,54 @@ function cursiveAsset(exitY = BASELINE_Y): HandwritingAsset {
                 cursive: {
                   entry: { x: 0, y: BASELINE_Y },
                   exit: { x: 400, y: exitY },
+                },
+              },
+            ],
+          }
+        : glyph,
+    ),
+  };
+}
+
+/**
+ * Joined forms as they come from a filled template: a long lead-in stroke
+ * from the left dot (x = 0) up to the letter body (x 300…500), the body
+ * ending with its tail at the exit (x = 600).
+ */
+function templateCursiveAsset(): HandwritingAsset {
+  const asset = createPrototypeHandwritingAsset();
+  return {
+    ...asset,
+    glyphs: asset.glyphs.map((glyph) =>
+      CURSIVE_LETTERS.has(glyph.unicodeSequence)
+        ? {
+            ...glyph,
+            variants: [
+              ...glyph.variants,
+              {
+                id: 'cursive',
+                strokes: [
+                  {
+                    closed: false,
+                    points: [
+                      { x: 330, y: 500 },
+                      { x: 200, y: 640 },
+                      { x: 0, y: BASELINE_Y },
+                    ],
+                  },
+                  {
+                    closed: false,
+                    points: [
+                      { x: 330, y: 500 },
+                      { x: 300, y: BASELINE_Y },
+                      { x: 500, y: 500 },
+                      { x: 600, y: 680 },
+                    ],
+                  },
+                ],
+                cursive: {
+                  entry: { x: 0, y: BASELINE_Y },
+                  exit: { x: 600, y: 680 },
                 },
               },
             ],
@@ -168,6 +218,57 @@ describe('cursive («пропись») compilation', () => {
     for (const connector of connectors) {
       expect(connector.points.length).toBeGreaterThan(2);
     }
+  });
+
+  it('shortens the lead-in of a joined letter: one short join, not lead-in plus tail', () => {
+    const asset = templateCursiveAsset();
+    const { glyphs, strokes } = compile('мама', 'CURSIVE', asset);
+    const scale = glyphs[0]!.heightMm / 1000;
+    // first letter keeps its whole lead-in, the others start near the body
+    const leadIns = strokes.filter((stroke) =>
+      stroke.sourceId.endsWith(':stroke:1'),
+    );
+    expect(leadIns).toHaveLength(4);
+    const leadInWidth = (index: number) => {
+      const xs = leadIns[index]!.points.map((point) => point.xMm);
+      return Math.max(...xs) - Math.min(...xs);
+    };
+    expect(leadInWidth(0)).toBeCloseTo(330 * scale, 6);
+    for (let index = 1; index < 4; index += 1)
+      expect(leadInWidth(index)).toBeCloseTo(60 * scale, 6);
+    // connector spans the join gap from the previous exit
+    const connectors = strokes.filter((stroke) =>
+      stroke.sourceId.endsWith(':connector'),
+    );
+    expect(connectors).toHaveLength(3);
+    for (const [index, connector] of connectors.entries()) {
+      expect(connector.points[0]!.xMm).toBeCloseTo(
+        anchorX(glyphs[index]!, 600),
+        9,
+      );
+      expect(connector.points.at(-1)!.xMm).toBeCloseTo(
+        anchorX(glyphs[index]!, 600) + JOIN_GAP_EM * glyphs[0]!.heightMm,
+        9,
+      );
+    }
+    // each next letter starts ~ the tail + gap after the previous body,
+    // not a whole lead-in (330 units) further
+    const step = glyphs[1]!.xMm - glyphs[0]!.xMm;
+    expect(step).toBeCloseTo((600 + JOIN_GAP_EM * 1000 - 270) * scale, 9);
+  });
+
+  it('leaves a joined form without a separate lead-in as it is', () => {
+    const variant = cursiveAsset().glyphs.find(
+      (glyph) => glyph.unicodeSequence === 'м',
+    )!.variants[1]!;
+    const form = joinedForm(
+      variant as typeof variant & {
+        cursive: NonNullable<typeof variant.cursive>;
+      },
+      1000,
+    );
+    expect(form.trimmed).toBe(false);
+    expect(form.strokes).toBe(variant.strokes);
   });
 
   it('keeps print text free of joined-writing forms', () => {

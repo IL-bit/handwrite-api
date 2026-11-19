@@ -4,6 +4,8 @@ import {
   connects,
   cursiveVariant,
   isCursiveLetter,
+  JOIN_GAP_EM,
+  joinedForm,
 } from '../handwriting/cursive.js';
 import {
   clampFontSizePt,
@@ -364,9 +366,17 @@ export class PageLayoutEngine {
       const extent = variantExtent(variant);
       const joinPrevious =
         previous !== null && connects(previous.character, character);
-      const originX = joinPrevious
-        ? previous.exitX - variant.cursive.entry.x * scale
-        : cursor - Math.min(variant.cursive.entry.x, extent.minX) * scale;
+      let originX: number;
+      if (joinPrevious) {
+        const joined = joinedForm(variant, asset.unitsPerEm);
+        originX =
+          previous.exitX +
+          (joined.trimmed ? JOIN_GAP_EM * metrics.emMm : 0) -
+          joined.entry.x * scale;
+      } else {
+        originX =
+          cursor - Math.min(variant.cursive.entry.x, extent.minX) * scale;
+      }
       const right =
         originX + Math.max(extent.maxX, variant.cursive.exit.x) * scale;
       return {
