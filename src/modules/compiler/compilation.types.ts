@@ -120,6 +120,17 @@ export type NormalizedBlock =
   | {
       kind: 'explicitPageBreak';
       sourceReference: string;
+    }
+  | {
+      /** A picture of the DOCX, already turned into pen lines. */
+      kind: 'picture';
+      sourceReference: string;
+      /** Size in Word (`wp:extent`). */
+      widthMm: number;
+      heightMm: number;
+      /** Pen lines, mm from the picture's top-left corner at Word size. */
+      lines: Array<Array<{ xMm: number; yMm: number }>>;
+      indentMm?: ParagraphIndentMm;
     };
 
 export interface NormalizedSection {
@@ -254,11 +265,23 @@ export interface LayoutGlyph {
   joinPrevious?: boolean;
 }
 
+/** A picture placed on the page: its pen lines in sheet mm. */
+export interface LayoutPicture {
+  id: string;
+  lines: Point[][];
+  category: ContentCategory;
+  toolId: string;
+  dependencyKey: string;
+  sourceReference: string;
+}
+
 export interface LayoutPage {
   pageNumber: number;
   sizeMm: PageSizeMm;
   printableBounds: { minX: number; minY: number; maxX: number; maxY: number };
   glyphs: LayoutGlyph[];
+  /** Absent on layouts without pictures. */
+  pictures?: LayoutPicture[];
 }
 
 export interface PageLayout {

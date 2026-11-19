@@ -461,9 +461,7 @@ export class CompilationWorkerService
       );
       const characterCount = normalized.sections
         .flatMap((section) => section.blocks)
-        .flatMap((block) =>
-          block.kind === 'explicitPageBreak' ? [] : block.runs,
-        )
+        .flatMap((block) => ('runs' in block ? block.runs : []))
         .reduce((sum, run) => sum + [...run.text].length, 0);
       if (characterCount > this.maxCharacters)
         throw new CompilationError('CHARACTER_LIMIT_EXCEEDED');

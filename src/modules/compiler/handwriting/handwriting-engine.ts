@@ -293,6 +293,32 @@ export class HandwritingEngine {
         }
         groupMap.set(key, group);
       }
+      for (const picture of page.pictures ?? []) {
+        const key = `${page.pageNumber}:${picture.dependencyKey}:${picture.toolId}`;
+        const group = groupMap.get(key) ?? {
+          pageNumber: page.pageNumber,
+          dependencyKey: picture.dependencyKey,
+          toolId: picture.toolId,
+          strokes: [],
+        };
+        for (const [lineIndex, points] of picture.lines.entries()) {
+          if (points.length < 2) continue;
+          const polyline: Polyline = {
+            sourceId: `${picture.id}:line:${lineIndex + 1}`,
+            sourceReference: picture.sourceReference,
+            category: picture.category,
+            pageNumber: page.pageNumber,
+            dependencyKey: picture.dependencyKey,
+            toolId: picture.toolId,
+            points,
+            reversible: true,
+            closed: false,
+          };
+          this.assertInsideBounds(polyline, page.printableBounds);
+          group.strokes.push(polyline);
+        }
+        groupMap.set(key, group);
+      }
     }
     return [...groupMap.values()].sort(
       (left, right) =>

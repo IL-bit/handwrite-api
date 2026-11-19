@@ -8,6 +8,7 @@ import {
   scaleMargins,
 } from '../../document-processing/paper-size.js';
 import { CompilationError } from '../compilation-errors.js';
+import { vectorizePicture } from './image-vectorizer.js';
 import type {
   CompilationWarning,
   ContentCategory,
@@ -15,6 +16,7 @@ import type {
   NormalizedDocument,
   NormalizedTextRun,
   PageMarginsMm,
+  ParagraphIndentMm,
   PageSizeMm,
 } from '../compilation.types.js';
 
@@ -345,6 +347,15 @@ function parsePaper(section: OrderedNode | null): {
   };
 }
 
+type PictureReader = (
+  drawing: OrderedNode,
+  sourceReference: string,
+  indentMm: ParagraphIndentMm | undefined,
+) => NormalizedBlock;
+
+/** EMU (English Metric Units) per millimetre. */
+const EMU_PER_MM = 36_000;
+
 @Injectable()
 export class DocumentNormalizer {
   private readonly parser = new XMLParser({
@@ -362,7 +373,6 @@ export class DocumentNormalizer {
     const parsed = this.parser.parse(xml.toString('utf8')) as unknown;
     for (const [element, code] of [
       ['w:tbl', 'UNSUPPORTED_TABLE'],
-      ['w:drawing', 'UNSUPPORTED_IMAGE'],
       ['w:pict', 'UNSUPPORTED_IMAGE'],
       ['w:object', 'UNSUPPORTED_EMBEDDED_OBJECT'],
       ['w:altChunk', 'UNSUPPORTED_ALT_CHUNK'],
@@ -404,6 +414,9 @@ export class DocumentNormalizer {
     const blocks: NormalizedBlock[] = [];
     const warnings: CompilationWarning[] = [];
     let paragraphNumber = 0;
+    const relationships = this.relationships(docx);
+    const picture: PictureReader = (drawing, sourceReference, indentMm) =>
+      this.picture(docx, relationships, drawing, sourceReference, indentMm);
 
     for (const child of bodyChildren) {
       if ('w:p' in child) {
@@ -414,6 +427,7 @@ export class DocumentNormalizer {
           blocks,
           warnings,
           styleSheet,
+          picture,
         );
       } else if (
         !('w:sectPr' in child) &&
@@ -447,6 +461,7 @@ export class DocumentNormalizer {
     blocks: NormalizedBlock[],
     warnings: CompilationWarning[],
     styleSheet: DocumentStyleSheet,
+    picture: PictureReader,
   ): void {
     const sourceReference = `paragraph:${paragraphNumber}`;
     const paragraphChildren = Object.values(paragraph).flatMap((value) =>
@@ -567,7 +582,31 @@ export class DocumentNormalizer {
         });
       }
       let text = '';
+      const pushText = () => {
+        if (text.length === 0) return;
+        currentRuns.push({
+          text: normalizedText(text, runReference),
+          category: categoryFor(heading, bold, italic, underline, color),
+          bold,
+          italic,
+          underline,
+          color,
+          sourceReference: runReference,
+          ...runSize,
+        });
+        text = '';
+      };
       for (const child of runChildren) {
+        if ('w:drawing' in child) {
+          // A picture stands on its own lines: the text before it ends a
+          // paragraph part, the text after it starts a new one.
+          pushText();
+          if (currentRuns.length > 0) flush();
+          blocks.push(
+            picture(child, runReference, hasIndent ? indentMm : undefined),
+          );
+          continue;
+        }
         if ('w:t' in child) text += textOf(children(child, 'w:t'));
         if ('w:tab' in child) text += '    ';
         if ('w:cr' in child) text += '\n';
@@ -611,5 +650,65 @@ export class DocumentNormalizer {
       }
     }
     if (currentRuns.length > 0 || runNodes.length === 0) flush();
+  }
+
+  /** `rId` → part name of `word/_rels/document.xml.rels` (internal targets). */
+  private relationships(docx: ValidatedDocx): Map<string, string> {
+    const result = new Map<string, string>();
+    const xml = docx.parts.get('word/_rels/document.xml.rels');
+    if (xml === undefined) return result;
+    const parsed = this.parser.parse(xml.toString('utf8')) as unknown;
+    for (const node of findAll(parsed, 'Relationship')) {
+      const { Id: id, Target: target, TargetMode: mode } = attributes(node);
+      if (typeof id !== 'string' || typeof target !== 'string') continue;
+      if (mode === 'External') continue;
+      const part = target.startsWith('/')
+        ? target.slice(1)
+        : `word/${target}`.replace(/\/\.\//gu, '/');
+      result.set(id, part);
+    }
+    return result;
+  }
+
+  /** An inline or anchored DOCX picture as pen lines at its Word size. */
+  private picture(
+    docx: ValidatedDocx,
+    relationships: Map<string, string>,
+    drawing: OrderedNode,
+    sourceReference: string,
+    indentMm: ParagraphIndentMm | undefined,
+  ): NormalizedBlock {
+    const blips = findAll(drawing, 'a:blip');
+    const extents = findAll(drawing, 'wp:extent');
+    // charts, shapes, SmartArt: no picture to draw
+    if (blips.length !== 1 || extents.length !== 1) {
+      throw new CompilationError('UNSUPPORTED_IMAGE', sourceReference);
+    }
+    const embed = attributes(blips[0]!)['r:embed'];
+    const part =
+      typeof embed === 'string' ? relationships.get(embed) : undefined;
+    const bytes = part === undefined ? undefined : docx.parts.get(part);
+    if (bytes === undefined) {
+      throw new CompilationError('IMAGE_PART_MISSING', sourceReference);
+    }
+    const extent = attributes(extents[0]!);
+    const widthMm = Number(extent.cx) / EMU_PER_MM;
+    const heightMm = Number(extent.cy) / EMU_PER_MM;
+    if (
+      !Number.isFinite(widthMm) ||
+      !Number.isFinite(heightMm) ||
+      widthMm <= 0 ||
+      heightMm <= 0
+    ) {
+      throw new CompilationError('INVALID_DOCX_MEASUREMENT', sourceReference);
+    }
+    return {
+      kind: 'picture',
+      sourceReference,
+      widthMm: Math.round(widthMm * 1000) / 1000,
+      heightMm: Math.round(heightMm * 1000) / 1000,
+      lines: vectorizePicture(bytes, widthMm, heightMm, sourceReference),
+      ...(indentMm === undefined ? {} : { indentMm }),
+    };
   }
 }
