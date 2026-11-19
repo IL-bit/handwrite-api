@@ -645,68 +645,116 @@ def _attach_cursive(glyphs: list[dict[str, Any]], cursive: list[dict[str, Any]])
         glyph["variants"].append({"id": "cursive", "strokes": form["strokes"], "cursive": form["cursive"]})
 
 
+# Capitals whose cursive form never joins the next letter (mirrors
+# NON_CONNECTING_CAPITALS of the compiler's cursive.ts).
+PREVIEW_NON_CONNECTING_CAPITALS = frozenset("ГПТ")
+
+
+def _draw_print_line(draw: Any, glyphs: dict[str, Any], line: str, cursor_y: float, scale: float, width: int) -> float:
+    cursor_x = 55.0
+    for character in line:
+        if character.isspace():
+            cursor_x += 55
+            continue
+        glyph = glyphs.get(character)
+        if glyph is None:
+            continue
+        for stroke in _print_variant(glyph)["strokes"]:
+            points = [(cursor_x + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
+            if len(points) >= 2:
+                draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
+        cursor_x += glyph["advanceWidth"] * scale
+        if cursor_x > width - 140:
+            cursor_x = 55
+            cursor_y += 140
+    return cursor_y + 155
+
+
+def _draw_cursive_line(draw: Any, glyphs: dict[str, Any], line: str, cursor_y: float, scale: float, width: int) -> float:
+    """The line as the compiler writes «пропись»: joined letters, the exit of
+    one letter linked to the entry of the next; other characters in print."""
+    cursor_x = 55.0
+    for word in line.split():
+        # pieces: (character, cursive variant or None)
+        pieces = [(character, _cursive_variant(glyphs.get(character))) for character in word if character in glyphs]
+        word_width = sum(
+            (variant["cursive"]["exit"]["x"] - variant["cursive"]["entry"]["x"]) * scale
+            if variant is not None
+            else glyphs[character]["advanceWidth"] * scale
+            for character, variant in pieces
+        )
+        if cursor_x > 55 and cursor_x + word_width > width - 55:
+            cursor_x = 55.0
+            cursor_y += 140
+        previous: tuple[str, float, float] | None = None  # character, exit x, exit y
+        for character, variant in pieces:
+            if variant is None:
+                glyph = glyphs[character]
+                for stroke in _print_variant(glyph)["strokes"]:
+                    points = [(cursor_x + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
+                    if len(points) >= 2:
+                        draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
+                cursor_x += glyph["advanceWidth"] * scale
+                previous = None
+                continue
+            entry = variant["cursive"]["entry"]
+            exit_point = variant["cursive"]["exit"]
+            joins = (
+                previous is not None
+                and character == character.lower()
+                and previous[0] not in PREVIEW_NON_CONNECTING_CAPITALS
+            )
+            origin = (previous[1] if joins and previous is not None else cursor_x) - entry["x"] * scale
+            for stroke in variant["strokes"]:
+                points = [(origin + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
+                if len(points) >= 2:
+                    draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
+            entry_y = cursor_y + entry["y"] * scale
+            if joins and previous is not None and abs(previous[2] - entry_y) > 1:
+                # the connector the compiler draws between the two anchors
+                x0, y0, x1, y1 = previous[1], previous[2], origin + entry["x"] * scale, entry_y
+                handle = max(abs(x1 - x0), 4) / 2
+                curve = [
+                    (
+                        (1 - t) ** 3 * x0 + 3 * (1 - t) ** 2 * t * (x0 + handle) + 3 * (1 - t) * t**2 * (x1 - handle) + t**3 * x1,
+                        (1 - t) ** 3 * y0 + 3 * (1 - t) ** 2 * t * y0 + 3 * (1 - t) * t**2 * y1 + t**3 * y1,
+                    )
+                    for t in (step / 8 for step in range(9))
+                ]
+                draw.line(curve, fill=(20, 45, 110), width=3, joint="curve")
+            exit_x = origin + exit_point["x"] * scale
+            previous = (character, exit_x, cursor_y + exit_point["y"] * scale)
+            cursor_x = exit_x + 4
+        cursor_x += 55
+    return cursor_y + 155
+
+
 def _preview(asset: dict[str, Any], output: Path, pil: Any) -> None:
     Image, ImageDraw = pil
     glyphs = {glyph["unicodeSequence"]: glyph for glyph in asset["glyphs"]}
-    cursive_line = "мама мыла раму · бүгүн"
     has_cursive = all(
-        _cursive_variant(glyphs.get(character)) is not None for character in cursive_line if character.isalpha()
+        _cursive_variant(glyphs.get(character)) is not None
+        for sentence in CONTROL_SENTENCES
+        for character in sentence
+        if character.isalpha() and not character.isascii()
     )
-    # Drawn on a tall canvas and cropped to the content (at least 1000 px),
-    # so the «пропись» sample line below the print lines is never cut off.
-    width, height = 1800, 2400
+    # Drawn on a tall canvas and cropped to the content (at least 1000 px).
+    width, height = 1800, 2600
     image = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(image)
-    lines = CONTROL_SENTENCES + ("АБВГДЕЁ абвгдеёж Ңң Өө Үү 0123456789", ". , ! ? : ; — № + − = × ÷ % √ ≤ ≥ @ # & / \\ * _",)
-    cursor_y = 70
+    cursor_y = 70.0
     scale = 0.12
-    for line in lines:
-        cursor_x = 55.0
-        for character in line:
-            if character.isspace():
-                cursor_x += 55
-                continue
-            glyph = glyphs.get(character)
-            if glyph is None:
-                continue
-            for stroke in _print_variant(glyph)["strokes"]:
-                points = [(cursor_x + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
-                if len(points) >= 2:
-                    draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
-            cursor_x += glyph["advanceWidth"] * scale
-            if cursor_x > width - 140:
-                cursor_x = 55
-                cursor_y += 140
-        cursor_y += 155
+    # «Пропись» first: that is how the orders with joined writing will look.
     if has_cursive:
-        cursor_x = 55.0
-        for word in cursive_line.split():
-            letters = [character for character in word if character.isalpha()]
-            if not letters:
-                continue
-            variants = [_cursive_variant(glyphs[character]) for character in letters]
-            # width of the joined word, to wrap before it runs off the image
-            word_width = sum(
-                (variant["cursive"]["exit"]["x"] - variant["cursive"]["entry"]["x"]) * scale
-                for variant in variants
-                if variant is not None
-            )
-            if cursor_x > 55 and cursor_x + word_width > width - 55:
-                cursor_x = 55.0
-                cursor_y += 140
-            previous_exit: float | None = None
-            for variant in variants:
-                assert variant is not None
-                entry = variant["cursive"]["entry"]
-                exit_point = variant["cursive"]["exit"]
-                origin = (previous_exit if previous_exit is not None else cursor_x) - entry["x"] * scale
-                for stroke in variant["strokes"]:
-                    points = [(origin + point["x"] * scale, cursor_y + point["y"] * scale) for point in stroke["points"]]
-                    if len(points) >= 2:
-                        draw.line(points, fill=(20, 45, 110), width=3, joint="curve")
-                previous_exit = origin + exit_point["x"] * scale
-            cursor_x = (previous_exit or cursor_x) + 55
-        cursor_y += 155
+        for sentence in CONTROL_SENTENCES:
+            cursor_y = _draw_cursive_line(draw, glyphs, sentence, cursor_y, scale, width)
+        cursor_y += 40
+    lines = CONTROL_SENTENCES + (
+        "АБВГДЕЁ абвгдеёж Ңң Өө Үү 0123456789",
+        ". , ! ? : ; — № + − = × ÷ % √ ≤ ≥ @ # & / \\ * _ { } | ~ ^ $",
+    )
+    for line in lines:
+        cursor_y = _draw_print_line(draw, glyphs, line, cursor_y, scale, width)
     used_height = max(1000, min(height, int(cursor_y) + 20))
     image = image.crop((0, 0, width, used_height))
     output.parent.mkdir(parents=True, exist_ok=True)
