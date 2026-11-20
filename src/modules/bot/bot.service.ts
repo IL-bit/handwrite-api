@@ -52,7 +52,10 @@ import {
 import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
 import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
 import { CatalogQueryService } from '../catalog/catalog-query.service.js';
-import { AutomatedHandwritingService } from '../handwriting/automated-handwriting.service.js';
+import {
+  AutomatedHandwritingService,
+  type HandwritingTemplateStyle,
+} from '../handwriting/automated-handwriting.service.js';
 import { HandwritingWorkerException } from '../handwriting/handwriting-processing.engine.js';
 import { CatalogReadinessService } from '../catalog/catalog-readiness.service.js';
 import { CatalogBootstrapService } from '../catalog/catalog-bootstrap.service.js';
@@ -1400,6 +1403,12 @@ export class BotService {
     if (callback === BOT_CALLBACKS.HANDWRITING_TEMPLATE) {
       return this.downloadHandwritingTemplate(update, user);
     }
+    if (callback === BOT_CALLBACKS.HANDWRITING_TEMPLATE_PRINT) {
+      return this.downloadHandwritingTemplate(update, user, 'print');
+    }
+    if (callback === BOT_CALLBACKS.HANDWRITING_TEMPLATE_CURSIVE) {
+      return this.downloadHandwritingTemplate(update, user, 'cursive');
+    }
     if (callback === BOT_CALLBACKS.HANDWRITING_UPLOAD) {
       return this.openHandwritingUpload(update, user);
     }
@@ -2132,6 +2141,7 @@ export class BotService {
   private async downloadHandwritingTemplate(
     update: ParsedBotUpdate,
     user: User,
+    style?: HandwritingTemplateStyle,
   ): Promise<BotResponse> {
     if (this.customHandwriting === undefined) {
       return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
@@ -2140,7 +2150,64 @@ export class BotService {
     if (flow === null) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
-    return this.sendHandwritingTemplate(update, user, flow.profileId);
+    return this.sendHandwritingTemplate(
+      update,
+      user,
+      flow.profileId,
+      undefined,
+      style,
+    );
+  }
+
+  /**
+   * Step 2 of 5 starts with the style: a «пропись» blank (joined letters
+   * for notes, 6 pages) or a print one (5 pages). The choice decides which
+   * template is generated; «Прислать ещё раз» asks again.
+   */
+  private async handwritingStyleScreen(
+    update: ParsedBotUpdate,
+    user: User,
+    profileId: string,
+    notice?: string,
+  ): Promise<BotResponse> {
+    await this.setSession(
+      user.id,
+      BotSessionState.CUSTOM_HANDWRITING_WIZARD,
+      undefined,
+      undefined,
+      { step: 'template', profileId },
+    );
+    return this.screen(
+      update,
+      [
+        '<b>✍️ Создание своего шрифта · 2 из 5</b>',
+        '',
+        ...(notice === undefined ? [] : [notice, '']),
+        'Каким почерком будет писать шрифт?',
+        '',
+        '<b>✍️ Пропись</b> — буквы соединены, как в тетради: для конспектов. Шаблон на 6 страниц.',
+        '<b>🔤 Печатными</b> — каждая буква отдельно. Шаблон на 5 страниц.',
+        '',
+        '<i>В обоих есть цифры, латиница и математика: греческие буквы, ∫, ∑, ≈, ∈… Степени и индексы пишутся твоими же цифрами.</i>',
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '✍️ Пропись',
+              callback_data: BOT_CALLBACKS.HANDWRITING_TEMPLATE_CURSIVE,
+            },
+          ],
+          [
+            {
+              text: '🔤 Печатными',
+              callback_data: BOT_CALLBACKS.HANDWRITING_TEMPLATE_PRINT,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.MY_HANDWRITINGS,
+      ),
+    );
   }
 
   /** Wizard steps 2 and 3 keep the profile in the session flow. */
@@ -2168,6 +2235,7 @@ export class BotService {
     user: User,
     profileId: string,
     notice?: string,
+    style?: HandwritingTemplateStyle,
   ): Promise<BotResponse> {
     if (this.customHandwriting === undefined) {
       return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
@@ -2176,11 +2244,18 @@ export class BotService {
       await this.clearSession(user.id);
       return this.handwritingSetupUnavailableScreen(update, 'engine');
     }
+    if (style === undefined) {
+      return this.handwritingStyleScreen(update, user, profileId, notice);
+    }
     let template: Awaited<
       ReturnType<AutomatedHandwritingService['sendTemplate']>
     >;
     try {
-      template = await this.customHandwriting.sendTemplate(user, profileId);
+      template = await this.customHandwriting.sendTemplate(
+        user,
+        profileId,
+        style,
+      );
     } catch (error) {
       if (
         !(error instanceof ServiceUnavailableException) &&
@@ -2250,11 +2325,15 @@ export class BotService {
           '2. Пиши одной тёмной ручкой (синей или чёрной), не карандашом.',
           '3. Один символ в клетке, не касаясь рамки.',
           '4. Не обрезай края и четыре чёрных маркера по углам.',
-          '5. Отсканируй все 11 страниц по порядку в один PDF. На первой странице — два контрольных предложения, их тоже нужно переписать.',
+          `5. Отсканируй все ${style === 'cursive' ? 6 : 5} страниц по порядку в один PDF. На первой странице — два контрольных предложения, их тоже нужно переписать.`,
           '',
-          '<b>✍️ Пропись — конспекты твоим почерком</b>',
-          'Страницы «Пропись» (по желанию): в каждой клетке напиши <b>одну</b> букву, как в тетради, — не цепочку. Строчную букву — три раза: как в начале слова, в середине и в конце. Точка слева — начни соединением от неё, точка справа — закончи соединением к ней. Заглавные — только с соединением вправо. Тогда текст будет писаться связной прописью. Не заполнишь — почерк будет писать печатными.',
-          '',
+          ...(style === 'cursive'
+            ? [
+                '<b>✍️ Пропись</b>',
+                'В клетках «пропись» пиши <b>одну</b> букву так, как пишешь её внутри слова в тетради: с подводом слева и хвостиком вправо. Пунктир — высота строчной буквы. Строчные — по два раза: две «а» в одном слове не будут одинаковыми. Цифры, латиницу и знаки — печатными, как обычно пишешь в формулах.',
+                '',
+              ]
+            : []),
           `Контрольная сумма: <code>${template.checksum.slice(0, 16)}</code>…`,
           '',
           '<i>Шаблон личный: он привязан к этому шрифту, чужой шаблон бот не примет.</i>',

@@ -50,7 +50,22 @@ import {
   HANDWRITING_UPLOAD_STATUSES,
 } from './handwriting-preparation-state.js';
 
-const TEMPLATE_VERSION = 'HW-SFF-6.0';
+/**
+ * HW-SFF-7.0 blanks by the style the client picks: «печатный» (5 pages) and
+ * «пропись» (6 pages). Mirrors STYLE_VERSIONS of handwriting-engine/template_spec.py.
+ */
+export type HandwritingTemplateStyle = 'print' | 'cursive';
+const TEMPLATE_VERSION = 'HW-SFF-7.0';
+const TEMPLATE_VERSIONS: Readonly<Record<HandwritingTemplateStyle, string>> = {
+  print: TEMPLATE_VERSION,
+  cursive: 'HW-SFF-7.0-C',
+};
+/** Version of an uploaded PDF until the worker reads its page QR. */
+const VERSIONS_BY_PAGE_COUNT: ReadonlyMap<number, string> = new Map([
+  [5, TEMPLATE_VERSION],
+  [6, TEMPLATE_VERSIONS.cursive],
+  [11, 'HW-SFF-6.0'],
+]);
 const MAX_PDF_PAGES = 20;
 const MAX_ASSET_SIZE = 2_000_000;
 const PDF_MIME_TYPES = new Set(['application/pdf', 'application/octet-stream']);
@@ -234,6 +249,7 @@ export class AutomatedHandwritingService
   async sendTemplate(
     user: User,
     profileId: string,
+    style: HandwritingTemplateStyle = 'print',
   ): Promise<{
     body: Buffer;
     version: string;
@@ -245,7 +261,7 @@ export class AutomatedHandwritingService
       throw new ConflictException('Handwriting preparation is missing');
     }
     const preparationId = profile.preparation.id;
-    const artifact = await this.templateArtifact(profile.id);
+    const artifact = await this.templateArtifact(profile.id, style);
     await this.prisma.$transaction(async (transaction) => {
       await transaction.handwritingPreparation.update({
         where: { id: preparationId },
@@ -259,6 +275,7 @@ export class AutomatedHandwritingService
           entityId: profile.id,
           metadata: {
             templateVersion: artifact.version,
+            style,
             checksum: artifact.checksum,
           },
         },
@@ -267,20 +284,25 @@ export class AutomatedHandwritingService
     return { ...artifact, profileName: profile.name };
   }
 
-  async template(profileId: string): Promise<Buffer> {
-    return (await this.templateArtifact(profileId)).body;
+  async template(
+    profileId: string,
+    style: HandwritingTemplateStyle = 'print',
+  ): Promise<Buffer> {
+    return (await this.templateArtifact(profileId, style)).body;
   }
 
   async templateArtifact(
     profileId: string,
+    style: HandwritingTemplateStyle = 'print',
   ): Promise<{ body: Buffer; version: string; checksum: string }> {
-    const reference = HandwritingProcessingEngine.reference(profileId);
-    const cached = this.templateCache.get(reference);
-    if (cached !== undefined) return { ...cached, version: TEMPLATE_VERSION };
-    const body = await this.processingEngine.generateTemplate(profileId);
+    const version = TEMPLATE_VERSIONS[style];
+    const key = `${HandwritingProcessingEngine.reference(profileId)}:${style}`;
+    const cached = this.templateCache.get(key);
+    if (cached !== undefined) return { ...cached, version };
+    const body = await this.processingEngine.generateTemplate(profileId, style);
     const checksum = createHash('sha256').update(body).digest('hex');
-    this.templateCache.set(reference, { body, checksum });
-    return { body, version: TEMPLATE_VERSION, checksum };
+    this.templateCache.set(key, { body, checksum });
+    return { body, version, checksum };
   }
 
   async acceptSamples(
@@ -344,6 +366,9 @@ export class AutomatedHandwritingService
     if (pageCount < 1 || pageCount > MAX_PDF_PAGES) {
       throw new BadRequestException('PDF page count is not allowed');
     }
+    // the worker reads the exact version from the page QR later
+    const templateVersion =
+      VERSIONS_BY_PAGE_COUNT.get(pageCount) ?? TEMPLATE_VERSION;
     const storageKey = `handwriting/${user.id}/${profile.id}/client-pdf/${randomUUID()}.pdf`;
     const bodyChecksum = createHash('sha256').update(body).digest('hex');
     const previous = await this.prisma.handwritingSourceFile.findFirst({
@@ -407,7 +432,7 @@ export class AutomatedHandwritingService
               sizeBytes: BigInt(body.length),
               detectedMimeType: 'application/pdf',
               pageCount,
-              templateVersion: TEMPLATE_VERSION,
+              templateVersion,
               uploadedByUserId: user.id,
             },
           });
@@ -440,7 +465,7 @@ export class AutomatedHandwritingService
         .filter((key): key is string => key !== null && key !== storageKey)
         .map((key) => this.storage.delete(key)),
     );
-    return { pageCount, templateVersion: TEMPLATE_VERSION, status: nextStatus };
+    return { pageCount, templateVersion, status: nextStatus };
   }
 
   /**

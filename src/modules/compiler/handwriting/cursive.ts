@@ -128,12 +128,15 @@ type CursiveVariant = HandwritingGlyphVariant &
 /**
  * Joined form for a letter's place in a word. HW-SFF-6.0 handwriting has
  * three forms of a lowercase letter (start, middle, end of a word) and one
- * of a capital; older handwriting has one form for every place.
+ * of a capital; older handwriting has one form for every place. HW-SFF-7.0-C
+ * handwriting has samples of one free form: `pick` chooses among those of a
+ * form, preferring samples that join where the word needs a join.
  */
 export function cursiveFormVariant(
   glyph: HandwritingGlyph,
   joinPrevious: boolean,
   joinNext: boolean,
+  pick = 0,
 ): CursiveVariant | undefined {
   const forms = glyph.variants.filter(
     (variant): variant is CursiveVariant => variant.cursive !== undefined,
@@ -141,8 +144,21 @@ export function cursiveFormVariant(
   if (forms.length === 0) return undefined;
   const formOf = (variant: CursiveVariant): CursiveForm =>
     variant.cursive.form ?? 'medial';
-  const find = (form: CursiveForm) =>
-    forms.find((variant) => formOf(variant) === form);
+  const find = (form: CursiveForm) => {
+    // a free form stands for every place in a word
+    const samples = forms.filter(
+      (variant) => formOf(variant) === form || formOf(variant) === 'free',
+    );
+    const joining = samples.filter(
+      (variant) =>
+        (!joinPrevious || variant.cursive.entry !== undefined) &&
+        (!joinNext || variant.cursive.exit !== undefined),
+    );
+    const pool = joining.length > 0 ? joining : samples;
+    return pool.length === 0
+      ? undefined
+      : pool[Math.abs(Math.trunc(pick)) % pool.length];
+  };
   // a one-letter word is started like any word
   const wanted: CursiveForm = joinPrevious
     ? joinNext

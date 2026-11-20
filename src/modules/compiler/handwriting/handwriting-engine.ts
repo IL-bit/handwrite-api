@@ -190,10 +190,11 @@ function assertCursiveAnchors(anchors: unknown): void {
   }
   const { entry, exit, form } = anchors as CursiveAnchors;
   // a word start has no entry; a word end and «Г», «П», «Т» have no exit
-  const entryRequired = form !== 'initial';
+  const entryRequired = form !== 'initial' && form !== 'free';
   const exitRequired = form === undefined || form === 'medial';
   if (
-    (form !== undefined && !['initial', 'medial', 'final'].includes(form)) ||
+    (form !== undefined &&
+      !['initial', 'medial', 'final', 'free'].includes(form)) ||
     (entry === undefined ? entryRequired : !point(entry)) ||
     (form === 'initial' && entry !== undefined) ||
     (exit === undefined ? exitRequired : !point(exit)) ||

@@ -114,7 +114,11 @@ export class HandwritingProcessingEngine {
     await this.run(['health']);
   }
 
-  async generateTemplate(profileId: string): Promise<Buffer> {
+  /** `style`: «печатный» (`print`) or «пропись» (`cursive`) blank. */
+  async generateTemplate(
+    profileId: string,
+    style: 'print' | 'cursive' = 'print',
+  ): Promise<Buffer> {
     this.assertEnabled();
     return this.inWorkspace(async (directory) => {
       const output = resolve(directory, 'template.pdf');
@@ -124,6 +128,8 @@ export class HandwritingProcessingEngine {
         HandwritingProcessingEngine.reference(profileId),
         '--output',
         output,
+        '--style',
+        style,
       ]);
       return this.readLimited(output, 20_000_000);
     });

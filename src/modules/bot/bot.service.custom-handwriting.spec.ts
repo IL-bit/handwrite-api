@@ -153,20 +153,37 @@ function harness(
 }
 
 describe('custom handwriting wizard', () => {
-  it('sends the personal PDF template right after the font name (step 2 of 5)', async () => {
+  it('asks for the style after the font name, then sends that template (step 2 of 5)', async () => {
     const h = harness();
     await h.run(callback(BOT_CALLBACKS.HANDWRITING_CREATE));
 
-    const response = await h.run(text('Мой почерк'));
+    const choice = await h.run(text('Мой почерк'));
 
     expect(h.customHandwriting.create).toHaveBeenCalled();
+    expect(h.customHandwriting.sendTemplate).not.toHaveBeenCalled();
+    expect(choice.text).toContain('2 из 5');
+    expect(choice.text).toContain('Каким почерком');
+    expect(choice.document).toBeUndefined();
+    expect(JSON.stringify(choice.keyboard)).toContain(
+      BOT_CALLBACKS.HANDWRITING_TEMPLATE_CURSIVE,
+    );
+    expect(JSON.stringify(choice.keyboard)).toContain(
+      BOT_CALLBACKS.HANDWRITING_TEMPLATE_PRINT,
+    );
+
+    const response = await h.run(
+      callback(BOT_CALLBACKS.HANDWRITING_TEMPLATE_CURSIVE),
+    );
+
     expect(h.customHandwriting.sendTemplate).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'user-id' }),
       'profile-a',
+      'cursive',
     );
     expect(response.text).toContain('2 из 5');
     expect(response.text).toContain('масштабе 100%');
-    expect(response.text).toContain('11 страниц');
+    expect(response.text).toContain('6 страниц');
+    expect(response.text).toContain('по два раза');
     expect(response.document?.filename).toBe(
       'handwriting-template-Мой-почерк.pdf',
     );
@@ -208,8 +225,9 @@ describe('custom handwriting wizard', () => {
     await h.run(callback(BOT_CALLBACKS.HANDWRITING_CREATE));
     await h.run(text('Мой почерк'));
 
-    // The client uploads a PDF although the template never reached them.
-    const response = await h.run(pdfDocument());
+    const response = await h.run(
+      callback(BOT_CALLBACKS.HANDWRITING_TEMPLATE_PRINT),
+    );
 
     expect(h.customHandwriting.acceptSamples).not.toHaveBeenCalled();
     expect(response.text).toContain('Не удалось подготовить шаблон');
@@ -230,8 +248,10 @@ describe('custom handwriting wizard', () => {
     const response = await h.run(pdfDocument());
 
     expect(h.customHandwriting.acceptSamples).not.toHaveBeenCalled();
+    // back to step 2: the style is asked, then the template is sent
     expect(response.text).toContain('2 из 5');
-    expect(response.document).toBeDefined();
+    expect(response.text).toContain('Сначала заполни');
+    expect(response.text).toContain('Каким почерком');
   });
 
   it('does not accept a PDF without a published setup price', async () => {

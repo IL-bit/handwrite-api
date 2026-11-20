@@ -78,6 +78,52 @@ function decodeXmlText(value: string): string {
   );
 }
 
+/**
+ * Unicode superscript and subscript characters (x², a₁) → the plain
+ * character in a superscript/subscript run: a handwriting writes them with
+ * its own glyphs, smaller, above or below the line.
+ */
+type ScriptAlign = 'superscript' | 'subscript';
+
+function scriptPairs(
+  characters: string,
+  plain: string,
+  verticalAlign: ScriptAlign,
+): [string, { character: string; verticalAlign: ScriptAlign }][] {
+  const plainCharacters = [...plain];
+  return [...characters].map((character, index) => [
+    character,
+    { character: plainCharacters[index]!, verticalAlign },
+  ]);
+}
+
+const SCRIPT_CHARACTERS = new Map([
+  ...scriptPairs('⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ', '0123456789+−=()ni', 'superscript'),
+  ...scriptPairs('₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎', '0123456789+−=()', 'subscript'),
+]);
+
+/** Splits a run where Unicode superscript/subscript characters start or end. */
+function withScripts(run: NormalizedTextRun): NormalizedTextRun[] {
+  if (![...run.text].some((character) => SCRIPT_CHARACTERS.has(character)))
+    return [run];
+  const parts: NormalizedTextRun[] = [];
+  for (const character of run.text) {
+    const script = SCRIPT_CHARACTERS.get(character);
+    const verticalAlign = script?.verticalAlign ?? run.verticalAlign;
+    const text = script?.character ?? character;
+    const last = parts.at(-1);
+    if (last !== undefined && last.verticalAlign === verticalAlign) {
+      last.text += text;
+      continue;
+    }
+    const part: NormalizedTextRun = { ...run, text };
+    if (verticalAlign === undefined) delete part.verticalAlign;
+    else part.verticalAlign = verticalAlign;
+    parts.push(part);
+  }
+  return parts;
+}
+
 function textOf(nodes: OrderedNode[]): string {
   return decodeXmlText(
     nodes
@@ -612,6 +658,14 @@ export class DocumentNormalizer {
         fontSizeFrom(runPropertyNodes),
       );
       const runSize = fontSizePt === null ? {} : { fontSizePt };
+      // powers and indices: Word's superscript and subscript
+      const vertAlign = propertyValue(runPropertyNodes, 'w:vertAlign');
+      const verticalAlign: ScriptAlign | null =
+        vertAlign === 'superscript' || vertAlign === 'subscript'
+          ? vertAlign
+          : null;
+      const runFormat =
+        verticalAlign === null ? runSize : { ...runSize, verticalAlign };
       const color =
         typeof colorValue === 'string' ? colorValue.toUpperCase() : null;
       if (bold || italic || underline || color !== null) {
@@ -624,16 +678,18 @@ export class DocumentNormalizer {
       let text = '';
       const pushText = () => {
         if (text.length === 0) return;
-        currentRuns.push({
-          text: normalizedText(text, runReference),
-          category: categoryFor(heading, bold, italic, underline, color),
-          bold,
-          italic,
-          underline,
-          color,
-          sourceReference: runReference,
-          ...runSize,
-        });
+        currentRuns.push(
+          ...withScripts({
+            text: normalizedText(text, runReference),
+            category: categoryFor(heading, bold, italic, underline, color),
+            bold,
+            italic,
+            underline,
+            color,
+            sourceReference: runReference,
+            ...runFormat,
+          }),
+        );
         text = '';
       };
       for (const child of runChildren) {
@@ -654,16 +710,24 @@ export class DocumentNormalizer {
           const type = attributes(child)['w:type'];
           if (type === 'page') {
             if (text.length > 0) {
-              currentRuns.push({
-                text: normalizedText(text, runReference),
-                category: categoryFor(heading, bold, italic, underline, color),
-                bold,
-                italic,
-                underline,
-                color,
-                sourceReference: runReference,
-                ...runSize,
-              });
+              currentRuns.push(
+                ...withScripts({
+                  text: normalizedText(text, runReference),
+                  category: categoryFor(
+                    heading,
+                    bold,
+                    italic,
+                    underline,
+                    color,
+                  ),
+                  bold,
+                  italic,
+                  underline,
+                  color,
+                  sourceReference: runReference,
+                  ...runFormat,
+                }),
+              );
               text = '';
             }
             flush();
@@ -677,16 +741,18 @@ export class DocumentNormalizer {
         }
       }
       if (text.length > 0) {
-        currentRuns.push({
-          text: normalizedText(text, runReference),
-          category: categoryFor(heading, bold, italic, underline, color),
-          bold,
-          italic,
-          underline,
-          color,
-          sourceReference: runReference,
-          ...runSize,
-        });
+        currentRuns.push(
+          ...withScripts({
+            text: normalizedText(text, runReference),
+            category: categoryFor(heading, bold, italic, underline, color),
+            bold,
+            italic,
+            underline,
+            color,
+            sourceReference: runReference,
+            ...runFormat,
+          }),
+        );
       }
     }
     if (currentRuns.length > 0 || runNodes.length === 0) flush();

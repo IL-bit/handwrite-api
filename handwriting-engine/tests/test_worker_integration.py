@@ -15,10 +15,14 @@ try:
         PAGE_HEIGHT_MM,
         PAGE_WIDTH_MM,
         CURSIVE_TEMPLATE_VERSION,
+        FORM_TEMPLATE_VERSION,
+        SCRIPT_TEMPLATE_VERSION,
+        SEVEN_X_HEIGHT_MM,
         TEMPLATE_VERSION,
         all_cursive_characters,
         control_page_number,
         control_tops_mm,
+        is_cursive_cell,
         pages,
     )
     from worker import ProcessingError, generate_template, precheck_pdf, process_pdf
@@ -28,6 +32,7 @@ except ImportError:
     DEPENDENCIES_AVAILABLE = False
     TEMPLATE_VERSION = ""
     CURSIVE_TEMPLATE_VERSION = ""
+    FORM_TEMPLATE_VERSION = ""
 
 
 @unittest.skipUnless(DEPENDENCIES_AVAILABLE, "handwriting engine dependencies are not installed")
@@ -195,7 +200,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             self.assertEqual("NEEDS_CORRECTION", result["status"])
             self.assertEqual("PAGE_COUNT_MISMATCH", result["problems"][0]["code"])
 
-    def _submission(self, root: Path, fill_cursive: bool, version: str = TEMPLATE_VERSION) -> Path:
+    def _submission(self, root: Path, fill_cursive: bool, version: str = FORM_TEMPLATE_VERSION) -> Path:
         """Fills the generated template with synthetic pen strokes and scans it.
 
         Print cells get a «V»; cursive cells get one joined letter that starts
@@ -230,7 +235,31 @@ class WorkerIntegrationTest(unittest.TestCase):
                     else None
                 )
                 for cell in specification.cells if specification is not None else ():
-                    if specification.cursive:
+                    seven = cell.height_mm == 28.0
+                    if is_cursive_cell(specification, cell) and seven:
+                        if not fill_cursive:
+                            continue
+                        # HW-SFF-7.0-C: notebook-sized, lead-in from the
+                        # baseline, two humps, a tail — no marks to follow
+                        baseline = cell.y_mm + cell.baseline_mm
+                        top = baseline - SEVEN_X_HEIGHT_MM
+                        left = cell.x_mm + 6
+                        points = (
+                            (left * scale_x, baseline * scale_y),
+                            ((left + 4) * scale_x, top * scale_y),
+                            ((left + 7) * scale_x, baseline * scale_y),
+                            ((left + 10) * scale_x, top * scale_y),
+                            ((left + 13) * scale_x, baseline * scale_y),
+                            ((left + 17) * scale_x, (baseline - 1) * scale_y),
+                        )
+                    elif seven:
+                        baseline = cell.y_mm + cell.baseline_mm
+                        points = (
+                            ((cell.x_mm + 7) * scale_x, (baseline - 8) * scale_y),
+                            ((cell.x_mm + 12) * scale_x, baseline * scale_y),
+                            ((cell.x_mm + 18) * scale_x, (baseline - 8) * scale_y),
+                        )
+                    elif specification.cursive:
                         if not fill_cursive:
                             continue
                         baseline = cell.y_mm + cell.baseline_mm
@@ -321,6 +350,45 @@ class WorkerIntegrationTest(unittest.TestCase):
             # print forms stay the first variant
             for glyph in asset["glyphs"]:
                 self.assertNotIn("cursive", glyph["variants"][0])
+
+    def test_cursive_blank_7_0_c_finds_the_joins_without_marks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            submission = self._submission(root, fill_cursive=True, version=SCRIPT_TEMPLATE_VERSION)
+
+            result = process_pdf(
+                submission,
+                "TESTREFERENCE",
+                root / "font.sff.json",
+                root / "preview.png",
+                root / "report.json",
+            )
+
+            self.assertEqual("WAITING_FOR_USER_APPROVAL", result["status"], result.get("problems", [])[:10])
+            self.assertEqual(SCRIPT_TEMPLATE_VERSION, result["templateVersion"])
+            self.assertTrue(result["cursiveRequested"])
+            self.assertEqual(108, result["cursiveGlyphCount"])
+            self.assertEqual(148, result["glyphCount"])
+            asset = json.loads((root / "font.sff.json").read_text(encoding="utf-8"))
+            glyphs = {glyph["unicodeSequence"]: glyph for glyph in asset["glyphs"]}
+            # Cyrillic exists only in joined writing: two samples of a lowercase letter
+            self.assertEqual(["cursive", "cursive-2"], [variant["id"] for variant in glyphs["м"]["variants"]])
+            self.assertEqual(["cursive"], [variant["id"] for variant in glyphs["М"]["variants"]])
+            for character in "мап":
+                for variant in glyphs[character]["variants"]:
+                    anchors = variant["cursive"]
+                    self.assertEqual("free", anchors["form"])
+                    self.assertAlmostEqual(anchors["entry"]["y"], 714, delta=80)
+                    self.assertAlmostEqual(anchors["exit"]["y"], 714, delta=80)
+                    self.assertLess(anchors["entry"]["x"], anchors["exit"]["x"])
+            # a capital starts a word: no entry; «П» is never joined on
+            self.assertNotIn("entry", glyphs["М"]["variants"][0]["cursive"])
+            self.assertNotIn("exit", glyphs["П"]["variants"][0]["cursive"])
+            # print characters are scaled to the x-height of the joined letters
+            def height(glyph: dict) -> float:
+                ys = [point["y"] for stroke in glyph["variants"][0]["strokes"] for point in stroke["points"]]
+                return max(ys) - min(ys)
+            self.assertAlmostEqual(height(glyphs["x"]), height(glyphs["а"]), delta=height(glyphs["а"]) * 0.25)
 
     def test_blank_cursive_pages_mean_print_only(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

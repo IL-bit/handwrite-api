@@ -63,6 +63,11 @@ export function spread(key: string, count: number): number[] {
   return values;
 }
 
+/** A deterministic non-negative whole number for choosing a sample. */
+export function samplePick(key: string): number {
+  return createHash('sha256').update(key).digest().readUInt32BE(0);
+}
+
 /** Up/down drift of a line at `xMm` (mm, positive is down the sheet). */
 export function lineDriftMm(
   seed: string,
