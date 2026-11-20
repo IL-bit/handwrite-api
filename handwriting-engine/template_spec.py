@@ -4,17 +4,35 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-TEMPLATE_VERSION = "HW-SFF-6.0"
+# HW-SFF-7.0 comes in two blanks; the client picks the style first:
+#  - HW-SFF-7.0 («печатный»): print characters only, math included;
+#  - HW-SFF-7.0-C («пропись»): every Russian/Kyrgyz letter in joined writing
+#    (lowercase twice, no forms, no join marks) and the other characters in
+#    print. Small cells of one size: about half the pages of HW-SFF-6.0.
+TEMPLATE_VERSION = "HW-SFF-7.0"
+SCRIPT_TEMPLATE_VERSION = "HW-SFF-7.0-C"
 # Templates already sent to clients keep their exact grid:
+#  - HW-SFF-6.0: print pages, «пропись» in three forms with join marks;
 #  - HW-SFF-5.0: the same print pages, one «пропись» cell per letter;
 #  - HW-SFF-4.0: one page per character group, «пропись», control page last;
 #  - HW-SFF-3.1: the same print pages without «пропись».
+FORM_TEMPLATE_VERSION = "HW-SFF-6.0"
 CURSIVE_TEMPLATE_VERSION = "HW-SFF-4.0"
 LEGACY_TEMPLATE_VERSION = "HW-SFF-3.1"
 FLOW_TEMPLATE_VERSION = "HW-SFF-5.0"
-TEMPLATE_VERSIONS = (TEMPLATE_VERSION, FLOW_TEMPLATE_VERSION, CURSIVE_TEMPLATE_VERSION, LEGACY_TEMPLATE_VERSION)
+TEMPLATE_VERSIONS = (
+    TEMPLATE_VERSION,
+    SCRIPT_TEMPLATE_VERSION,
+    FORM_TEMPLATE_VERSION,
+    FLOW_TEMPLATE_VERSION,
+    CURSIVE_TEMPLATE_VERSION,
+    LEGACY_TEMPLATE_VERSION,
+)
+SEVEN_VERSIONS = (TEMPLATE_VERSION, SCRIPT_TEMPLATE_VERSION)
+# Template styles a client picks from → the version generated for it.
+STYLE_VERSIONS = {"print": TEMPLATE_VERSION, "cursive": SCRIPT_TEMPLATE_VERSION}
 # Versions with all print characters in one flow and the control boxes on page 1.
-FLOW_VERSIONS = (TEMPLATE_VERSION, FLOW_TEMPLATE_VERSION)
+FLOW_VERSIONS = (TEMPLATE_VERSION, SCRIPT_TEMPLATE_VERSION, FORM_TEMPLATE_VERSION, FLOW_TEMPLATE_VERSION)
 PAGE_WIDTH_MM = 210.0
 PAGE_HEIGHT_MM = 297.0
 MARKER_SIZE_MM = 6.0
@@ -37,6 +55,19 @@ CHARACTER_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 GROUPS_SINCE_5_0 = 1
 CELLS_PER_PRINT_PAGE = 30
 
+# Added in HW-SFF-7.0: what school and university notes are written with.
+# Powers and indices need no cells: they are the client's own characters,
+# written smaller above or below the line.
+MATH_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Греческие буквы", tuple("αβγδεθλμπρστφωΔΣΩΦ")),
+    (
+        "Знаки математики",
+        ("±", "≈", "≠", "≡", "∞", "∫", "∑", "∂", "∇", "→", "⇒", "⇔", "∈", "∉", "⊂", "∪", "∩", "∅", "∀", "∃", "°", "∠", "⊥", "∥", "·", "′"),
+    ),
+)
+# Print groups of HW-SFF-7.0-C: the Russian/Kyrgyz letters are its «пропись».
+SCRIPT_SKIPPED_GROUPS = frozenset({"Заглавные русские буквы", "Строчные русские буквы", "Кыргызские символы"})
+
 # «Пропись»: Russian + Kyrgyz letters written joined, one sample each.
 CURSIVE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Пропись: строчные буквы", tuple("абвгдеёжзийклмнопрстуфхцчшщъыьэюяңөү")),
@@ -52,6 +83,9 @@ FORM_INITIAL = "initial"
 FORM_MEDIAL = "medial"
 FORM_FINAL = "final"
 FORM_ALONE = "alone"
+# HW-SFF-7.0-C: one free form, written as in a notebook (no marks); the
+# engine finds where the joins start and end.
+FORM_FREE = "free"
 # HW-SFF-4.0/5.0 cells: entry at the left mark, the tail is the exit.
 FORM_LEGACY = ""
 LOWERCASE_FORMS = (FORM_INITIAL, FORM_MEDIAL, FORM_FINAL)
@@ -92,6 +126,26 @@ FORM_MARK_INSET_MM = 3.5
 # Entry/exit marks on the baseline, measured from the cell's left/right edge.
 CURSIVE_MARK_INSET_MM = 4.0
 
+# HW-SFF-7.0 cells: one row height for print and «пропись», eight rows a
+# page. A print row has seven cells, a «пропись» row six wider ones (a
+# joined letter has its lead-in and tail). The baseline is 19 mm under the
+# cell top: 12 mm of crop above it for capitals, 8 mm below for loops.
+SEVEN_CELL_HEIGHT_MM = 28.0
+SEVEN_BASELINE_MM = 19.0
+SEVEN_GAP_X_MM = 2.0
+SEVEN_GAP_Y_MM = 2.5
+SEVEN_TOP_MM = 40.0
+SEVEN_ROWS = 8
+SEVEN_PRINT_COLUMNS = 7
+SEVEN_PRINT_CELL_WIDTH_MM = 26.0
+SEVEN_SCRIPT_COLUMNS = 6
+SEVEN_SCRIPT_CELL_WIDTH_MM = 30.0
+# Notebook-sized «пропись»: the x-height guide is 5 mm (HW-SFF-6.0: 7 mm).
+SEVEN_X_HEIGHT_MM = 5.0
+# Samples of each lowercase letter in HW-SFF-7.0-C: two copies of a letter
+# in one word must not look stamped.
+SCRIPT_LOWERCASE_SAMPLES = 2
+
 CONTROL_SENTENCES = (
     "Привет! Это образец моего нового почерка.",
     "Бүгүн аба ырайы жакшы. 1234567890",
@@ -115,6 +169,8 @@ class Cell:
     baseline_mm: float
     # «пропись» cells only: which joined form the client writes there
     form: str = FORM_LEGACY
+    # HW-SFF-7.0 pages mix both kinds of cells
+    cursive: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,6 +189,10 @@ def _check_version(version: str) -> None:
 
 def character_groups(version: str = TEMPLATE_VERSION) -> tuple[tuple[str, tuple[str, ...]], ...]:
     _check_version(version)
+    if version == SCRIPT_TEMPLATE_VERSION:
+        return tuple(group for group in CHARACTER_GROUPS + MATH_GROUPS if group[0] not in SCRIPT_SKIPPED_GROUPS)
+    if version == TEMPLATE_VERSION:
+        return CHARACTER_GROUPS + MATH_GROUPS
     if version in FLOW_VERSIONS:
         return CHARACTER_GROUPS
     return CHARACTER_GROUPS[: len(CHARACTER_GROUPS) - GROUPS_SINCE_5_0]
@@ -144,7 +204,12 @@ def all_characters(version: str = TEMPLATE_VERSION) -> tuple[str, ...]:
 
 def has_cursive(version: str = TEMPLATE_VERSION) -> bool:
     _check_version(version)
-    return version != LEGACY_TEMPLATE_VERSION
+    return version not in (LEGACY_TEMPLATE_VERSION, TEMPLATE_VERSION)
+
+
+def cursive_required(version: str) -> bool:
+    """HW-SFF-7.0-C is a «пропись» blank: its letters are not optional."""
+    return version == SCRIPT_TEMPLATE_VERSION
 
 
 def control_tops_mm(version: str = TEMPLATE_VERSION) -> tuple[float, ...]:
@@ -279,6 +344,79 @@ def _grouped_print_pages(groups: tuple[tuple[str, tuple[str, ...]], ...]) -> lis
     return result
 
 
+def _seven_pages(version: str) -> list[TemplatePage]:
+    """HW-SFF-7.0 / 7.0-C: rows of one height, «пропись» rows first (six
+    cells), then print rows (seven cells), eight rows a page; a page may
+    hold both kinds."""
+    rows: list[tuple[str, tuple[tuple[str, bool], ...]]] = []
+    if version == SCRIPT_TEMPLATE_VERSION:
+        lowercase_title, lowercase = CURSIVE_GROUPS[0]
+        capitals_title, capitals = CURSIVE_GROUPS[1]
+        # the samples of a letter stand side by side
+        letters = [letter for letter in lowercase for _ in range(SCRIPT_LOWERCASE_SAMPLES)]
+        for title, flow in ((lowercase_title, letters), (capitals_title, list(capitals))):
+            for offset in range(0, len(flow), SEVEN_SCRIPT_COLUMNS):
+                rows.append((title, tuple((letter, True) for letter in flow[offset : offset + SEVEN_SCRIPT_COLUMNS])))
+    flow = [(title, character) for title, group in character_groups(version) for character in group]
+    for offset in range(0, len(flow), SEVEN_PRINT_COLUMNS):
+        chunk = flow[offset : offset + SEVEN_PRINT_COLUMNS]
+        for title in dict.fromkeys(title for title, _ in chunk):
+            rows.append((title, tuple((character, False) for group_title, character in chunk if group_title == title)))
+    # a group split over two rows by the flow is merged back where it fits
+    merged: list[tuple[tuple[str, ...], tuple[tuple[str, bool], ...]]] = []
+    for title, cells in rows:
+        if merged and not cells[0][1]:
+            titles, previous = merged[-1]
+            if not previous[0][1] and len(previous) + len(cells) <= SEVEN_PRINT_COLUMNS:
+                merged[-1] = (titles + (title,), previous + cells)
+                continue
+        merged.append(((title,), cells))
+    result: list[TemplatePage] = []
+    for page_index, offset in enumerate(range(0, len(merged), SEVEN_ROWS)):
+        chunk_rows = merged[offset : offset + SEVEN_ROWS]
+        cells: list[Cell] = []
+        for row_index, (_, row) in enumerate(chunk_rows):
+            cursive = row[0][1]
+            columns = SEVEN_SCRIPT_COLUMNS if cursive else SEVEN_PRINT_COLUMNS
+            width = SEVEN_SCRIPT_CELL_WIDTH_MM if cursive else SEVEN_PRINT_CELL_WIDTH_MM
+            left = (PAGE_WIDTH_MM - columns * width - (columns - 1) * SEVEN_GAP_X_MM) / 2
+            y = SEVEN_TOP_MM + row_index * (SEVEN_CELL_HEIGHT_MM + SEVEN_GAP_Y_MM)
+            for column, (character, _) in enumerate(row):
+                cells.append(
+                    Cell(
+                        character,
+                        left + column * (width + SEVEN_GAP_X_MM),
+                        y,
+                        width,
+                        SEVEN_CELL_HEIGHT_MM,
+                        SEVEN_BASELINE_MM,
+                        FORM_FREE if cursive else FORM_LEGACY,
+                        cursive,
+                    )
+                )
+        names = tuple(dict.fromkeys(title for titles, _ in chunk_rows for title in titles))
+        result.append(
+            TemplatePage(
+                page_index + 2,
+                "",
+                tuple(cells),
+                cursive=any(cell.cursive for cell in cells),
+                groups=names,
+            )
+        )
+    total = len(result)
+    return [
+        TemplatePage(
+            page.page_number,
+            f"Символы {index + 1}/{total}: " + ", ".join(_short_group_name(name) for name in page.groups),
+            page.cells,
+            page.cursive,
+            page.groups,
+        )
+        for index, page in enumerate(result)
+    ]
+
+
 def pages(version: str = TEMPLATE_VERSION) -> tuple[TemplatePage, ...]:
     """Cell pages of a template version in PDF order, numbered as in the PDF.
 
@@ -287,11 +425,13 @@ def pages(version: str = TEMPLATE_VERSION) -> tuple[TemplatePage, ...]:
     part of this list.
     """
     groups = character_groups(version)
+    if version in SEVEN_VERSIONS:
+        return tuple(_seven_pages(version))
     result = _flow_print_pages(groups) if version in FLOW_VERSIONS else _grouped_print_pages(groups)
     if not has_cursive(version):
         return tuple(result)
     page_number = result[-1].page_number + 1
-    if version == TEMPLATE_VERSION:
+    if version == FORM_TEMPLATE_VERSION:
         return tuple(result + _form_pages(page_number))
     per_page = CURSIVE_COLUMNS * CURSIVE_ROWS
     for title, characters in CURSIVE_GROUPS:
@@ -315,8 +455,13 @@ def control_page_number(version: str = TEMPLATE_VERSION) -> int:
     return 1 if version in FLOW_VERSIONS else template_page_count(version)
 
 
+def is_cursive_cell(page: TemplatePage, cell: Cell) -> bool:
+    """HW-SFF-7.0 marks each cell; older pages are all «пропись» or all print."""
+    return cell.cursive or (page.cursive and not any(other.cursive for other in page.cells))
+
+
 def cursive_cell_count(version: str = TEMPLATE_VERSION) -> int:
-    return sum(len(page.cells) for page in pages(version) if page.cursive)
+    return sum(1 for page in pages(version) for cell in page.cells if is_cursive_cell(page, cell))
 
 
 def version_for_page_count(page_count: int) -> str | None:

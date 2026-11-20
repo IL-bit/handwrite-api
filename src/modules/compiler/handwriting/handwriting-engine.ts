@@ -16,7 +16,29 @@ import {
   writtenForm,
   printVariants,
 } from './cursive.js';
+import {
+  ANCHOR_REACH_EM,
+  anchorDirection,
+  cutLeadIn,
+  LEAD_IN_CUT_EM,
+  letterVariation,
+  lineDriftMm,
+  penLifted,
+  smoothStroke,
+} from './natural-variation.js';
 import { GLYPH_SIMPLIFY_MM, simplifyPoints } from './simplify-points.js';
+
+type Bounds = { minX: number; minY: number; maxX: number; maxY: number };
+
+function inside(points: readonly Point[], bounds: Bounds): boolean {
+  return points.every(
+    (point) =>
+      point.xMm >= bounds.minX &&
+      point.xMm <= bounds.maxX &&
+      point.yMm >= bounds.minY &&
+      point.yMm <= bounds.maxY,
+  );
+}
 
 const MAX_ASSET_GLYPHS = 512;
 const MAX_VARIANTS_PER_GLYPH = 8;
@@ -168,10 +190,11 @@ function assertCursiveAnchors(anchors: unknown): void {
   }
   const { entry, exit, form } = anchors as CursiveAnchors;
   // a word start has no entry; a word end and «Г», «П», «Т» have no exit
-  const entryRequired = form !== 'initial';
+  const entryRequired = form !== 'initial' && form !== 'free';
   const exitRequired = form === undefined || form === 'medial';
   if (
-    (form !== undefined && !['initial', 'medial', 'final'].includes(form)) ||
+    (form !== undefined &&
+      !['initial', 'medial', 'final', 'free'].includes(form)) ||
     (entry === undefined ? entryRequired : !point(entry)) ||
     (form === 'initial' && entry !== undefined) ||
     (exit === undefined ? exitRequired : !point(exit)) ||
@@ -197,11 +220,18 @@ function variantFor(glyph: HandwritingGlyph, seed: string, sourceId: string) {
 
 @Injectable()
 export class HandwritingEngine {
+  /**
+   * `naturalVariation` (on by default) gives «пропись» the drift of a hand:
+   * letters vary a little in size, lean, height and shape, lines wave, and
+   * the pen is now and then lifted inside a word. Print text is unchanged.
+   */
   vectorize(
     layout: PageLayout,
     asset: HandwritingAsset,
     seed: string,
+    options: { naturalVariation?: boolean } = {},
   ): StrokeGroup[] {
+    const naturalVariation = options.naturalVariation ?? true;
     const glyphs = new Map(
       asset.glyphs.map((glyph) => [glyph.unicodeSequence, glyph]),
     );
@@ -209,6 +239,8 @@ export class HandwritingEngine {
     for (const page of layout.pages) {
       // Exit point (mm) of the previous joined-writing letter on the page.
       let previousExit: Point | null = null;
+      // the direction the pen leaves that exit in
+      let previousExitDirection: Point | undefined;
       for (const placement of page.glyphs) {
         const glyph = glyphs.get(placement.character);
         if (glyph === undefined) {
@@ -226,7 +258,7 @@ export class HandwritingEngine {
         if (variant === undefined)
           throw new CompilationError('MISSING_GLYPH_VARIANT');
         const scale = placement.heightMm / asset.unitsPerEm;
-        const toSheet = (point: { x: number; y: number }): Point => ({
+        const plainSheet = (point: { x: number; y: number }): Point => ({
           xMm: placement.xMm + point.x * scale,
           yMm: placement.baselineYMm - placement.heightMm + point.y * scale,
         });
@@ -247,16 +279,86 @@ export class HandwritingEngine {
                 asset.unitsPerEm,
               )
             : null;
+        const sourceStrokes = written?.strokes ?? variant.strokes;
+        let toSheet = plainSheet;
+        if (naturalVariation && written !== null) {
+          // the letter varies around the bottom of its ink; the line drifts
+          let minX = Number.POSITIVE_INFINITY;
+          let maxX = Number.NEGATIVE_INFINITY;
+          let maxY = Number.NEGATIVE_INFINITY;
+          for (const stroke of sourceStrokes)
+            for (const point of stroke.points) {
+              minX = Math.min(minX, point.x);
+              maxX = Math.max(maxX, point.x);
+              maxY = Math.max(maxY, point.y);
+            }
+          const vary = letterVariation(
+            `${seed}:letter:${placement.id}`,
+            asset.unitsPerEm,
+            { x: (minX + maxX) / 2, y: Math.min(maxY, asset.unitsPerEm) },
+          );
+          const varied = (point: { x: number; y: number }): Point => {
+            const sheet = plainSheet(vary(point));
+            return {
+              xMm: sheet.xMm,
+              yMm:
+                sheet.yMm +
+                lineDriftMm(
+                  seed,
+                  page.pageNumber,
+                  placement.baselineYMm,
+                  plainSheet(point).xMm,
+                  placement.heightMm,
+                ),
+            };
+          };
+          // at the edge of the printable area the letter stays as laid out
+          if (
+            sourceStrokes.every((stroke) =>
+              inside(stroke.points.map(varied), page.printableBounds),
+            )
+          )
+            toSheet = varied;
+        }
+        const sheetStrokes = sourceStrokes.map((stroke) =>
+          stroke.points.map(toSheet),
+        );
+        const reachMm = placement.heightMm * ANCHOR_REACH_EM;
         if (placement.joinPrevious === true && previousExit !== null) {
-          const entry =
+          const lifted = naturalVariation && penLifted(seed, placement.id);
+          let entry =
             written?.entry === undefined ? null : toSheet(written.entry);
+          // the lead-in starts at the height of the tail (as laid out)
+          if (entry !== null && !lifted)
+            entry =
+              cutLeadIn(
+                sheetStrokes,
+                entry,
+                previousExit,
+                placement.heightMm * LEAD_IN_CUT_EM,
+                reachMm,
+              ) ?? entry;
           if (
             entry !== null &&
+            !lifted &&
             Math.hypot(
               entry.xMm - previousExit.xMm,
               entry.yMm - previousExit.yMm,
             ) > CONNECTOR_MIN_GAP_MM
           ) {
+            const entryDirection = naturalVariation
+              ? anchorDirection(sheetStrokes, entry, 'entry', reachMm)
+              : undefined;
+            let points = connectorPoints(previousExit, entry, 8, {
+              ...(previousExitDirection === undefined
+                ? {}
+                : { exit: previousExitDirection }),
+              ...(entryDirection === undefined
+                ? {}
+                : { entry: entryDirection }),
+            });
+            if (!inside(points, page.printableBounds))
+              points = connectorPoints(previousExit, entry);
             const connector: Polyline = {
               sourceId: `${placement.id}:connector`,
               sourceReference: placement.sourceReference,
@@ -264,7 +366,7 @@ export class HandwritingEngine {
               pageNumber: page.pageNumber,
               dependencyKey: placement.dependencyKey,
               toolId: placement.toolId,
-              points: connectorPoints(previousExit, entry),
+              points,
               reversible: true,
               closed: false,
             };
@@ -274,11 +376,16 @@ export class HandwritingEngine {
         }
         previousExit =
           written?.exit === undefined ? null : toSheet(written.exit);
-        for (const [strokeIndex, stroke] of (
-          written?.strokes ?? variant.strokes
-        ).entries()) {
+        previousExitDirection =
+          previousExit === null || !naturalVariation
+            ? undefined
+            : anchorDirection(sheetStrokes, previousExit, 'exit', reachMm);
+        for (const [strokeIndex, stroke] of sourceStrokes.entries()) {
+          const sheet = sheetStrokes[strokeIndex]!;
           const points = simplifyPoints(
-            stroke.points.map(toSheet),
+            naturalVariation && written !== null && !stroke.closed
+              ? smoothStroke(sheet)
+              : sheet,
             GLYPH_SIMPLIFY_MM,
           );
           const polyline: Polyline = {

@@ -26,17 +26,24 @@ from template_spec import (
     FORM_INITIAL,
     FORM_LEGACY,
     FORM_MEDIAL,
+    FORM_FREE,
+    FORM_TEMPLATE_VERSION,
     FORM_TITLES,
     MARKER_MARGIN_MM,
     MARKER_SIZE_MM,
     PAGE_HEIGHT_MM,
     PAGE_WIDTH_MM,
+    SEVEN_VERSIONS,
+    SEVEN_X_HEIGHT_MM,
+    STYLE_VERSIONS,
     TEMPLATE_VERSION,
     TEMPLATE_VERSIONS,
     all_characters,
     all_cursive_characters,
     control_page_number,
     cursive_cell_count,
+    cursive_required,
+    is_cursive_cell,
     has_entry,
     has_exit,
     control_tops_mm,
@@ -96,8 +103,51 @@ def _font_path() -> Path:
     )
 
 
+# Math signs the bundled Inter has no glyphs for: their cell labels are drawn
+# as lines (in a box of `size`, from the label baseline up).
+def _draw_label_symbol(document: Any, character: str, x: float, y: float, size: float) -> bool:
+    s = size
+    lines: list[tuple[float, float, float, float]] = []
+    arcs: list[tuple[float, float]] = []  # (start angle, extent) of the s×s circle
+    if character == "≡":
+        lines = [(0, h * s, s, h * s) for h in (0.15, 0.5, 0.85)]
+    elif character == "∇":
+        lines = [(0, s, s, s), (s, s, s / 2, 0), (s / 2, 0, 0, s)]
+    elif character in ("∈", "∉", "⊂"):
+        lines = [(s / 2, s, s, s), (s / 2, 0, s, 0)]
+        arcs = [(90, 180)]
+        if character != "⊂":
+            lines.append((0, s / 2, s, s / 2))
+        if character == "∉":
+            lines.append((0.15 * s, -0.2 * s, 0.85 * s, 1.2 * s))
+    elif character == "∪":
+        lines = [(0, s, 0, s / 2), (s, s, s, s / 2)]
+        arcs = [(180, 180)]
+    elif character == "∩":
+        lines = [(0, 0, 0, s / 2), (s, 0, s, s / 2)]
+        arcs = [(0, 180)]
+    elif character == "∀":
+        lines = [(0, s, s / 2, 0), (s / 2, 0, s, s), (0.25 * s, s / 2, 0.75 * s, s / 2)]
+    elif character == "∃":
+        lines = [(0, s, s, s), (s, s, s, 0), (s, 0, 0, 0), (0.2 * s, s / 2, s, s / 2)]
+    elif character == "∠":
+        lines = [(s, s, 0, 0), (0, 0, s, 0)]
+    elif character == "⊥":
+        lines = [(s / 2, s, s / 2, 0), (0, 0, s, 0)]
+    elif character == "∥":
+        lines = [(0.3 * s, 0, 0.3 * s, s), (0.7 * s, 0, 0.7 * s, s)]
+    else:
+        return False
+    for x1, y1, x2, y2 in lines:
+        document.line(x + x1, y + y1, x + x2, y + y2)
+    for start, extent in arcs:
+        # the semicircles end where the straight parts begin (x = s/2)
+        document.arc(x, y, x + s, y + s, start, extent)
+    return True
+
+
 def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERSION) -> dict[str, Any]:
-    """Clients always get TEMPLATE_VERSION; older grids are kept for tests."""
+    """Clients get an HW-SFF-7.0 blank of their style; older grids are kept for tests."""
     _, _, _, _, reportlab, _ = _dependencies()
     Color, black, pdfmetrics, TTFont, canvas = reportlab
     from reportlab.graphics import renderPDF
@@ -122,6 +172,13 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
     def header(page_number: int, title: str) -> None:
         document.setFillColor(black)
         document.setFont(font_name, 12)
+        # a long title would run into the QR code and the corner marker,
+        # which then cannot be found on the scan
+        limit = (PAGE_WIDTH_MM - 36 - 18) * mm
+        if pdfmetrics.stringWidth(title, font_name, 12) > limit:
+            while title and pdfmetrics.stringWidth(title + "…", font_name, 12) > limit:
+                title = title[:-1]
+            title = title.rstrip(" ,") + "…"
         document.drawString(18 * mm, (PAGE_HEIGHT_MM - 15) * mm, title)
         document.setFont(font_name, 7)
         document.drawString(18 * mm, (PAGE_HEIGHT_MM - 21) * mm, f"{version} · {reference} · страница {page_number}/{total_pages}")
@@ -175,14 +232,23 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
         "   Точка слева — соединение входит в букву, точка справа — выходит из неё.",
         "   Если их не заполнить, почерк будет писать только печатными буквами.",
     )
-    if version != TEMPLATE_VERSION:
+    if version == TEMPLATE_VERSION:
+        instructions = instructions[:7]
+    elif version in SEVEN_VERSIONS:
+        instructions = instructions[:7] + (
+            "8. «Пропись»: пишите каждую букву как в тетради — с подводом слева",
+            "   и хвостиком вправо, как будто внутри слова. Строчные — два раза.",
+            "   Пунктир — высота строчной буквы. Остальные символы — печатными.",
+        )
+    elif version != FORM_TEMPLATE_VERSION:
         instructions = instructions[:7] + (
             "8. «Пропись» — по желанию: в каждой клетке ОДНА буква, как в тетради:",
             "   начните у точки на линии, в конце — короткий хвостик вправо.",
             "   Если их не заполнить, почерк будет писать только печатными буквами.",
         )
     if control_on_first_page:
-        instructions += ("9. Ниже на этой странице перепишите два контрольных предложения.",)
+        number = int(instructions[-1].strip().split(".")[0]) + 1 if instructions[-1][0].isdigit() else 9
+        instructions += (f"{number}. Ниже на этой странице перепишите два контрольных предложения.",)
     y = PAGE_HEIGHT_MM - 45
     for line in instructions:
         document.drawString(18 * mm, y * mm, line)
@@ -194,7 +260,15 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
     for page_index, specification in enumerate(template_pages, start=2):
         header(page_index, specification.title)
         document.setFont(font_name, 7)
-        if specification.cursive and version == TEMPLATE_VERSION:
+        if version in SEVEN_VERSIONS:
+            document.drawString(
+                14 * mm,
+                (PAGE_HEIGHT_MM - 28) * mm,
+                "Пропись — как в тетради, с подводом и хвостиком; пунктир — высота строчной."
+                if specification.cursive
+                else "Напишите указанный символ один раз. Светлые линии и подпись не обводите.",
+            )
+        elif specification.cursive and version == FORM_TEMPLATE_VERSION:
             document.drawString(14 * mm, (PAGE_HEIGHT_MM - 28) * mm, "Пропись (по желанию): одна буква в клетке, не цепочка.")
             document.drawString(
                 14 * mm,
@@ -221,7 +295,10 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
             document.line(x + 2 * mm, baseline, x + width - 2 * mm, baseline)
             document.setFillColor(light)
             document.setFont(font_name, 8)
-            if cell.form == FORM_INITIAL and cell.character.isupper():
+            cursive_cell = is_cursive_cell(specification, cell)
+            if cell.form == FORM_FREE:
+                label = cell.character
+            elif cell.form == FORM_INITIAL and cell.character.isupper():
                 label = cell.character
             elif cell.form in FORM_TITLES:
                 label = f"{cell.character} · {FORM_TITLES[cell.form]}"
@@ -229,13 +306,21 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
                 label = f"{cell.character} · отдельно"
             else:
                 label = f"{cell.character} · U+{ord(cell.character):04X}"
-            document.drawString(x + 2 * mm, bottom + height - 5 * mm, label)
-            if specification.cursive:
+            label_x, label_y = x + 2 * mm, bottom + height - 5 * mm
+            if _draw_label_symbol(document, cell.character, label_x, label_y, 2.1 * mm):
+                # the font has no such glyph: the sign is drawn, the code follows
+                label_x += 2.6 * mm
+                label = label[len(cell.character) :]
+            document.drawString(label_x, label_y, label)
+            if cursive_cell:
                 # x-height guide and the entry/exit marks on the baseline
                 document.setDash(1.5, 1.5)
-                x_height = baseline + CURSIVE_X_HEIGHT_MM * mm
+                guide = SEVEN_X_HEIGHT_MM if cell.form == FORM_FREE else CURSIVE_X_HEIGHT_MM
+                x_height = baseline + guide * mm
                 document.line(x + 2 * mm, x_height, x + width - 2 * mm, x_height)
                 document.setDash()
+                if cell.form == FORM_FREE:
+                    continue  # HW-SFF-7.0-C: no marks, the joins are found
                 # where the entry stroke starts and (HW-SFF-6.0) where the exit ends
                 inset = _mark_inset_mm(cell) * mm
                 if has_entry(cell.form):
@@ -547,6 +632,9 @@ def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any)
         return None, "CELL_OUTSIDE_PAGE"
     clean, kept_components, y_offset, standard_height, standard_width = read
     frame: tuple[int, int, int] | None = (y_offset, standard_height, standard_width) if y_offset > 0 else None
+    if cell.baseline_mm != PRINT_BASELINE_MM or cell.height_mm != PRINT_CELL_HEIGHT_MM:
+        # HW-SFF-7.0 cells are smaller: the glyph keeps the print-cell scale
+        frame = _print_frame(aligned, cell, y_offset)
     ys, xs = np.nonzero(clean)
     if kept_components > 8:
         return None, "TOO_MANY_OBJECTS"
@@ -591,6 +679,14 @@ CURSIVE_MIN_SPAN_MM = 3.0
 CURSIVE_MAX_WIDTH_MM = 40.0
 
 
+# HW-SFF-7.0-C anchors: a stroke end within this share of the letter's
+# width from its left (lead-in) or right (tail) edge, at least this far.
+FREE_ANCHOR_SHARE = 0.3
+FREE_ANCHOR_MIN_MM = 2.0
+# Capitals never joined to the next letter (cursive.ts NON_CONNECTING_CAPITALS).
+NON_JOINING_CAPITALS = frozenset("ГПТ")
+
+
 def _mark_inset_mm(cell: Any) -> float:
     """Distance of the join marks from the cell edge (HW-SFF-6.0 cells are small)."""
     return CURSIVE_MARK_INSET_MM if cell.form == FORM_LEGACY else FORM_MARK_INSET_MM
@@ -605,6 +701,23 @@ def _print_crop_width_px(aligned: Any) -> int:
     """Width of a print-cell crop: cursive x units use the same scale."""
     pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
     return int((34.0 - 2 * 2.2) * pixels_per_mm_x)
+
+
+def _print_frame(aligned: Any, cell: Any, y_offset: int, scale: float = 1.0) -> tuple[int, int, int]:
+    """(y offset, height, width) in pixels that map a crop of `cell` into the
+    print-cell frame: the same mm per font unit (times `scale`) and the
+    baseline at the same height in font units, whatever the cell size."""
+    pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
+    frame_height = (PRINT_CELL_HEIGHT_MM - STANDARD_TOP_INSET_MM - STANDARD_BOTTOM_INSET_MM) * pixels_per_mm_y / scale
+    baseline_share = (PRINT_BASELINE_MM - STANDARD_TOP_INSET_MM) / (
+        PRINT_CELL_HEIGHT_MM - STANDARD_TOP_INSET_MM - STANDARD_BOTTOM_INSET_MM
+    )
+    baseline_px = y_offset + (cell.baseline_mm - STANDARD_TOP_INSET_MM) * pixels_per_mm_y
+    return (
+        int(round(baseline_px - baseline_share * frame_height)),
+        int(round(frame_height)),
+        int(round(_print_crop_width_px(aligned) / scale)),
+    )
 
 
 def _skeleton_endpoints(mask: Any, np: Any, skeletonize: Any) -> list[tuple[int, int]]:
@@ -635,13 +748,15 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
         return None, "GLYPH_TOO_SMALL"
     if ys.max() >= clean.shape[0] - 1:
         return None, "GLYPH_TOUCHES_BORDER"
-    print_width = _print_crop_width_px(aligned)
     pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
-    # A cell lower than a print cell (HW-SFF-6.0) is mapped into the print
-    # frame: same height in mm per font unit, baselines at the same place.
-    frame_height = int(round((PRINT_CELL_HEIGHT_MM - STANDARD_TOP_INSET_MM - STANDARD_BOTTOM_INSET_MM) * pixels_per_mm_y))
-    frame_offset = y_offset + int(round((cell.baseline_mm - PRINT_BASELINE_MM) * pixels_per_mm_y))
-    frame = (frame_offset, frame_height, print_width)
+    free = cell.form == FORM_FREE
+    x_height_mm = SEVEN_X_HEIGHT_MM if free else CURSIVE_X_HEIGHT_MM
+    # A cell lower than a print cell (HW-SFF-6.0/7.0) is mapped into the
+    # print frame: same height in mm per font unit, baselines at the same
+    # place. HW-SFF-7.0-C letters are written notebook-sized (a 5 mm guide
+    # instead of 7 mm): they are scaled to the size of earlier templates.
+    frame = _print_frame(aligned, cell, y_offset, x_height_mm / CURSIVE_X_HEIGHT_MM)
+    frame_offset, frame_height, print_width = frame
     strokes = _trace_skeleton(clean, cv2, np, skeletonize, frame)
     if not strokes:
         return None, "VECTORIZATION_FAILED"
@@ -654,15 +769,38 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
     baseline_y = y_offset + (cell.baseline_mm - STANDARD_TOP_INSET_MM) * pixels_per_mm_y
     entry_mark_x = (_mark_inset_mm(cell) - 2.2) * pixels_per_mm_x
     # Joins run on the baseline or, after «о», «в», at the x-height.
-    band_top = baseline_y - (CURSIVE_X_HEIGHT_MM + CURSIVE_ANCHOR_BAND_MM) * pixels_per_mm_y
-    band_bottom = baseline_y + CURSIVE_ANCHOR_BAND_MM * pixels_per_mm_y
+    band = CURSIVE_ANCHOR_BAND_MM * (x_height_mm / CURSIVE_X_HEIGHT_MM)
+    band_top = baseline_y - (x_height_mm + band) * pixels_per_mm_y
+    band_bottom = baseline_y + band * pixels_per_mm_y
     endpoints = [
         point for point in _skeleton_endpoints(clean, np, skeletonize) if band_top <= point[0] <= band_bottom
     ]
     form = cell.form
     entry = None
     exit_point = None
-    if has_entry(form):
+    if free:
+        # Written as inside a word, without marks: the lead-in is the stroke
+        # end at the left near the baseline, the tail the stroke end at the
+        # right (on the baseline, or at the x-height after «о», «в»).
+        # A letter written without one simply does not join on that side.
+        left, right = int(xs.min()), int(xs.max())
+        reach = max((right - left) * FREE_ANCHOR_SHARE, FREE_ANCHOR_MIN_MM * pixels_per_mm_x)
+        lower = baseline_y - x_height_mm * 0.6 * pixels_per_mm_y
+        if cell.character.islower():
+            entry = min(
+                (point for point in endpoints if point[1] <= left + reach and point[0] >= lower),
+                key=lambda point: point[1],
+                default=None,
+            )
+        if cell.character not in NON_JOINING_CAPITALS:
+            exit_point = max(
+                (point for point in endpoints if point[1] >= right - reach),
+                key=lambda point: point[1],
+                default=None,
+            )
+        if entry is not None and exit_point is not None and exit_point[1] - entry[1] < CURSIVE_MIN_SPAN_MM * pixels_per_mm_x:
+            exit_point = None
+    elif has_entry(form):
         # Entry: the leftmost stroke end that starts at the left baseline mark.
         entry = min(
             (point for point in endpoints if abs(point[1] - entry_mark_x) <= CURSIVE_ANCHOR_RADIUS_MM * pixels_per_mm_x),
@@ -671,7 +809,7 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
         )
         if entry is None:
             return None, "CURSIVE_ANCHOR_MISSING"
-    if has_exit(form):
+    if not free and has_exit(form):
         # Exit: the rightmost stroke end — the tail towards the next letter.
         exit_point = max(endpoints, key=lambda point: point[1], default=None)
         start_x = entry[1] if entry is not None else int(xs.min())
@@ -690,7 +828,9 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
         anchors["entry"] = to_units(entry)
     if exit_point is not None:
         anchors["exit"] = to_units(exit_point)
-    if form != FORM_LEGACY:
+    if form == FORM_FREE:
+        anchors["form"] = FORM_FREE
+    elif form != FORM_LEGACY:
         # a capital written alone starts a word like an initial form
         anchors["form"] = FORM_INITIAL if form == FORM_ALONE else form
     return {
@@ -698,6 +838,58 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
         "strokes": strokes,
         "cursive": anchors,
     }, None
+
+
+# Lowercase letters without ascenders or descenders: their height is the
+# x-height of the hand (print Latin and «пропись» Cyrillic).
+PRINT_X_HEIGHT_LETTERS = "acemnorsuvwxz"
+CURSIVE_X_HEIGHT_LETTERS = "аеиимнопстш"
+# Baseline of the print frame in font units ((24 - 7) / 23.8 of the em).
+PRINT_BASELINE_UNITS = (PRINT_BASELINE_MM - STANDARD_TOP_INSET_MM) / (
+    PRINT_CELL_HEIGHT_MM - STANDARD_TOP_INSET_MM - STANDARD_BOTTOM_INSET_MM
+) * UNITS_PER_EM
+
+
+def _median_height(shapes: list[list[dict[str, Any]]]) -> float | None:
+    heights = sorted(
+        max(point["y"] for stroke in strokes for point in stroke["points"])
+        - min(point["y"] for stroke in strokes for point in stroke["points"])
+        for strokes in shapes
+        if strokes
+    )
+    return heights[len(heights) // 2] if heights else None
+
+
+def _match_print_to_cursive(glyphs: list[dict[str, Any]], cursive: list[dict[str, Any]]) -> None:
+    """A «пропись» blank: print characters are written in roomy cells and come
+    out larger than the notebook-sized joined letters. In one line of text
+    a formula would tower over the words, so the print glyphs are scaled
+    (around the baseline) to the x-height of the joined writing."""
+    print_height = _median_height(
+        [variant["strokes"] for glyph in glyphs if glyph["unicodeSequence"] in PRINT_X_HEIGHT_LETTERS for variant in glyph["variants"][:1]]
+    )
+    cursive_height = _median_height(
+        [form["strokes"] for form in cursive if form["unicodeSequence"] in CURSIVE_X_HEIGHT_LETTERS]
+    )
+    if print_height is None or cursive_height is None or print_height <= 0:
+        return
+    ratio = cursive_height / print_height
+    if not 0.4 <= ratio <= 2.5 or abs(ratio - 1) < 0.05:
+        return
+
+    def scaled(point: dict[str, float]) -> dict[str, float]:
+        return {
+            "x": round(point["x"] * ratio, 3),
+            "y": round(PRINT_BASELINE_UNITS + (point["y"] - PRINT_BASELINE_UNITS) * ratio, 3),
+        }
+
+    for glyph in glyphs:
+        for variant in glyph["variants"]:
+            variant["strokes"] = [{**stroke, "points": [scaled(point) for point in stroke["points"]]} for stroke in variant["strokes"]]
+        box = glyph["boundingBox"]
+        low, high = scaled({"x": box["minX"], "y": box["minY"]}), scaled({"x": box["maxX"], "y": box["maxY"]})
+        glyph["boundingBox"] = {"minX": low["x"], "minY": low["y"], "maxX": high["x"], "maxY": high["y"]}
+        glyph["advanceWidth"] = round(min(1200.0, max(120.0, glyph["advanceWidth"] * ratio)), 3)
 
 
 # The medial form (or the only form of a capital) keeps the id «cursive».
@@ -711,9 +903,28 @@ def _attach_cursive(glyphs: list[dict[str, Any]], cursive: list[dict[str, Any]])
     for form in ordered:
         glyph = by_character.get(form["unicodeSequence"])
         if glyph is None:
-            continue
+            # HW-SFF-7.0-C: the letter exists only in joined writing; print
+            # text writes it with that form, unjoined.
+            points = [point for stroke in form["strokes"] for point in stroke["points"]]
+            min_x = min(point["x"] for point in points)
+            max_x = max(point["x"] for point in points)
+            glyph = {
+                "unicodeSequence": form["unicodeSequence"],
+                "advanceWidth": round(min(1200.0, max(260.0, max_x - min_x + 120.0)), 3),
+                "boundingBox": {
+                    "minX": round(min_x, 3),
+                    "minY": round(min(point["y"] for point in points), 3),
+                    "maxX": round(max_x, 3),
+                    "maxY": round(max(point["y"] for point in points), 3),
+                },
+                "variants": [],
+            }
+            glyphs.append(glyph)
+            by_character[form["unicodeSequence"]] = glyph
         taken = sum(1 for variant in glyph["variants"] if "cursive" in variant)
         suffix = form["cursive"].get("form", str(taken))
+        if suffix == FORM_FREE:
+            suffix = str(taken + 1)  # samples of one form: cursive, cursive-2
         variant_id = "cursive" if taken == 0 else f"cursive-{suffix}"
         glyph["variants"].append({"id": variant_id, "strokes": form["strokes"], "cursive": form["cursive"]})
 
@@ -1085,9 +1296,10 @@ def precheck_pdf(input_pdf: Path, reference: str, output_report: Path, check_emp
                 problems.append({"page": page_number, "character": None, "code": error.code})
                 continue
             if 2 <= page_number <= len(specifications) + 1:
-                if specifications[page_number - 2].cursive:
-                    continue  # «пропись» pages are optional
-                for cell in specifications[page_number - 2].cells:
+                specification = specifications[page_number - 2]
+                for cell in specification.cells:
+                    if is_cursive_cell(specification, cell) and not cursive_required(template_version):
+                        continue  # «пропись» cells are optional there
                     crop = _cell_crop(aligned, cell)
                     if crop is None:
                         problems.append({"page": page_number, "character": cell.character, "code": "CELL_OUTSIDE_PAGE"})
@@ -1157,8 +1369,8 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
         aligned = aligned_page(page_index + 1)
         if aligned is None:
             continue
-        if specification.cursive:
-            for cell in specification.cells:
+        for cell in specification.cells:
+            if is_cursive_cell(specification, cell):
                 cursive_cells += 1
                 form, problem = _extract_cursive(aligned, cell, cv2, np, skeletonize)
                 if form is None:
@@ -1166,8 +1378,7 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
                     cursive_problems.append({"page": page_index + 1, "character": cell.character, "code": problem})
                 else:
                     cursive_forms.append(form)
-            continue
-        for cell in specification.cells:
+                continue
             glyph, problem = _extract_glyph(aligned, cell, cv2, np, skeletonize)
             if glyph is None:
                 problems.append({"page": page_index + 1, "character": cell.character, "code": problem})
@@ -1178,7 +1389,9 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
         problems.extend(_control_text_problems(control_page, template_version, control_number, cv2, np))
     # «Пропись» is all-or-nothing: untouched pages mean print only; once the
     # client started them, every letter must be readable.
-    cursive_requested = cursive_cells > 0 and cursive_empty < cursive_cells
+    # A «пропись» blank (HW-SFF-7.0-C) has no print Cyrillic: its letters
+    # are required.
+    cursive_requested = cursive_cells > 0 and (cursive_required(template_version) or cursive_empty < cursive_cells)
     if cursive_requested:
         problems.extend(cursive_problems)
     present = {glyph["unicodeSequence"] for glyph in glyphs}
@@ -1201,6 +1414,8 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
     if problems or missing:
         return {"status": "NEEDS_CORRECTION", **report}
     if cursive_requested:
+        if template_version in SEVEN_VERSIONS:
+            _match_print_to_cursive(glyphs, cursive_forms)
         _attach_cursive(glyphs, cursive_forms)
     asset = {
         "schemaVersion": 1,
@@ -1223,6 +1438,7 @@ def main() -> int:
     template = subparsers.add_parser("generate-template")
     template.add_argument("--reference", required=True)
     template.add_argument("--output", type=Path, required=True)
+    template.add_argument("--style", choices=sorted(STYLE_VERSIONS), default="print")
     precheck = subparsers.add_parser("precheck")
     precheck.add_argument("--input", type=Path, required=True)
     precheck.add_argument("--reference", required=True)
@@ -1246,7 +1462,7 @@ def main() -> int:
                 "cursiveCharacterCount": len(all_cursive_characters()),
             }
         elif arguments.command == "generate-template":
-            result = generate_template(arguments.reference, arguments.output)
+            result = generate_template(arguments.reference, arguments.output, STYLE_VERSIONS[arguments.style])
         elif arguments.command == "precheck":
             result = precheck_pdf(arguments.input, arguments.reference, arguments.output_report, not arguments.skip_empty_cells_check)
         else:

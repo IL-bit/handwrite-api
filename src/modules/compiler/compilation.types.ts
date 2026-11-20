@@ -95,6 +95,8 @@ export interface NormalizedTextRun {
   sourceReference: string;
   /** Word size in points (`w:sz` / 2) as declared; absent → configuration default. */
   fontSizePt?: number;
+  /** Powers and indices: written smaller, above or below the line. */
+  verticalAlign?: 'superscript' | 'subscript';
 }
 
 /**
@@ -177,14 +179,18 @@ export interface HandwritingGlyphVariant {
  * Place of a joined form in a word: `initial` starts a word (joined only to
  * the right), `medial` is joined on both sides, `final` ends a word.
  */
-export type CursiveForm = 'initial' | 'medial' | 'final';
+export type CursiveForm = 'initial' | 'medial' | 'final' | 'free';
 
 export interface CursiveAnchors {
   /** Absent on a form that starts a word. */
   entry?: { x: number; y: number };
   /** Absent on a form that ends a word (and on «Г», «П», «Т»). */
   exit?: { x: number; y: number };
-  /** HW-SFF-6.0 forms; older handwriting has one form, used as `medial`. */
+  /**
+   * HW-SFF-6.0 forms; older handwriting has one form, used as `medial`.
+   * `free` (HW-SFF-7.0-C): one form for every place in a word, its samples
+   * written as inside a word; either join may be missing.
+   */
   form?: CursiveForm;
 }
 

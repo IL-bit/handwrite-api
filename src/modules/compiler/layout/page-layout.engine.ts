@@ -10,6 +10,13 @@ import {
   type WrittenForm,
 } from '../handwriting/cursive.js';
 import {
+  ANCHOR_REACH_EM,
+  CUT_JOIN_GAP_EM,
+  cutLeadIn,
+  LEAD_IN_CUT_EM,
+  samplePick,
+} from '../handwriting/natural-variation.js';
+import {
   clampFontSizePt,
   lineHeightForFontSizeMm,
 } from '../compiler-configuration.js';
@@ -82,6 +89,11 @@ interface TextMetrics {
   /** Line top → lowest ink, for the page fit; absent = `emMm`. */
   inkBottomOffsetMm?: number;
 }
+
+/** Size of a power or an index against its line. */
+export const SCRIPT_SCALE = 0.62;
+/** How far an index sits below the line (em of the line). */
+export const SUBSCRIPT_DROP = 0.08;
 
 /** Narrowest text column an indent may leave on the line. */
 const MIN_LINE_WIDTH_MM = 20;
@@ -260,7 +272,10 @@ export class PageLayoutEngine {
     // Top of the line being filled; its baseline is known only once the
     // line is complete (the largest size on the line decides it).
     let lineTopY = bounds.minY;
-    let pending: Array<Omit<LayoutGlyph, 'baselineYMm'>> = [];
+    // `baselineShiftMm`: powers sit higher than the line (indices on it)
+    let pending: Array<
+      Omit<LayoutGlyph, 'baselineYMm'> & { baselineShiftMm?: number }
+    > = [];
     // Line top → em box bottom / lowest ink, the largest size on the line.
     let lineEmBottomMm = 0;
     let lineInkBottomMm = 0;
@@ -307,8 +322,12 @@ export class PageLayoutEngine {
         pending.length === 0
           ? 0
           : lineShiftShare * Math.max(0, bounds.maxX - lineRightX);
-      for (const glyph of pending)
-        page.glyphs.push({ ...glyph, xMm: glyph.xMm + shiftMm, baselineYMm });
+      for (const { baselineShiftMm = 0, ...glyph } of pending)
+        page.glyphs.push({
+          ...glyph,
+          xMm: glyph.xMm + shiftMm,
+          baselineYMm: baselineYMm + baselineShiftMm,
+        });
       lineTopY += heightMm;
       pending = [];
       lineRightX = -Infinity;
@@ -344,7 +363,15 @@ export class PageLayoutEngine {
         previous !== null && connects(previous.character, character);
       const variant =
         cursive && glyph !== undefined && isCursiveLetter(character)
-          ? cursiveFormVariant(glyph, joinsPrevious, joinNext)
+          ? cursiveFormVariant(
+              glyph,
+              joinsPrevious,
+              joinNext,
+              // which sample of the letter: fixed by its place on the line
+              samplePick(
+                `${input.sourceSha256}:${character}:${cursor.toFixed(2)}`,
+              ),
+            )
           : undefined;
       if (variant === undefined && glyph !== undefined) {
         // The letter starts where its ink starts, whatever empty space it
@@ -383,14 +410,37 @@ export class PageLayoutEngine {
       const written = writtenForm(variant, asset.unitsPerEm);
       const extent = writtenExtent(written);
       const joinPrevious = joinsPrevious && written.entry !== undefined;
+      // A tail ending above the baseline flows into the next upstroke: the
+      // lead-in is written from the height of the tail (the vectorizer cuts
+      // it there), so the letter stands by that cut, close to the tail.
+      const cut = joinPrevious
+        ? cutLeadIn(
+            written.strokes.map((stroke) =>
+              stroke.points.map((point) => ({
+                xMm: point.x * scale,
+                yMm: point.y * scale,
+              })),
+            ),
+            { xMm: written.entry!.x * scale, yMm: written.entry!.y * scale },
+            { xMm: Number.NEGATIVE_INFINITY, yMm: previous.exitY * scale },
+            LEAD_IN_CUT_EM * metrics.emMm,
+            ANCHOR_REACH_EM * metrics.emMm,
+          )
+        : undefined;
       // the joining stroke needs room to climb or drop between the anchors
-      const joinGap = joinPrevious
-        ? JOIN_GAP_EM * metrics.emMm +
-          JOIN_SLOPE_RATIO * Math.abs(previous.exitY - written.entry!.y) * scale
-        : 0;
-      const originX = joinPrevious
-        ? previous.exitX + joinGap - written.entry!.x * scale
-        : cursor - extent.minX * scale;
+      const joinGap = !joinPrevious
+        ? 0
+        : cut !== undefined
+          ? CUT_JOIN_GAP_EM * metrics.emMm
+          : JOIN_GAP_EM * metrics.emMm +
+            JOIN_SLOPE_RATIO *
+              Math.abs(previous.exitY - written.entry!.y) *
+              scale;
+      const originX = !joinPrevious
+        ? cursor - extent.minX * scale
+        : cut !== undefined
+          ? previous.exitX + joinGap - cut.xMm
+          : previous.exitX + joinGap - written.entry!.x * scale;
       const right = originX + extent.maxX * scale;
       return {
         originX,
@@ -485,8 +535,30 @@ export class PageLayoutEngine {
             run.sourceReference,
           );
         }
-        const metrics = metricsFor(run.fontSizePt, run.sourceReference);
-        lastMetrics = metrics;
+        const runMetrics = metricsFor(run.fontSizePt, run.sourceReference);
+        lastMetrics = runMetrics;
+        // A power or an index is the same handwriting, smaller: its em box
+        // stands on the line's em box bottom (an index) or is raised to the
+        // top of the line's em box (a power); the line keeps its own size.
+        const metrics: TextMetrics =
+          run.verticalAlign === undefined
+            ? runMetrics
+            : {
+                ...runMetrics,
+                emMm: runMetrics.emMm * SCRIPT_SCALE,
+                letterSpacingMm: runMetrics.letterSpacingMm * SCRIPT_SCALE,
+                wordSpacingMm: runMetrics.wordSpacingMm * SCRIPT_SCALE,
+                emBottomOffsetMm:
+                  runMetrics.emBottomOffsetMm ?? runMetrics.emMm,
+                inkBottomOffsetMm:
+                  runMetrics.inkBottomOffsetMm ?? runMetrics.emMm,
+              };
+        const baselineShiftMm =
+          run.verticalAlign === 'superscript'
+            ? -(1 - SCRIPT_SCALE) * runMetrics.emMm
+            : run.verticalAlign === 'subscript'
+              ? SUBSCRIPT_DROP * runMetrics.emMm
+              : 0;
         const text = withGlyphFallbacks(run.text, (character) =>
           glyphs.has(character),
         );
@@ -534,6 +606,7 @@ export class PageLayoutEngine {
                 ? {}
                 : { variantId: placed.variantId }),
               ...(placed.joinPrevious ? { joinPrevious: true } : {}),
+              ...(baselineShiftMm === 0 ? {} : { baselineShiftMm }),
             });
             lineEmBottomMm = Math.max(
               lineEmBottomMm,

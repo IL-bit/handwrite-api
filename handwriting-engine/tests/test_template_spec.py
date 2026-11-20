@@ -10,6 +10,11 @@ from template_spec import (
     CURSIVE_TEMPLATE_VERSION,
     FLOW_TEMPLATE_VERSION,
     FORM_ALONE,
+    FORM_FREE,
+    FORM_TEMPLATE_VERSION,
+    MATH_GROUPS,
+    SCRIPT_TEMPLATE_VERSION,
+    SEVEN_X_HEIGHT_MM,
     FORM_FINAL,
     FORM_INITIAL,
     FORM_LEGACY,
@@ -21,6 +26,8 @@ from template_spec import (
     control_page_number,
     control_tops_mm,
     cursive_cell_count,
+    cursive_required,
+    is_cursive_cell,
     pages,
     template_page_count,
     version_for_page_count,
@@ -42,22 +49,22 @@ class TemplateSpecTest(unittest.TestCase):
         self.assertEqual([], missing)
 
     def test_every_symbol_has_one_print_cell(self) -> None:
-        cells = [cell.character for page in pages() if not page.cursive for cell in page.cells]
-        self.assertEqual(list(all_characters()), cells)
+        cells = [cell.character for page in pages(FORM_TEMPLATE_VERSION) if not page.cursive for cell in page.cells]
+        self.assertEqual(list(all_characters(FORM_TEMPLATE_VERSION)), cells)
 
     def test_print_pages_are_filled_in_one_flow(self) -> None:
-        print_pages = [page for page in pages() if not page.cursive]
+        print_pages = [page for page in pages(FORM_TEMPLATE_VERSION) if not page.cursive]
         self.assertEqual(6, len(print_pages))
         self.assertEqual([30, 30, 30, 30, 30, 26], [len(page.cells) for page in print_pages])
         # a group continues on the same page instead of starting a new one
         self.assertIn("Символы для кода", print_pages[-1].groups)
         self.assertIn("Знаки препинания", print_pages[-1].groups)
-        self.assertEqual(list(range(2, 12)), [page.page_number for page in pages()])
+        self.assertEqual(list(range(2, 12)), [page.page_number for page in pages(FORM_TEMPLATE_VERSION)])
 
     def test_lowercase_letters_have_three_forms_and_capitals_one(self) -> None:
-        cells = [(cell.character, cell.form) for page in pages() if page.cursive for cell in page.cells]
+        cells = [(cell.character, cell.form) for page in pages(FORM_TEMPLATE_VERSION) if page.cursive for cell in page.cells]
         self.assertEqual(141, len(cells))
-        self.assertEqual(141, cursive_cell_count())
+        self.assertEqual(141, cursive_cell_count(FORM_TEMPLATE_VERSION))
         self.assertEqual(
             [("а", FORM_INITIAL), ("а", FORM_MEDIAL), ("а", FORM_FINAL)],
             cells[:3],
@@ -74,7 +81,7 @@ class TemplateSpecTest(unittest.TestCase):
         self.assertEqual(set(all_cursive_characters()), {character for character, _ in cells})
 
     def test_cursive_cells_are_small_and_packed(self) -> None:
-        cursive_pages = [page for page in pages() if page.cursive]
+        cursive_pages = [page for page in pages(FORM_TEMPLATE_VERSION) if page.cursive]
         self.assertEqual(4, len(cursive_pages))
         self.assertEqual([42, 41, 40, 18], [len(page.cells) for page in cursive_pages])
         page = cursive_pages[0]
@@ -106,21 +113,70 @@ class TemplateSpecTest(unittest.TestCase):
 
     def test_small_cursive_cells_leave_room_above_and_below_the_baseline(self) -> None:
         # 6.0 cells are lower; the worker maps them into the print frame
-        cell = next(page for page in pages() if page.cursive).cells[0]
+        cell = next(page for page in pages(FORM_TEMPLATE_VERSION) if page.cursive).cells[0]
         self.assertGreaterEqual(cell.baseline_mm - 7.0, 14.0)  # capitals, «б», «в»
         self.assertGreaterEqual(cell.height_mm - cell.baseline_mm, 9.0)  # «д», «у» loops
 
     def test_versions_are_recognised_by_page_count(self) -> None:
-        self.assertEqual(template_page_count(TEMPLATE_VERSION), 11)
+        self.assertEqual(template_page_count(TEMPLATE_VERSION), 5)
+        self.assertEqual(template_page_count(SCRIPT_TEMPLATE_VERSION), 6)
+        self.assertEqual(template_page_count(FORM_TEMPLATE_VERSION), 11)
         self.assertEqual(template_page_count(FLOW_TEMPLATE_VERSION), 11)
         self.assertEqual(template_page_count(CURSIVE_TEMPLATE_VERSION), 17)
         self.assertEqual(template_page_count(LEGACY_TEMPLATE_VERSION), 13)
-        # 6.0 and 5.0 are told apart by the page QR; without it the current wins
-        self.assertEqual(version_for_page_count(11), TEMPLATE_VERSION)
+        self.assertEqual(version_for_page_count(5), TEMPLATE_VERSION)
+        self.assertEqual(version_for_page_count(6), SCRIPT_TEMPLATE_VERSION)
+        # 6.0 and 5.0 are told apart by the page QR; without it the newer wins
+        self.assertEqual(version_for_page_count(11), FORM_TEMPLATE_VERSION)
         self.assertEqual(version_for_page_count(17), CURSIVE_TEMPLATE_VERSION)
         self.assertEqual(version_for_page_count(13), LEGACY_TEMPLATE_VERSION)
         self.assertIsNone(version_for_page_count(14))
         self.assertFalse(any(page.cursive for page in pages(LEGACY_TEMPLATE_VERSION)))
+
+    def test_print_blank_7_0_has_math_and_no_cursive(self) -> None:
+        characters = all_characters(TEMPLATE_VERSION)
+        self.assertEqual(220, len(characters))
+        for _, group in MATH_GROUPS:
+            for character in group:
+                self.assertIn(character, characters)
+        self.assertEqual(0, cursive_cell_count(TEMPLATE_VERSION))
+        cells = [cell.character for page in pages(TEMPLATE_VERSION) for cell in page.cells]
+        self.assertEqual(list(characters), cells)
+        self.assertEqual([56, 56, 56, 52], [len(page.cells) for page in pages(TEMPLATE_VERSION)])
+        self.assertFalse(cursive_required(TEMPLATE_VERSION))
+
+    def test_cursive_blank_7_0_c_has_two_samples_and_no_print_cyrillic(self) -> None:
+        version = SCRIPT_TEMPLATE_VERSION
+        self.assertTrue(cursive_required(version))
+        joined = [(cell.character, cell.form) for page in pages(version) for cell in page.cells if is_cursive_cell(page, cell)]
+        self.assertEqual(108, len(joined))
+        self.assertEqual({FORM_FREE}, {form for _, form in joined})
+        letters = [character for character, _ in joined]
+        for letter in "абвңөү":
+            self.assertEqual(2, letters.count(letter))
+        for letter in "АБВҢӨҮ":
+            self.assertEqual(1, letters.count(letter))
+        printed = set(all_characters(version))
+        self.assertFalse(set(all_cursive_characters()) & printed)
+        self.assertIn("∫", printed)
+        self.assertIn("x", printed)
+        # one page holds the last «пропись» rows and the first print rows
+        mixed = [page for page in pages(version) if any(is_cursive_cell(page, cell) for cell in page.cells) and not all(is_cursive_cell(page, cell) for cell in page.cells)]
+        self.assertEqual(1, len(mixed))
+
+    def test_7_0_cells_fit_the_page_and_keep_room_for_capitals_and_loops(self) -> None:
+        for version in (TEMPLATE_VERSION, SCRIPT_TEMPLATE_VERSION):
+            for page in pages(version):
+                for cell in page.cells:
+                    # as far out as the corner markers, between them vertically
+                    self.assertGreaterEqual(cell.x_mm, 8)
+                    self.assertLessEqual(cell.x_mm + cell.width_mm, 210 - 8)
+                    self.assertGreaterEqual(cell.y_mm, 8 + 6 + 20)
+                    self.assertLessEqual(cell.y_mm + cell.height_mm, 297 - 14)
+                    self.assertGreaterEqual(cell.baseline_mm - 7.0, 12.0)
+                    self.assertGreaterEqual(cell.height_mm - cell.baseline_mm, 8.0)
+        # the x-height guide leaves room above it in a «пропись» cell
+        self.assertLess(SEVEN_X_HEIGHT_MM, 12.0)
 
     def test_templates_sent_before_5_0_keep_their_grid(self) -> None:
         for version in (CURSIVE_TEMPLATE_VERSION, LEGACY_TEMPLATE_VERSION):
