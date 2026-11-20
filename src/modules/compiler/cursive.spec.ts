@@ -17,10 +17,10 @@ import {
   CURSIVE_LETTERS,
   cursiveFormVariant,
   JOIN_GAP_EM,
-  JOIN_SLOPE_RATIO,
   TAIL_MAX_EM,
   writtenForm,
 } from './handwriting/cursive.js';
+import { CUT_JOIN_GAP_EM } from './handwriting/natural-variation.js';
 import {
   HandwritingEngine,
   parseHandwritingAsset,
@@ -199,6 +199,7 @@ function compile(
   text: string,
   writingStyle?: WritingStyle,
   asset: HandwritingAsset = cursiveAsset(),
+  naturalVariation = false,
 ): { glyphs: LayoutGlyph[]; strokes: Polyline[] } {
   const normalized = new DocumentNormalizer().normalize(
     docx(text),
@@ -212,7 +213,7 @@ function compile(
     false,
   );
   const strokes = new HandwritingEngine()
-    .vectorize(layout, asset, 'seed')
+    .vectorize(layout, asset, 'seed', { naturalVariation })
     .flatMap((group) => group.strokes);
   return { glyphs: layout.pages.flatMap((page) => page.glyphs), strokes };
 }
@@ -290,17 +291,83 @@ describe('cursive («пропись») compilation', () => {
     expect(form.exit!.x - 480).toBeCloseTo(TAIL_MAX_EM * 1000, 6);
   });
 
-  it('writes a word with short joins: body to body is tail + gap + lead-in', () => {
-    const { glyphs } = compile('мама', 'CURSIVE', templateCursiveAsset());
+  it('writes a word with short joins: a high tail flows into the lead-in at its height', () => {
+    const { glyphs, strokes } = compile(
+      'мама',
+      'CURSIVE',
+      templateCursiveAsset(),
+    );
     const scale = glyphs[0]!.heightMm / 1000;
+    // the lead-in (squeezed) climbs from the baseline to the body; the tail
+    // of the previous letter ends 34 units higher: the lead-in starts there
+    const written = writtenForm(
+      templateForm('cursive', undefined) as Joined,
+      1000,
+    );
+    const leadIn = written.strokes.find(
+      (stroke) => stroke.points.at(-1)!.y === BASELINE_Y,
+    )!.points;
+    const [upper, lower] = [leadIn.at(-2)!, leadIn.at(-1)!];
+    const t = (lower.y - 680) / (lower.y - upper.y);
+    const cutX = lower.x + (upper.x - lower.x) * t;
     const bodyGap =
       glyphs[1]!.xMm + 320 * scale - (glyphs[0]!.xMm + 480 * scale);
     expect(bodyGap).toBeCloseTo(
-      // tail + gap (+ room for the 34-unit drop) + lead-in
-      (TAIL_MAX_EM * 1000 + JOIN_GAP_EM * 1000 + JOIN_SLOPE_RATIO * 34 + 77) *
-        scale,
+      (TAIL_MAX_EM * 1000 + CUT_JOIN_GAP_EM * 1000 + (320 - cutX)) * scale,
       6,
     );
+    // the join runs level from the tail to the cut lead-in
+    const connector = strokes.find((stroke) =>
+      stroke.sourceId.startsWith(`${glyphs[1]!.id}:connector`),
+    )!;
+    expect(connector.points[0]!.yMm).toBeCloseTo(
+      connector.points.at(-1)!.yMm,
+      6,
+    );
+    expect(connector.points[0]!.xMm).toBeLessThan(connector.points.at(-1)!.xMm);
+  });
+
+  it('writes «пропись» with the drift of a hand, the same way every time', () => {
+    const asset = templateCursiveAsset();
+    const first = compile('мама мама', 'CURSIVE', asset, true);
+    const again = compile('мама мама', 'CURSIVE', asset, true);
+    expect(again.strokes).toEqual(first.strokes);
+    // the two «а» of a word are not copies of each other
+    const shape = (glyph: LayoutGlyph) =>
+      first.strokes
+        .filter((stroke) => stroke.sourceId === `${glyph.id}:stroke:1`)
+        .flatMap((stroke) =>
+          stroke.points.map((point) => [point.xMm - glyph.xMm, point.yMm]),
+        );
+    const shapeA = shape(first.glyphs[1]!);
+    const shapeB = shape(first.glyphs[3]!);
+    expect(shapeA).toHaveLength(shapeB.length);
+    expect(
+      Math.max(
+        ...shapeA.map((point, index) =>
+          Math.hypot(
+            point[0]! - shapeB[index]![0]!,
+            point[1]! - shapeB[index]![1]!,
+          ),
+        ),
+      ),
+    ).toBeGreaterThan(0.005);
+    // print text is written as laid out
+    const print = compile('мама', undefined, asset, true);
+    expect(print.strokes).toEqual(compile('мама', undefined, asset).strokes);
+  });
+
+  it('reads «<», «>» and «&» written in Word as themselves', () => {
+    const normalized = new DocumentNormalizer().normalize(
+      docx('x &lt; 2 &amp;&amp; y &gt; 1 &#8212; &#x41;'),
+      'a'.repeat(64),
+    );
+    const text = normalized.sections
+      .flatMap((section) => section.blocks)
+      .flatMap((block) => ('runs' in block ? block.runs : []))
+      .map((run) => run.text)
+      .join('');
+    expect(text).toBe('x < 2 && y > 1 — A');
   });
 
   it('takes the start, middle and end forms by the place in the word', () => {

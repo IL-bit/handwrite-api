@@ -47,13 +47,46 @@ function firstChild(nodes: OrderedNode[], name: string): OrderedNode | null {
   return null;
 }
 
+const XML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+};
+
+/**
+ * The parser keeps entities as written (no DTD expansion), so «<» in Word
+ * arrives as «&lt;»: the five XML entities and character references are
+ * decoded here, anything else is left as it is.
+ */
+function decodeXmlText(value: string): string {
+  return value.replace(
+    /&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/giu,
+    (whole, name: string) => {
+      if (name.startsWith('#')) {
+        const code =
+          name[1] === 'x' || name[1] === 'X'
+            ? Number.parseInt(name.slice(2), 16)
+            : Number.parseInt(name.slice(1), 10);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : whole;
+      }
+      return XML_ENTITIES[name] ?? whole;
+    },
+  );
+}
+
 function textOf(nodes: OrderedNode[]): string {
-  return nodes
-    .map((node) => node['#text'])
-    .filter((value): value is string | number =>
-      ['string', 'number'].includes(typeof value),
-    )
-    .join('');
+  return decodeXmlText(
+    nodes
+      .map((node) => node['#text'])
+      .filter((value): value is string | number =>
+        ['string', 'number'].includes(typeof value),
+      )
+      .join(''),
+  );
 }
 
 function findAll(

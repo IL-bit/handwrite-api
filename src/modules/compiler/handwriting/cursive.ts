@@ -75,13 +75,33 @@ export const CONNECTOR_MIN_GAP_MM = 0.05;
 
 /**
  * Smooth joining stroke from the exit of one letter to the entry of the
- * next: a cubic curve leaving and entering horizontally, so a small height
- * difference between the anchors reads as a natural pen movement.
+ * next: a cubic curve leaving along the letter's tail and entering along
+ * the next letter's lead-in (horizontally when those are unknown).
  */
-export function connectorPoints(from: Point, to: Point, steps = 8): Point[] {
+export function connectorPoints(
+  from: Point,
+  to: Point,
+  steps = 8,
+  directions?: { exit?: Point; entry?: Point },
+): Point[] {
   const handle = Math.max(Math.abs(to.xMm - from.xMm), 0.3) / 2;
-  const c1 = { xMm: from.xMm + handle, yMm: from.yMm };
-  const c2 = { xMm: to.xMm - handle, yMm: to.yMm };
+  // With the pen's own directions the join continues the tail of the letter
+  // and flows into the next one, as a hand moves; a direction going
+  // backwards (against the writing) is not followed.
+  const reach = Math.min(
+    Math.hypot(to.xMm - from.xMm, to.yMm - from.yMm) * 0.4,
+    handle * 1.6,
+  );
+  const exit = directions?.exit;
+  const entry = directions?.entry;
+  const c1 =
+    exit !== undefined && exit.xMm > 0.2
+      ? { xMm: from.xMm + exit.xMm * reach, yMm: from.yMm + exit.yMm * reach }
+      : { xMm: from.xMm + handle, yMm: from.yMm };
+  const c2 =
+    entry !== undefined && entry.xMm > 0.2
+      ? { xMm: to.xMm - entry.xMm * reach, yMm: to.yMm - entry.yMm * reach }
+      : { xMm: to.xMm - handle, yMm: to.yMm };
   const points: Point[] = [];
   for (let index = 0; index <= steps; index += 1) {
     const t = index / steps;

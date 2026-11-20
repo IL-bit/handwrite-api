@@ -10,6 +10,12 @@ import {
   type WrittenForm,
 } from '../handwriting/cursive.js';
 import {
+  ANCHOR_REACH_EM,
+  CUT_JOIN_GAP_EM,
+  cutLeadIn,
+  LEAD_IN_CUT_EM,
+} from '../handwriting/natural-variation.js';
+import {
   clampFontSizePt,
   lineHeightForFontSizeMm,
 } from '../compiler-configuration.js';
@@ -383,14 +389,37 @@ export class PageLayoutEngine {
       const written = writtenForm(variant, asset.unitsPerEm);
       const extent = writtenExtent(written);
       const joinPrevious = joinsPrevious && written.entry !== undefined;
+      // A tail ending above the baseline flows into the next upstroke: the
+      // lead-in is written from the height of the tail (the vectorizer cuts
+      // it there), so the letter stands by that cut, close to the tail.
+      const cut = joinPrevious
+        ? cutLeadIn(
+            written.strokes.map((stroke) =>
+              stroke.points.map((point) => ({
+                xMm: point.x * scale,
+                yMm: point.y * scale,
+              })),
+            ),
+            { xMm: written.entry!.x * scale, yMm: written.entry!.y * scale },
+            { xMm: Number.NEGATIVE_INFINITY, yMm: previous.exitY * scale },
+            LEAD_IN_CUT_EM * metrics.emMm,
+            ANCHOR_REACH_EM * metrics.emMm,
+          )
+        : undefined;
       // the joining stroke needs room to climb or drop between the anchors
-      const joinGap = joinPrevious
-        ? JOIN_GAP_EM * metrics.emMm +
-          JOIN_SLOPE_RATIO * Math.abs(previous.exitY - written.entry!.y) * scale
-        : 0;
-      const originX = joinPrevious
-        ? previous.exitX + joinGap - written.entry!.x * scale
-        : cursor - extent.minX * scale;
+      const joinGap = !joinPrevious
+        ? 0
+        : cut !== undefined
+          ? CUT_JOIN_GAP_EM * metrics.emMm
+          : JOIN_GAP_EM * metrics.emMm +
+            JOIN_SLOPE_RATIO *
+              Math.abs(previous.exitY - written.entry!.y) *
+              scale;
+      const originX = !joinPrevious
+        ? cursor - extent.minX * scale
+        : cut !== undefined
+          ? previous.exitX + joinGap - cut.xMm
+          : previous.exitX + joinGap - written.entry!.x * scale;
       const right = originX + extent.maxX * scale;
       return {
         originX,
