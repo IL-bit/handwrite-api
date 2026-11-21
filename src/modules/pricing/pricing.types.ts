@@ -1,4 +1,21 @@
 export const PRICING_SCHEMA_VERSION = 3 as const;
+/**
+ * Same structure as schemaVersion 3 plus a published EXPRESS coefficient.
+ * v3 stays Standard-only; setting Express moves a draft to this version.
+ */
+export const PRICING_EXPRESS_SCHEMA_VERSION = 4 as const;
+
+/** Versions priced per tariff (drawing price per extra, Standard=1). */
+export function isTariffPricingSchema(
+  schemaVersion: unknown,
+): schemaVersion is
+  | typeof PRICING_SCHEMA_VERSION
+  | typeof PRICING_EXPRESS_SCHEMA_VERSION {
+  return (
+    schemaVersion === PRICING_SCHEMA_VERSION ||
+    schemaVersion === PRICING_EXPRESS_SCHEMA_VERSION
+  );
+}
 
 export type MoneyString = string;
 export type RoundingMode = 'HALF_UP' | 'UP';
@@ -10,7 +27,11 @@ export interface VolumeDiscountRule {
 }
 
 export interface PricingRules {
-  schemaVersion: 1 | 2 | typeof PRICING_SCHEMA_VERSION;
+  schemaVersion:
+    | 1
+    | 2
+    | typeof PRICING_SCHEMA_VERSION
+    | typeof PRICING_EXPRESS_SCHEMA_VERSION;
   quoteValidityMinutes: number;
   tariffPricesByVersion: Record<string, MoneyString>;
   drawingPricesByTypeAndComplexity?: Record<string, MoneyString>;

@@ -1,6 +1,7 @@
 import { jest } from '@jest/globals';
 import { UserRole } from '../../generated/prisma/enums.js';
 import { PricingConfigurationService } from './pricing-configuration.service.js';
+import { validatePricingRules } from './pricing-rules.js';
 
 describe('PricingConfigurationService', () => {
   it('updates a media rule optimistically and writes an audit event', async () => {
@@ -50,6 +51,57 @@ describe('PricingConfigurationService', () => {
         metadata: { rule: 'media-id', operation: 'set' },
       }),
     });
+  });
+
+  it('moves a Standard-only v3 draft to schema v4 when Express is set', async () => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const auditCreate = jest.fn().mockResolvedValue({});
+    const transaction = {
+      pricingConfigurationVersion: { updateMany },
+      adminAuditEvent: { create: auditCreate },
+    };
+    const v3Rules = {
+      schemaVersion: 3,
+      quoteValidityMinutes: 60,
+      tariffPricesByVersion: { basic: '15' },
+      drawingPricePerExtraByTariffVersion: { basic: '12' },
+      urgencyCoefficients: { STANDARD: '1' },
+      roundingPolicy: { mode: 'HALF_UP', scale: 2 },
+    };
+    const prisma = {
+      pricingConfigurationVersion: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'draft-id',
+          status: 'DRAFT',
+          checksum: 'old-checksum',
+          rules: v3Rules,
+        }),
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ id: 'draft-id' }),
+      },
+      $transaction: jest.fn(
+        async (callback: (value: typeof transaction) => Promise<unknown>) =>
+          callback(transaction),
+      ),
+    };
+    const service = new PricingConfigurationService(prisma as never);
+    const actor = { id: 'admin-id', role: UserRole.ADMIN, isBlocked: false };
+
+    await service.setUrgencyCoefficient(
+      actor as never,
+      'draft-id',
+      'EXPRESS',
+      '1.5',
+    );
+
+    const call = updateMany.mock.calls[0]?.[0] as {
+      data: { rules: Record<string, unknown> };
+    };
+    expect(call.data.rules).toEqual({
+      ...v3Rules,
+      schemaVersion: 4,
+      urgencyCoefficients: { STANDARD: '1', EXPRESS: '1.5' },
+    });
+    expect(validatePricingRules(call.data.rules).schemaVersion).toBe(4);
   });
 
   it.each([

@@ -18,7 +18,10 @@ import {
 import type { EnvironmentVariables } from '../../config/app.config.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { validatePricingRules } from '../pricing/pricing-rules.js';
-import type { PricingRules } from '../pricing/pricing.types.js';
+import {
+  isTariffPricingSchema,
+  type PricingRules,
+} from '../pricing/pricing.types.js';
 import { loadSystemHandwritingAsset } from '../compiler/handwriting/system-handwriting-assets.js';
 import { SYSTEM_HANDWRITING_PROFILES } from './system-handwriting.js';
 import { SUPPORTED_TOOL_PRICING_CATEGORIES } from './catalog-pricing-admin.service.js';
@@ -324,14 +327,14 @@ export class CatalogReadinessService
     }
     if (
       rules !== null &&
-      (rules.schemaVersion !== 3 ||
+      // v3 is Standard-only and v4 carries a validated EXPRESS>=1.
+      (!isTariffPricingSchema(rules.schemaVersion) ||
         rules.urgencyCoefficients?.STANDARD === undefined ||
-        !this.decimalEquals(rules.urgencyCoefficients.STANDARD, '1') ||
-        rules.urgencyCoefficients.EXPRESS !== undefined)
+        !this.decimalEquals(rules.urgencyCoefficients.STANDARD, '1'))
     ) {
       addCanonicalIssue(
         'CANONICAL_PRICING_SCHEMA_INVALID',
-        'Опубликованный прайс должен использовать schemaVersion 3 только со Standard',
+        'Опубликованный прайс должен использовать schemaVersion 3 (Standard) или 4 (Standard + Express)',
         published?.id,
       );
     }
@@ -781,7 +784,7 @@ export class CatalogReadinessService
         canonicalTool?.id,
       );
     }
-    if (rules !== null && rules.schemaVersion !== 3) {
+    if (rules !== null && !isTariffPricingSchema(rules.schemaVersion)) {
       for (const type of ['SKETCH', 'DRAWING']) {
         for (const complexity of ['SIMPLE', 'MEDIUM', 'COMPLEX']) {
           const key = `${type}:${complexity}`;

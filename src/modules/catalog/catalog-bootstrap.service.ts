@@ -12,7 +12,10 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { CompilerResourcesService } from '../compiler/compiler-resources.service.js';
 import { loadSystemHandwritingAsset } from '../compiler/handwriting/system-handwriting-assets.js';
 import { checksum, validatePricingRules } from '../pricing/pricing-rules.js';
-import type { PricingRules } from '../pricing/pricing.types.js';
+import {
+  isTariffPricingSchema,
+  type PricingRules,
+} from '../pricing/pricing.types.js';
 import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
 import { CUSTOM_HANDWRITING_PRICING_KEY } from './system-handwriting.js';
 import {
@@ -337,9 +340,9 @@ export class CatalogBootstrapService {
     }
     if (
       rules !== null &&
-      (rules.schemaVersion !== 3 ||
+      // An owner-published Express (v4) is kept, not "repaired" away.
+      (!isTariffPricingSchema(rules.schemaVersion) ||
         !this.decimalEquals(rules.urgencyCoefficients?.STANDARD, '1') ||
-        rules.urgencyCoefficients?.EXPRESS !== undefined ||
         rules.quoteValidityMinutes !==
           CATALOG_BOOTSTRAP_MANIFEST.defaultQuoteValidityMinutes ||
         rules.roundingPolicy?.mode !==
