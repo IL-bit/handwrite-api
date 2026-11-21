@@ -420,7 +420,8 @@ export class TelegramTransport
         (response.presentation === 'screen' ||
           response.presentation === 'new-screen');
       if (
-        (response?.deleteSourceMessage === true || answeredWithScreen) &&
+        response !== null &&
+        (response.deleteSourceMessage === true || answeredWithScreen) &&
         responseSourceMessageId !== null &&
         callbackId === null
       ) {
