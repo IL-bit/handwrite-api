@@ -27,6 +27,10 @@ import {
   checksum,
   validatePricingRules,
 } from './pricing-rules.js';
+import {
+  isTariffPricingSchema,
+  PRICING_EXPRESS_SCHEMA_VERSION,
+} from './pricing.types.js';
 
 type MutableRules = Record<string, unknown>;
 
@@ -179,17 +183,20 @@ export class PricingConfigurationService {
       draftId,
       'PRICING_URGENCY_COEFFICIENT_CHANGED',
       (rules) => {
-        if (rules.schemaVersion === 3) {
-          throw new BadRequestException(
-            'Express is unavailable in pricing schemaVersion 3',
-          );
-        }
         const coefficients = this.ruleMap(rules.urgencyCoefficients);
         coefficients.STANDARD =
           urgency === 'STANDARD' ? normalized : (coefficients.STANDARD ?? '1');
         coefficients[urgency] = normalized;
         rules.urgencyCoefficients = coefficients;
-        rules.schemaVersion = 2;
+        // v3 is Standard-only and cannot carry Express: moving the draft to
+        // v4 keeps the v3 tariff structure and adds the new coefficient.
+        if (isTariffPricingSchema(rules.schemaVersion)) {
+          if (coefficients.EXPRESS !== undefined) {
+            rules.schemaVersion = PRICING_EXPRESS_SCHEMA_VERSION;
+          }
+        } else {
+          rules.schemaVersion = 2;
+        }
       },
       { urgency, coefficient: normalized },
     );

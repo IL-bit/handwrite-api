@@ -40,6 +40,10 @@
 - `quoteValidityMinutes = 60`, округление `HALF_UP`, scale `2`;
 - Standard urgency: `1`; Express не публикуется до отдельного решения и
   работающей capacity policy;
+- schemaVersion `3` — только Standard. Когда владелец задаёт коэффициент
+  Express (не меньше `1`), черновик переводится в schemaVersion `4`:
+  та же структура v3 плюс `urgencyCoefficients.EXPRESS`. Публикация v4
+  включает Express для клиентов;
 - minimum order, first-order и volume discounts отсутствуют.
 
 ## Публикация

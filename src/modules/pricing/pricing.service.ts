@@ -1,11 +1,12 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { checksum, validatePricingRules } from './pricing-rules.js';
-import type {
-  PriceLineItem,
-  PricingInput,
-  PricingResult,
-  PricingRules,
+import {
+  isTariffPricingSchema,
+  type PriceLineItem,
+  type PricingInput,
+  type PricingResult,
+  type PricingRules,
 } from './pricing.types.js';
 import { CUSTOM_HANDWRITING_PRICING_KEY } from '../catalog/system-handwriting.js';
 
@@ -167,7 +168,7 @@ export class PricingService {
     for (const drawing of billable) {
       const key = `${drawing.type}:${drawing.complexity}`;
       const unit =
-        rules.schemaVersion === 3
+        isTariffPricingSchema(rules.schemaVersion)
           ? requiredRule(
               rules.drawingPricePerExtraByTariffVersion ?? {},
               input.tariffVersionId,
