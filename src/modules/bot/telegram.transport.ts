@@ -411,8 +411,16 @@ export class TelegramTransport
               ),
         );
       }
+      // A typed answer to a step (a date, a hash, a DOCX, a payment
+      // screenshot) has done its job once the next screen replaced the
+      // prompt: it is removed too, so the chat keeps only the current screen.
+      // Files are referenced by file_id, which stays valid after deletion.
+      const answeredWithScreen =
+        response?.text !== undefined &&
+        (response.presentation === 'screen' ||
+          response.presentation === 'new-screen');
       if (
-        response?.deleteSourceMessage === true &&
+        (response?.deleteSourceMessage === true || answeredWithScreen) &&
         responseSourceMessageId !== null &&
         callbackId === null
       ) {

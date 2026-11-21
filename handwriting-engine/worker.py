@@ -103,6 +103,30 @@ def _font_path() -> Path:
     )
 
 
+FONTS_DIRECTORY = Path(__file__).resolve().parent / "fonts"
+# School-like «пропись» for the grey sample in a cursive cell label (SIL OFL).
+# Marck Script has no Kyrgyz letters, Bad Script draws those.
+CURSIVE_SAMPLE_FONT = FONTS_DIRECTORY / "MarckScript-Regular.ttf"
+CURSIVE_SAMPLE_FALLBACK_FONT = FONTS_DIRECTORY / "BadScript-Regular.ttf"
+CURSIVE_SAMPLE_FALLBACK_CHARACTERS = frozenset("ҢңӨөҮү")
+# The sample lies inside the label strip (LABEL_BOTTOM_MM × LABEL_RIGHT_MM),
+# which glyph extraction never reads: loops below its baseline end ~5.4 mm
+# under the cell top, the standard crop starts at 7 mm.
+CURSIVE_SAMPLE_SIZE_PT = 12.0
+CURSIVE_SAMPLE_BASELINE_MM = 4.0
+CURSIVE_SAMPLE_X_MM = 6.0
+
+
+def _register_cursive_sample_fonts(pdfmetrics: Any, TTFont: Any) -> tuple[str, str] | None:
+    """(main, fallback) font names, or None: the blank is still usable without samples."""
+    if not (CURSIVE_SAMPLE_FONT.is_file() and CURSIVE_SAMPLE_FALLBACK_FONT.is_file()):
+        return None
+    names = ("HandWriteCursiveSample", "HandWriteCursiveSampleFallback")
+    pdfmetrics.registerFont(TTFont(names[0], str(CURSIVE_SAMPLE_FONT)))
+    pdfmetrics.registerFont(TTFont(names[1], str(CURSIVE_SAMPLE_FALLBACK_FONT)))
+    return names
+
+
 # Math signs the bundled Inter has no glyphs for: their cell labels are drawn
 # as lines (in a box of `size`, from the label baseline up).
 def _draw_label_symbol(document: Any, character: str, x: float, y: float, size: float) -> bool:
@@ -156,6 +180,7 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
     font_path = _font_path()
     font_name = "HandWriteTemplateFont"
     pdfmetrics.registerFont(TTFont(font_name, str(font_path)))
+    sample_fonts = _register_cursive_sample_fonts(pdfmetrics, TTFont) if version in SEVEN_VERSIONS else None
     mm = 72.0 / 25.4
     output.parent.mkdir(parents=True, exist_ok=True)
     document = canvas.Canvas(str(output), pagesize=(PAGE_WIDTH_MM * mm, PAGE_HEIGHT_MM * mm), pageCompression=1)
@@ -198,6 +223,9 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
         renderPDF.draw(drawing, document, (PAGE_WIDTH_MM - 34) * mm, (PAGE_HEIGHT_MM - 35) * mm)
 
     light = Color(0.72, 0.72, 0.72)
+    # darker than the guides so the letter shape reads, still far too light
+    # for the ink threshold of glyph extraction
+    sample_grey = Color(0.55, 0.55, 0.55)
 
     def control_boxes(tops: tuple[float, ...]) -> None:
         for sentence, top in zip(CONTROL_SENTENCES, tops):
@@ -236,8 +264,8 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
         instructions = instructions[:7]
     elif version in SEVEN_VERSIONS:
         instructions = instructions[:7] + (
-            "8. «Пропись»: пишите каждую букву как в тетради — с подводом слева",
-            "   и хвостиком вправо, как будто внутри слова. Строчные — два раза.",
+            "8. «Пропись»: пишите букву как в тетради, по светлому образцу в углу клетки —",
+            "   с подводом слева и хвостиком вправо. Образец не обводите. Строчные — два раза.",
             "   Пунктир — высота строчной буквы. Остальные символы — печатными.",
         )
     elif version != FORM_TEMPLATE_VERSION:
@@ -264,7 +292,7 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
             document.drawString(
                 14 * mm,
                 (PAGE_HEIGHT_MM - 28) * mm,
-                "Пропись — как в тетради, с подводом и хвостиком; пунктир — высота строчной."
+                "Пропись — по образцу в углу клетки, с подводом и хвостиком; образец не обводите; пунктир — высота строчной."
                 if specification.cursive
                 else "Напишите указанный символ один раз. Светлые линии и подпись не обводите.",
             )
@@ -312,6 +340,19 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
                 label_x += 2.6 * mm
                 label = label[len(cell.character) :]
             document.drawString(label_x, label_y, label)
+            if cursive_cell and cell.form == FORM_FREE and sample_fonts is not None:
+                # the printed label names the letter, the grey «пропись» shows
+                # how it is written: a printed «т» or «д» invites a printed one
+                document.setFillColor(sample_grey)
+                document.setFont(
+                    sample_fonts[1] if cell.character in CURSIVE_SAMPLE_FALLBACK_CHARACTERS else sample_fonts[0],
+                    CURSIVE_SAMPLE_SIZE_PT,
+                )
+                document.drawString(
+                    x + CURSIVE_SAMPLE_X_MM * mm,
+                    bottom + height - CURSIVE_SAMPLE_BASELINE_MM * mm,
+                    cell.character,
+                )
             if cursive_cell:
                 # x-height guide and the entry/exit marks on the baseline
                 document.setDash(1.5, 1.5)

@@ -202,6 +202,49 @@ describe('TelegramTransport', () => {
     );
   });
 
+  const typedAnswer = {
+    update_id: 13,
+    message: {
+      message_id: 55,
+      from: { id: 42, is_bot: false, first_name: 'User' },
+      chat: { id: 42, type: 'private' },
+      text: '20.11.2026 10:00',
+    },
+  };
+
+  it('removes the prompt and the typed answer once the next screen is shown', async () => {
+    const { transport, telegram } = createTransport({
+      getActiveScreen: jest.fn().mockResolvedValue(77),
+      reserveScreen: jest.fn().mockResolvedValue(6),
+      rememberReservedScreen: jest.fn().mockResolvedValue(true),
+      process: jest.fn().mockResolvedValue({
+        chatId: '42',
+        text: '<b>Срочность</b>',
+        parseMode: 'HTML',
+        presentation: 'screen',
+      }),
+    });
+
+    await transport.handleWebhookUpdate(typedAnswer);
+
+    expect(telegram.sendMessage).toHaveBeenCalledTimes(1);
+    expect(telegram.deleteMessage).toHaveBeenCalledWith('42', 77);
+    expect(telegram.deleteMessage).toHaveBeenCalledWith('42', 55);
+  });
+
+  it('keeps the typed message when the bot answers with a plain message', async () => {
+    const { transport, telegram } = createTransport({
+      process: jest.fn().mockResolvedValue({
+        chatId: '42',
+        text: 'Команда не распознана.',
+      }),
+    });
+
+    await transport.handleWebhookUpdate(typedAnswer);
+
+    expect(telegram.deleteMessage).not.toHaveBeenCalled();
+  });
+
   it('delivers a toast-only acknowledgement instead of swallowing it', async () => {
     const { transport, telegram } = createTransport({
       process: jest.fn().mockResolvedValue({

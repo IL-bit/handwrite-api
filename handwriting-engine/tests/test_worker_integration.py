@@ -101,6 +101,24 @@ class WorkerIntegrationTest(unittest.TestCase):
                 any(problem["code"] == "EMPTY_CELL" for problem in result["problems"])
             )
 
+    def test_grey_cursive_samples_are_not_read_as_handwriting(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template.pdf"
+            generate_template("TESTREFERENCE", template, SCRIPT_TEMPLATE_VERSION)
+            self.assertIn(b"MarckScript", template.read_bytes())
+
+            result = process_pdf(
+                template,
+                "TESTREFERENCE",
+                root / "font.sff.json",
+                root / "preview.png",
+                root / "report.json",
+            )
+
+            self.assertEqual("NEEDS_CORRECTION", result["status"])
+            self.assertEqual(0, result["glyphCount"])
+
     def test_precheck_accepts_own_blank_template_by_markers_and_qr(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
