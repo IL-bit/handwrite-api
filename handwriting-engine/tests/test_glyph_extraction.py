@@ -125,6 +125,21 @@ class GlyphExtractionTest(unittest.TestCase):
 
         self.assertEqual("GLYPH_TOO_SMALL", problem)
 
+    def test_middle_dot_and_prime_are_small_marks(self) -> None:
+        # HW-SFF-7.0 math signs: as little ink as a full stop or a quote.
+        x, y = CELL[0], CELL[1]
+        for character in ("·", "′"):
+            with self.subTest(character=character):
+                page = blank_page()
+                if character == "·":
+                    cv2.circle(page, px(x + 17, y + 20), 4, 0, -1)
+                else:
+                    cv2.line(page, px(x + 17, y + 11), px(x + 16, y + 14), 0, 4)
+
+                _, problem = extract(page, character)
+
+                self.assertIsNone(problem)
+
     def test_small_code_marks_are_accepted(self) -> None:
         x, y = CELL[0], CELL[1]
         strokes = {

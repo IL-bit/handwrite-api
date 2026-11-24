@@ -56,6 +56,24 @@ export function compareQueueCandidates(
   return left.publicId.localeCompare(right.publicId);
 }
 
+/** A failed job that a later job of the same order (retry/reprint) replaced. */
+export function isSupersededJob(
+  job: { id: string; createdAt: Date },
+  orderJobs: ReadonlyArray<{
+    id: string;
+    status: ProductionJobStatus;
+    createdAt: Date;
+  }>,
+): boolean {
+  return orderJobs.some(
+    (other) =>
+      other.id !== job.id &&
+      other.createdAt > job.createdAt &&
+      other.status !== ProductionJobStatus.FAILED &&
+      other.status !== ProductionJobStatus.CANCELLED,
+  );
+}
+
 @Injectable()
 export class ProductionQueueService {
   constructor(private readonly prisma: PrismaService) {}
@@ -138,16 +156,39 @@ export class ProductionQueueService {
       },
     });
     return failed
-      .filter(
-        (job) =>
-          !job.order.productionJobs.some(
-            (other) =>
-              other.id !== job.id &&
-              other.createdAt > job.createdAt &&
-              other.status !== ProductionJobStatus.FAILED &&
-              other.status !== ProductionJobStatus.CANCELLED,
-          ),
-      )
+      .filter((job) => !isSupersededJob(job, job.order.productionJobs))
+      .slice(0, limit)
+      .map(({ order, ...job }) => ({ ...job, orderPublicId: order.publicId }));
+  }
+
+  /**
+   * Cleared jobs of paid orders that still wait for production: the way
+   * back after a forced clearing.
+   */
+  async listCleared(limit = 20) {
+    const cleared = await this.prisma.productionJob.findMany({
+      where: {
+        status: ProductionJobStatus.CANCELLED,
+        isMandatory: true,
+        order: {
+          status: { in: [OrderStatus.QUEUED, OrderStatus.IN_PRODUCTION] },
+        },
+      },
+      orderBy: { cancelledAt: 'desc' },
+      take: limit * 2,
+      include: {
+        order: {
+          select: {
+            publicId: true,
+            productionJobs: {
+              select: { id: true, status: true, createdAt: true },
+            },
+          },
+        },
+      },
+    });
+    return cleared
+      .filter((job) => !isSupersededJob(job, job.order.productionJobs))
       .slice(0, limit)
       .map(({ order, ...job }) => ({ ...job, orderPublicId: order.publicId }));
   }

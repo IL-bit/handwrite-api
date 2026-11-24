@@ -8,11 +8,13 @@ const JOB_TRANSITIONS: Record<ProductionJobStatus, ProductionJobStatus[]> = {
   QUEUED: ['COMPILING', 'CANCELLED'],
   COMPILING: ['READY_TO_PRINT', 'FAILED', 'CANCELLED'],
   READY_TO_PRINT: ['PRINTING', 'FAILED', 'CANCELLED'],
-  PRINTING: ['FINISHED', 'FAILED'],
+  // Printing is cancelled only by the forced clearing of production.
+  PRINTING: ['FINISHED', 'FAILED', 'CANCELLED'],
   FINISHED: [],
   // Only a generation failure (no run started) may return to the queue.
-  FAILED: ['QUEUED'],
-  CANCELLED: [],
+  FAILED: ['QUEUED', 'CANCELLED'],
+  // An administrator returns a cleared job to the step it can continue from.
+  CANCELLED: ['QUEUED', 'COMPILING', 'READY_TO_PRINT'],
 };
 
 const RUN_TRANSITIONS: Record<ProductionRunStatus, ProductionRunStatus[]> = {

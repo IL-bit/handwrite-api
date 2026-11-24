@@ -54,6 +54,8 @@ import { CatalogAdminService } from '../catalog/catalog-admin.service.js';
 import { CatalogQueryService } from '../catalog/catalog-query.service.js';
 import {
   AutomatedHandwritingService,
+  HANDWRITING_DELETE_IN_ORDER,
+  HANDWRITING_DELETE_PROCESSING,
   type HandwritingTemplateStyle,
 } from '../handwriting/automated-handwriting.service.js';
 import { HandwritingWorkerException } from '../handwriting/handwriting-processing.engine.js';
@@ -169,7 +171,11 @@ import {
 } from './bot.constants.js';
 import { TelegramAdminGuard } from './guards/telegram-admin.guard.js';
 import { createAdminMenu } from './keyboards/admin-menu.keyboard.js';
-import { TelegramFileClient } from './telegram-file.client.js';
+import {
+  networkErrorCode,
+  TelegramFileClient,
+  TelegramFileUnavailableError,
+} from './telegram-file.client.js';
 import { SupportService } from './support.service.js';
 import {
   createMainMenu,
@@ -394,6 +400,7 @@ function safeErrorDetails(error: unknown): {
   errorClass: string;
   errorMessage?: string;
   prismaCode?: string;
+  causeCode?: string;
 } {
   const errorClass =
     error instanceof Error
@@ -406,6 +413,7 @@ function safeErrorDetails(error: unknown): {
     typeof error.code === 'string'
       ? error.code
       : undefined;
+  const causeCode = networkErrorCode(error);
   const message =
     error instanceof Error
       ? (error.message.split('\n').find((line) => line.trim() !== '') ?? '')
@@ -420,6 +428,8 @@ function safeErrorDetails(error: unknown): {
       ? {}
       : { errorMessage: message }),
     ...(code === undefined ? {} : { prismaCode: code }),
+    // «fetch failed» alone does not tell a timeout from a reset connection.
+    ...(code === undefined && causeCode !== null ? { causeCode } : {}),
   };
 }
 
@@ -1183,6 +1193,24 @@ export class BotService {
       );
       return { ...response, presentation: 'new-screen' };
     }
+    // p:x — ask; p:x:<shown at, base36 ms> — clear what existed back then.
+    const productionClear = /^p:x(?::([a-z0-9]{1,12}))?$/u.exec(callback);
+    if (productionClear !== null) {
+      return this.forceClearProductionFromUi(
+        update,
+        user,
+        productionClear[1] ?? null,
+      );
+    }
+    if (callback === 'p:xl') return this.showClearedProduction(update, user);
+    const productionRestore = /^p:xr:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (productionRestore !== null) {
+      return this.restoreProductionFromUi(
+        update,
+        user,
+        productionRestore[1] ?? '',
+      );
+    }
     const productionDownload = /^p:d:([a-z0-9-]{1,40})$/u.exec(callback);
     if (productionDownload !== null) {
       return this.sendProductionArtifact(
@@ -1464,6 +1492,14 @@ export class BotService {
         user,
         customHandwritingDisable[1] ?? '',
       );
+    }
+    const customHandwritingDelete =
+      /^handwriting:delete(:confirm)?:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (customHandwritingDelete !== null) {
+      const profileId = customHandwritingDelete[2] ?? '';
+      return customHandwritingDelete[1] === undefined
+        ? this.confirmDeleteCustomHandwriting(update, user, profileId)
+        : this.deleteCustomHandwriting(update, user, profileId);
     }
     const adminOrders =
       /^admin:orders:(?:(all)|p:(\d{1,5})|v:([a-z0-9]{1,40}))$/u.exec(callback);
@@ -1988,6 +2024,7 @@ export class BotService {
       callback.startsWith('pp:rc:') ||
       callback.startsWith('handwriting:confirm:') ||
       callback.startsWith('handwriting:disable:confirm:') ||
+      callback.startsWith('handwriting:delete:confirm:') ||
       callback.startsWith('admin:pay:confirm:') ||
       callback.startsWith('admin:pay:sconfirm:') ||
       callback.startsWith('admin:pay:reject:') ||
@@ -2554,6 +2591,12 @@ export class BotService {
                   ],
                 ]
               : []),
+            [
+              {
+                text: '🗑 Удалить шрифт',
+                callback_data: `handwriting:delete:${profile.id}`,
+              },
+            ],
           ],
           BOT_CALLBACKS.MY_HANDWRITINGS,
         ),
@@ -2668,6 +2711,82 @@ export class BotService {
     return this.screen(
       update,
       '<b>✅ Шрифт отключён</b>\n\nОн скрыт из новых заказов. История сохранена.',
+      navigationKeyboard([], BOT_CALLBACKS.MY_HANDWRITINGS),
+    );
+  }
+
+  private async confirmDeleteCustomHandwriting(
+    update: ParsedBotUpdate,
+    user: User,
+    profileId: string,
+  ): Promise<BotResponse> {
+    if (this.customHandwriting === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const profile = await this.customHandwriting.getOwn(user, profileId);
+    return this.screen(
+      update,
+      [
+        '<b>🗑 Удалить шрифт?</b>',
+        '',
+        `Шрифт «${escapeHtml(profile.name)}» и загруженные образцы будут удалены. Вернуть их нельзя.`,
+        'Выполненные заказы не изменятся. В неоформленных заказах шрифт нужно будет выбрать заново.',
+        ...(profile.preparation?.paidAt == null
+          ? []
+          : [
+              '',
+              '⚠️ Подготовка этого шрифта оплачена. На новый шрифт оплата не переносится.',
+            ]),
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '🗑 Да, удалить навсегда',
+              callback_data: `handwriting:delete:confirm:${profileId}`,
+            },
+          ],
+        ],
+        `handwriting:view:${profileId}`,
+      ),
+    );
+  }
+
+  private async deleteCustomHandwriting(
+    update: ParsedBotUpdate,
+    user: User,
+    profileId: string,
+  ): Promise<BotResponse> {
+    if (this.customHandwriting === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    try {
+      await this.customHandwriting.deleteOwn(user, profileId);
+    } catch (error) {
+      const reason = !(error instanceof ConflictException)
+        ? null
+        : error.message === HANDWRITING_DELETE_IN_ORDER
+          ? 'Этот шрифт используется в заказе, который ещё не завершён. Заверши или отмени заказ — после этого шрифт можно удалить.'
+          : error.message === HANDWRITING_DELETE_PROCESSING
+            ? 'Сейчас бот создаёт этот шрифт. Подожди несколько минут и попробуй снова.'
+            : null;
+      if (reason === null) throw error;
+      return this.screen(
+        update,
+        `<b>⚠️ Шрифт пока нельзя удалить</b>\n\n${reason}`,
+        navigationKeyboard([], `handwriting:view:${profileId}`),
+      );
+    }
+    const session = await this.getSession(user.id);
+    if (
+      session?.state === BotSessionState.CUSTOM_HANDWRITING_WIZARD &&
+      this.record(session.flowData)?.profileId === profileId
+    ) {
+      await this.clearSession(user.id);
+    }
+    return this.screen(
+      update,
+      '<b>✅ Шрифт удалён</b>\n\nЗагруженные образцы тоже удалены.',
       navigationKeyboard([], BOT_CALLBACKS.MY_HANDWRITINGS),
     );
   }
@@ -8020,11 +8139,37 @@ export class BotService {
     ) {
       return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
     }
-    const [jobs, attention, paidWithoutJob] = await Promise.all([
-      this.productionQueue.list(),
-      this.productionQueue.listAttention(),
-      this.productionQueue.listPaidWithoutJob(),
-    ]);
+    const [jobs, attention, paidWithoutJob, cleared, clearable] =
+      await Promise.all([
+        this.productionQueue.list(),
+        this.productionQueue.listAttention(),
+        this.productionQueue.listPaidWithoutJob(),
+        this.productionQueue.listCleared(),
+        this.productionApplication?.listClearable(new Date()) ?? [],
+      ]);
+    // Jobs being printed are not in the queue list but can be cleared too.
+    const clearRows: BotInlineKeyboard['inline_keyboard'] = [
+      ...(clearable.length === 0
+        ? []
+        : [
+            [
+              {
+                text: `🧹 Очистить производство (${clearable.length})`,
+                callback_data: 'p:x',
+              },
+            ],
+          ]),
+      ...(cleared.length === 0
+        ? []
+        : [
+            [
+              {
+                text: `🗃 Снятые задания (${cleared.length})`,
+                callback_data: 'p:xl',
+              },
+            ],
+          ]),
+    ];
     const header = notice === undefined ? [] : [notice, ''];
     if (
       jobs.length === 0 &&
@@ -8034,7 +8179,7 @@ export class BotService {
       return this.screen(
         update,
         [...header, '<b>🏭 Производство</b>', '', 'Очередь пуста.'].join('\n'),
-        navigationKeyboard([], BOT_CALLBACKS.ADMIN_OPEN),
+        navigationKeyboard(clearRows, BOT_CALLBACKS.ADMIN_OPEN),
       );
     }
     const lines: string[] = [...header, '<b>🏭 Производство</b>'];
@@ -8106,13 +8251,138 @@ export class BotService {
       '',
       'NC доступен только после VERIFIED hardware profile и server-side validation.',
     );
-    rows.push([
-      { text: '🔄 Обновить', callback_data: BOT_CALLBACKS.ADMIN_PRODUCTION },
-    ]);
+    rows.push(
+      [{ text: '🔄 Обновить', callback_data: BOT_CALLBACKS.ADMIN_PRODUCTION }],
+      ...clearRows,
+    );
     return this.screen(
       update,
       lines.join('\n'),
       navigationKeyboard(rows, BOT_CALLBACKS.ADMIN_OPEN),
+    );
+  }
+
+  private async forceClearProductionFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    shownAt: string | null,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionApplication === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    if (shownAt === null) {
+      const now = new Date();
+      const jobs = await this.productionApplication.listClearable(now);
+      if (jobs.length === 0) return this.showProductionQueue(update, user);
+      const counts = new Map<string, number>();
+      for (const { status } of jobs) {
+        counts.set(status, (counts.get(status) ?? 0) + 1);
+      }
+      return this.screen(
+        update,
+        [
+          '<b>🧹 Очистить производство принудительно?</b>',
+          '',
+          `Будет снято заданий: <b>${jobs.length}</b>`,
+          ...[...counts].map(
+            ([status, count]) =>
+              `• ${escapeHtml(ADMIN_PRODUCTION_STATUS[status] ?? status)}: ${count}`,
+          ),
+          '',
+          'Снимаются все задания, включая те, что в работе. Заказы, оплаты и NC-файлы не удаляются, клиенты уведомлений не получают.',
+          'Вернуть задание можно через «🗃 Снятые задания».',
+          '',
+          '⚠️ Если плоттер сейчас печатает, останови его вручную — очистка не останавливает станок.',
+        ].join('\n'),
+        navigationKeyboard(
+          [
+            [
+              {
+                text: `🧹 Да, снять все (${jobs.length})`,
+                callback_data: `p:x:${now.getTime().toString(36)}`,
+              },
+            ],
+          ],
+          BOT_CALLBACKS.ADMIN_PRODUCTION,
+        ),
+      );
+    }
+    const before = new Date(Number.parseInt(shownAt, 36));
+    if (Number.isNaN(before.getTime())) {
+      return this.reply(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const result = await this.productionApplication.forceClear(user, before);
+    return this.showProductionQueue(
+      update,
+      user,
+      [
+        `<b>🧹 Снято заданий: ${result.cleared}</b>`,
+        ...(result.plotting.length === 0
+          ? []
+          : [
+              `⚠️ Плоттер выполняет, не сняты: ${result.plotting.slice(0, 20).map(escapeHtml).join(', ')}. Останови печать на станке и заверши её в панели плоттера.`,
+            ]),
+        ...(result.changed.length === 0
+          ? []
+          : [
+              `⚠️ Изменились во время очистки: ${result.changed.slice(0, 20).map(escapeHtml).join(', ')}. Повтори очистку.`,
+            ]),
+      ].join('\n'),
+    );
+  }
+
+  private async showClearedProduction(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionQueue === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const jobs = await this.productionQueue.listCleared();
+    return this.screen(
+      update,
+      [
+        '<b>🗃 Снятые задания</b>',
+        '',
+        jobs.length === 0
+          ? 'Снятых заданий нет.'
+          : 'Оплаченные заказы, снятые с производства. Нажми, чтобы вернуть задание в очередь.',
+      ].join('\n'),
+      navigationKeyboard(
+        jobs.map((job) => [
+          {
+            text: `♻️ Вернуть · ${job.orderPublicId}`,
+            callback_data: `p:xr:${job.id}`,
+          },
+        ]),
+        BOT_CALLBACKS.ADMIN_PRODUCTION,
+      ),
+    );
+  }
+
+  private async restoreProductionFromUi(
+    update: ParsedBotUpdate,
+    user: User,
+    jobId: string,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.productionApplication === undefined
+    ) {
+      return this.reply(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    await this.productionApplication.restoreCleared(user, jobId);
+    return this.showProductionJob(
+      update,
+      user,
+      jobId,
+      '<b>♻️ Задание возвращено в производство</b>',
     );
   }
 
@@ -15231,6 +15501,11 @@ export class BotService {
       description = catalogError.description;
       recoveryRows =
         catalogError.action === undefined ? [] : [[catalogError.action]];
+    } else if (error instanceof TelegramFileUnavailableError) {
+      errorCode = 'TELEGRAM_FILE_UNAVAILABLE';
+      title = 'Не удалось скачать файл из Telegram';
+      description =
+        'Связь с Telegram прервалась, файл до нас не дошёл. Ничего заново заполнять не нужно — отправь этот же файл ещё раз прямо сюда.';
     } else if (error instanceof BadRequestException) {
       errorCode = 'BOT_INVALID_INPUT';
       title = 'Проверьте введённые данные';
@@ -15290,6 +15565,9 @@ export class BotService {
         ...(error instanceof ConflictException ||
         error instanceof ForbiddenException
           ? { errorMessage: error.message }
+          : {}),
+        ...(error instanceof TelegramFileUnavailableError
+          ? { causeCode: error.code }
           : {}),
       },
       'Telegram action rejected',
