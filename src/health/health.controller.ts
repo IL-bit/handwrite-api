@@ -12,8 +12,7 @@ import {
   type StoragePort,
 } from '../modules/storage/storage.port.js';
 
-export const REQUIRED_MIGRATION =
-  '20261124210000_handwriting_profile_deletion';
+export const REQUIRED_MIGRATION = '20261124210000_handwriting_profile_deletion';
 
 interface ReadinessResponse {
   status: 'ok' | 'error';
