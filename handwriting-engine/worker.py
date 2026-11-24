@@ -572,7 +572,7 @@ LABEL_RIGHT_MM = 24.0
 # Characters that are small by nature: they get lenient size/ink thresholds
 # and a dot fallback instead of being rejected as empty or too small.
 SMALL_MARK_CHARACTERS = frozenset(
-    {".", ",", ":", ";", "'", '"', "-", "—", "−", "×", "÷", "_", "=", "+", "*", "«", "»", "°", "~", "^", "`"}
+    {".", ",", ":", ";", "'", '"', "-", "—", "−", "×", "÷", "_", "=", "+", "*", "«", "»", "°", "~", "^", "`", "·", "′"}
 )
 # Tall thin strokes: a hand-drawn «|» or «l» is narrower than the width
 # threshold of a letter (6% of the cell ≈ 1.8 mm), so only height is checked.

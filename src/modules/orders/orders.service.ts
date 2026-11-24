@@ -22,6 +22,10 @@ import { assetSupportsCursive } from '../compiler/handwriting/cursive.js';
 import { validatePricingRules } from '../pricing/pricing-rules.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { SYSTEM_HANDWRITING_CODES } from '../catalog/system-handwriting.js';
+import {
+  invalidateOrderCapacity,
+  invalidateOrderPricing,
+} from './order-invalidation.js';
 import { assertOrderMutable } from './order-state.js';
 import { pageCountForMedia } from '../document-processing/paper-size.js';
 import type {
@@ -129,8 +133,8 @@ export class OrdersService {
         },
       });
       if (updated.count !== 1) throw new ConflictException('Order was changed');
-      await this.invalidatePricing(transaction, order.id);
-      await this.invalidateCapacity(transaction, order.id);
+      await invalidateOrderPricing(transaction, order.id);
+      await invalidateOrderCapacity(transaction, order.id);
       await transaction.orderEvent.create({
         data: {
           orderId: order.id,
@@ -174,7 +178,7 @@ export class OrdersService {
         where: { orderId: order.id, isCurrent: true },
         data: { isCurrent: false, deleteAfter: now },
       });
-      await this.invalidatePricing(transaction, order.id);
+      await invalidateOrderPricing(transaction, order.id);
       await transaction.orderEvent.create({
         data: {
           orderId: order.id,
@@ -223,7 +227,7 @@ export class OrdersService {
           version: { increment: 1 },
         },
       });
-      await this.invalidatePricing(transaction, order.id);
+      await invalidateOrderPricing(transaction, order.id);
       await transaction.orderEvent.create({
         data: {
           orderId,
@@ -638,8 +642,8 @@ export class OrdersService {
         },
       });
       if (updated.count !== 1) throw new ConflictException('Order was changed');
-      await this.invalidatePricing(transaction, order.id);
-      await this.invalidateCapacity(transaction, order.id);
+      await invalidateOrderPricing(transaction, order.id);
+      await invalidateOrderCapacity(transaction, order.id);
       await transaction.orderEvent.create({
         data: {
           orderId: order.id,
@@ -730,7 +734,7 @@ export class OrdersService {
         data: { status: OrderStatus.CONFIGURING, version: { increment: 1 } },
       });
       if (updated.count !== 1) throw new ConflictException('Order was changed');
-      await this.invalidatePricing(transaction, order.id);
+      await invalidateOrderPricing(transaction, order.id);
       await transaction.orderEvent.create({
         data: {
           orderId,
@@ -773,38 +777,6 @@ export class OrdersService {
       throw new ForbiddenException('Order access denied');
   }
 
-  private async invalidatePricing(
-    transaction: Prisma.TransactionClient,
-    orderId: string,
-  ): Promise<void> {
-    const now = new Date();
-    await transaction.priceQuote.updateMany({
-      where: {
-        orderId,
-        status: { in: ['CALCULATED', 'REQUIRES_REVIEW', 'OFFERED'] },
-      },
-      data: { status: 'SUPERSEDED' },
-    });
-    await transaction.invoice.updateMany({
-      where: { orderId, status: 'DRAFT' },
-      data: { status: 'CANCELLED', cancelledAt: now },
-    });
-  }
-
-  private async invalidateCapacity(
-    transaction: Prisma.TransactionClient,
-    orderId: string,
-  ): Promise<void> {
-    await transaction.capacityReservation.updateMany({
-      where: { orderId, status: 'HELD' },
-      data: { status: 'RELEASED' },
-    });
-    await transaction.capacityReviewRequest.updateMany({
-      where: { orderId, status: 'PENDING' },
-      data: { status: 'CANCELLED' },
-    });
-  }
-
   private async updateSelection(
     transaction: Prisma.TransactionClient,
     order: Order,
@@ -819,8 +791,8 @@ export class OrdersService {
       },
     });
     if (updated.count !== 1) throw new ConflictException('Order was changed');
-    await this.invalidatePricing(transaction, order.id);
-    await this.invalidateCapacity(transaction, order.id);
+    await invalidateOrderPricing(transaction, order.id);
+    await invalidateOrderCapacity(transaction, order.id);
   }
 
   private async assertNoIssuedInvoice(

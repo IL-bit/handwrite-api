@@ -7,12 +7,37 @@ import {
 import { Prisma, type User } from '../../generated/prisma/client.js';
 import {
   OrderStatus,
+  PlotterAssignmentStatus,
+  ProductionArtifactKind,
   ProductionJobKind,
   ProductionJobStatus,
+  ProductionRunStatus,
   ProductionServiceClass,
   UserRole,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
+import { isSupersededJob } from './production-queue.service.js';
+
+/** Assignment states in which the plotter no longer holds the run. */
+const TERMINAL_ASSIGNMENT_STATUSES: PlotterAssignmentStatus[] = [
+  PlotterAssignmentStatus.COMPLETED,
+  PlotterAssignmentStatus.FAILED,
+  PlotterAssignmentStatus.ABORTED,
+];
+const ACTIVE_RUN_STATUSES: ProductionRunStatus[] = [
+  ProductionRunStatus.READY,
+  ProductionRunStatus.RUNNING,
+  ProductionRunStatus.PAUSED,
+];
+const PLOTTER_IS_RUNNING = 'Plotter agent is printing this job';
+
+export interface ForceClearResult {
+  cleared: number;
+  /** Orders whose pages the plotter agent is executing right now. */
+  plotting: string[];
+  /** Jobs changed by somebody else at the same moment. */
+  changed: string[];
+}
 
 function isConcurrentWrite(error: unknown): boolean {
   return (
@@ -279,6 +304,236 @@ export class ProductionApplicationService {
     if (cancelled.count !== 1) {
       throw new ConflictException('Production job cannot be cancelled');
     }
+  }
+
+  /** Jobs that a forced clearing would remove from the production screen. */
+  async listClearable(before: Date) {
+    const jobs = await this.prisma.productionJob.findMany({
+      where: {
+        createdAt: { lte: before },
+        OR: [
+          {
+            status: {
+              in: [
+                ProductionJobStatus.QUEUED,
+                ProductionJobStatus.COMPILING,
+                ProductionJobStatus.READY_TO_PRINT,
+                ProductionJobStatus.PRINTING,
+              ],
+            },
+          },
+          {
+            status: ProductionJobStatus.FAILED,
+            order: {
+              status: { notIn: [OrderStatus.CANCELLED, OrderStatus.COMPLETED] },
+            },
+          },
+        ],
+      },
+      orderBy: { createdAt: 'asc' },
+      select: {
+        id: true,
+        status: true,
+        createdAt: true,
+        order: {
+          select: {
+            publicId: true,
+            productionJobs: {
+              select: { id: true, status: true, createdAt: true },
+            },
+          },
+        },
+      },
+    });
+    return jobs
+      .filter(
+        (job) =>
+          job.status !== ProductionJobStatus.FAILED ||
+          !isSupersededJob(job, job.order.productionJobs),
+      )
+      .map(({ id, status, order }) => ({
+        id,
+        status,
+        orderPublicId: order.publicId,
+      }));
+  }
+
+  /**
+   * Forced clearing of production: every job created up to `before` is
+   * cancelled in whatever state it is, including printing. Orders, payments,
+   * NC files and history stay. A run the plotter is physically executing is
+   * never touched: cancelling a row would not stop the machine.
+   */
+  async forceClear(admin: User, before: Date): Promise<ForceClearResult> {
+    this.assertAdmin(admin);
+    const result: ForceClearResult = { cleared: 0, plotting: [], changed: [] };
+    for (const job of await this.listClearable(before)) {
+      try {
+        await this.clearJob(admin, job.id);
+        result.cleared += 1;
+      } catch (error) {
+        if (
+          error instanceof ConflictException &&
+          error.message === PLOTTER_IS_RUNNING
+        ) {
+          result.plotting.push(job.orderPublicId);
+        } else if (
+          error instanceof ConflictException ||
+          isConcurrentWrite(error)
+        ) {
+          result.changed.push(job.orderPublicId);
+        } else {
+          throw error;
+        }
+      }
+    }
+    return result;
+  }
+
+  private async clearJob(admin: User, jobId: string): Promise<void> {
+    await this.prisma.$transaction(
+      async (transaction) => {
+        const job = await transaction.productionJob.findUnique({
+          where: { id: jobId },
+          include: {
+            runs: {
+              where: { status: { in: ACTIVE_RUN_STATUSES } },
+              include: { plotterAssignment: true },
+            },
+          },
+        });
+        if (
+          job === null ||
+          job.status === ProductionJobStatus.FINISHED ||
+          job.status === ProductionJobStatus.CANCELLED
+        ) {
+          throw new ConflictException('Production job was changed');
+        }
+        const now = new Date();
+        for (const run of job.runs) {
+          const assignment = run.plotterAssignment;
+          if (
+            assignment !== null &&
+            !TERMINAL_ASSIGNMENT_STATUSES.includes(assignment.status)
+          ) {
+            // The lock is set when the start of the machine is authorized.
+            const released = await transaction.plotterAssignment.updateMany({
+              where: {
+                id: assignment.id,
+                status: assignment.status,
+                executionLockAt: null,
+              },
+              data: {
+                status: PlotterAssignmentStatus.ABORTED,
+                leaseTokenHash: null,
+                leaseExpiresAt: null,
+                completedAt: now,
+                version: { increment: 1 },
+              },
+            });
+            if (released.count !== 1) {
+              throw new ConflictException(PLOTTER_IS_RUNNING);
+            }
+          }
+          await transaction.productionRun.update({
+            where: { id: run.id },
+            data: {
+              status: ProductionRunStatus.ABORTED,
+              completedAt: now,
+              failureCode: 'FORCE_CLEARED',
+            },
+          });
+        }
+        const cancelled = await transaction.productionJob.updateMany({
+          where: { id: job.id, status: job.status, version: job.version },
+          data: {
+            status: ProductionJobStatus.CANCELLED,
+            cancelledAt: now,
+            version: { increment: 1 },
+          },
+        });
+        if (cancelled.count !== 1) {
+          throw new ConflictException('Production job was changed');
+        }
+        await transaction.adminAuditEvent.create({
+          data: {
+            actorUserId: admin.id,
+            action: 'FORCE_CLEAR_PRODUCTION_JOB',
+            entityType: 'ProductionJob',
+            entityId: job.id,
+            metadata: {
+              orderId: job.orderId,
+              previousStatus: job.status,
+              abortedRunIds: job.runs.map(({ id }) => id),
+            },
+          },
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+  }
+
+  /** Returns a cleared job of a paid order to the step it can continue from. */
+  async restoreCleared(admin: User, jobId: string): Promise<void> {
+    this.assertAdmin(admin);
+    await this.prisma.$transaction(
+      async (transaction) => {
+        const job = await transaction.productionJob.findUnique({
+          where: { id: jobId },
+          include: {
+            order: { select: { status: true } },
+            _count: {
+              select: {
+                artifacts: { where: { kind: ProductionArtifactKind.NC } },
+              },
+            },
+          },
+        });
+        if (job === null) {
+          throw new NotFoundException('Production job not found');
+        }
+        if (
+          job.status !== ProductionJobStatus.CANCELLED ||
+          (job.order.status !== OrderStatus.QUEUED &&
+            job.order.status !== OrderStatus.IN_PRODUCTION)
+        ) {
+          throw new ConflictException('Production job cannot be restored');
+        }
+        const status =
+          job._count.artifacts === 0
+            ? ProductionJobStatus.QUEUED
+            : job.mediaAvailable
+              ? ProductionJobStatus.READY_TO_PRINT
+              : ProductionJobStatus.COMPILING;
+        const restored = await transaction.productionJob.updateMany({
+          where: {
+            id: job.id,
+            status: ProductionJobStatus.CANCELLED,
+            version: job.version,
+          },
+          data: {
+            status,
+            cancelledAt: null,
+            failureCode: null,
+            failureReason: null,
+            version: { increment: 1 },
+          },
+        });
+        if (restored.count !== 1) {
+          throw new ConflictException('Production job was changed');
+        }
+        await transaction.adminAuditEvent.create({
+          data: {
+            actorUserId: admin.id,
+            action: 'RESTORE_PRODUCTION_JOB',
+            entityType: 'ProductionJob',
+            entityId: job.id,
+            metadata: { orderId: job.orderId, status },
+          },
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
   }
 
   /**

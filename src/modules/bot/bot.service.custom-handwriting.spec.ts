@@ -1,5 +1,5 @@
 import { Readable } from 'node:stream';
-import { ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { jest } from '@jest/globals';
 import {
   HandwritingPreparationStatus,
@@ -7,6 +7,7 @@ import {
 } from '../../generated/prisma/enums.js';
 import { BOT_CALLBACKS } from './bot.constants.js';
 import { BotService, type BotResponse } from './bot.service.js';
+import { TelegramFileUnavailableError } from './telegram-file.client.js';
 
 const CLIENT_TG = 700_000_001;
 let sequence = 80_000;
@@ -122,6 +123,7 @@ function harness(
         paidAt: options.paidAt ?? null,
       },
     })),
+    deleteOwn: asyncFn((): void => undefined),
     acceptSamples: asyncFn(() => ({
       pageCount: 13,
       templateVersion: 'HW-SFF-3.1',
@@ -146,6 +148,7 @@ function harness(
   )(...positional);
   return {
     customHandwriting,
+    telegramFiles,
     session: () => session,
     run: async (update: unknown) =>
       (await service.process(update)) as BotResponse,
@@ -276,6 +279,56 @@ describe('custom handwriting wizard', () => {
 
     expect(h.customHandwriting.acceptSamples).toHaveBeenCalled();
     expect(response.text).toContain('Проверяем шаблон');
+  });
+
+  it('asks to send the same file again when Telegram is unreachable', async () => {
+    const h = harness();
+    await h.run(callback(BOT_CALLBACKS.HANDWRITING_CREATE));
+    await h.run(text('Мой почерк'));
+    h.telegramFiles.download.mockRejectedValueOnce(
+      new TelegramFileUnavailableError(new TypeError('fetch failed')),
+    );
+
+    const failed = await h.run(pdfDocument());
+
+    expect(failed.text).toContain('Не удалось скачать файл из Telegram');
+    expect(h.customHandwriting.acceptSamples).not.toHaveBeenCalled();
+    // the wizard is still waiting: the second attempt is accepted as is
+    const accepted = await h.run(pdfDocument());
+    expect(accepted.text).toContain('Проверяем шаблон');
+  });
+
+  it('deletes a font only after a confirmation', async () => {
+    const h = harness();
+
+    const card = await h.run(callback('handwriting:view:profile-a'));
+    expect(JSON.stringify(card.keyboard)).toContain(
+      'handwriting:delete:profile-a',
+    );
+    const question = await h.run(callback('handwriting:delete:profile-a'));
+    expect(h.customHandwriting.deleteOwn).not.toHaveBeenCalled();
+    expect(question.text).toContain('Вернуть их нельзя');
+    expect(question.text).not.toContain('оплачена');
+
+    const done = await h.run(callback('handwriting:delete:confirm:profile-a'));
+    expect(h.customHandwriting.deleteOwn).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'user-id' }),
+      'profile-a',
+    );
+    expect(done.text).toContain('Шрифт удалён');
+  });
+
+  it('explains why a font used by an order cannot be deleted', async () => {
+    const h = harness();
+    h.customHandwriting.deleteOwn.mockRejectedValueOnce(
+      new ConflictException('HANDWRITING_DELETE_IN_ORDER'),
+    );
+
+    const response = await h.run(
+      callback('handwriting:delete:confirm:profile-a'),
+    );
+
+    expect(response.text).toContain('ещё не завершён');
   });
 
   it('shows the awaiting-payment screen with the setup price', async () => {

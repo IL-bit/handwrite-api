@@ -416,7 +416,7 @@ export class CatalogAdminService {
         );
       }
       const updated = await transaction.handwritingProfile.updateMany({
-        where: { id: profileId },
+        where: { id: profileId, deletedAt: null },
         data: { status },
       });
       if (updated.count !== 1) {

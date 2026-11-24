@@ -156,7 +156,11 @@ export class CustomHandwritingService
   listOwn(user: User) {
     this.assertUsableUser(user);
     return this.prisma.handwritingProfile.findMany({
-      where: { ownerId: user.id, type: HandwritingProfileType.CUSTOM },
+      where: {
+        ownerId: user.id,
+        type: HandwritingProfileType.CUSTOM,
+        deletedAt: null,
+      },
       include: {
         preparation: true,
         assets: { where: { status: HandwritingAssetStatus.ACTIVE }, take: 1 },
@@ -172,6 +176,7 @@ export class CustomHandwritingService
         id: profileId,
         ownerId: user.id,
         type: HandwritingProfileType.CUSTOM,
+        deletedAt: null,
       },
       include: {
         preparation: true,
@@ -443,7 +448,11 @@ export class CustomHandwritingService
   async getForAdmin(admin: User, profileId: string) {
     this.assertAdmin(admin);
     const profile = await this.prisma.handwritingProfile.findFirst({
-      where: { id: profileId, type: HandwritingProfileType.CUSTOM },
+      where: {
+        id: profileId,
+        type: HandwritingProfileType.CUSTOM,
+        deletedAt: null,
+      },
       include: {
         preparation: {
           include: { sourceFiles: { orderBy: { version: 'desc' } } },

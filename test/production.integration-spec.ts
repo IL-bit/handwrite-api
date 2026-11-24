@@ -11,6 +11,7 @@ import {
   PlotterProfileStatus,
 } from '../src/generated/prisma/enums.js';
 import { ProductionApplicationService } from '../src/modules/production/production-application.service.js';
+import { ProductionQueueService } from '../src/modules/production/production-queue.service.js';
 import { createTestPlotterProfile } from './fixtures/plotter-profile.js';
 import { plotterProfileChecksum } from '../src/modules/production/plotter-profile.validation.js';
 
@@ -84,6 +85,58 @@ describe('production (integration)', () => {
     await expect(
       prisma.order.findUniqueOrThrow({ where: { id: orderId } }),
     ).resolves.toMatchObject({ status: OrderStatus.QUEUED });
+  });
+
+  it('clears a job in work by force and returns it to the queue', async () => {
+    const admin = await prisma.user.create({
+      data: { telegramId: BigInt(7_300_000_000 + suffix), role: 'ADMIN' },
+    });
+    const job = await prisma.productionJob.findFirstOrThrow({
+      where: { orderId },
+    });
+    const run = await prisma.productionRun.create({
+      data: {
+        productionJobId: job.id,
+        attemptNumber: 1,
+        status: 'RUNNING',
+        checklistSnapshot: {},
+        plotterProfileChecksum: 'a'.repeat(64),
+        startedByUserId: admin.id,
+      },
+    });
+    await prisma.productionJob.update({
+      where: { id: job.id },
+      data: { status: 'PRINTING' },
+    });
+
+    // The confirmation was shown before the job existed: it is not cleared.
+    await production.forceClear(admin, new Date(job.createdAt.getTime() - 1));
+    await expect(
+      prisma.productionJob.findUniqueOrThrow({ where: { id: job.id } }),
+    ).resolves.toMatchObject({ status: 'PRINTING' });
+
+    await production.forceClear(admin, new Date());
+    await expect(
+      prisma.productionJob.findUniqueOrThrow({ where: { id: job.id } }),
+    ).resolves.toMatchObject({ status: 'CANCELLED' });
+    await expect(
+      prisma.productionRun.findUniqueOrThrow({ where: { id: run.id } }),
+    ).resolves.toMatchObject({ status: 'ABORTED' });
+    await expect(
+      prisma.order.findUniqueOrThrow({ where: { id: orderId } }),
+    ).resolves.toMatchObject({ status: OrderStatus.QUEUED });
+
+    const queue = new ProductionQueueService(prisma);
+    expect((await queue.listCleared()).map(({ id }) => id)).toContain(job.id);
+
+    await production.restoreCleared(admin, job.id);
+    await expect(
+      prisma.productionJob.findUniqueOrThrow({ where: { id: job.id } }),
+    ).resolves.toMatchObject({ status: 'QUEUED', cancelledAt: null });
+
+    await prisma.productionRun.deleteMany({
+      where: { productionJobId: job.id },
+    });
   });
 
   it('keeps verified plotter profile configuration immutable in PostgreSQL', async () => {

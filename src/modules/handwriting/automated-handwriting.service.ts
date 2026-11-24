@@ -26,9 +26,14 @@ import {
   OrderActorKind,
   OrderStatus,
   ProductionHoldReason,
+  WritingStyle,
 } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { EnvironmentVariables } from '../../config/app.config.js';
+import {
+  invalidateOrderCapacity,
+  invalidateOrderPricing,
+} from '../orders/order-invalidation.js';
 import { STORAGE_PORT, type StoragePort } from '../storage/storage.port.js';
 import { sha256, stableJson } from '../compiler/compiler-configuration.js';
 import { parseHandwritingAsset } from '../compiler/handwriting/handwriting-engine.js';
@@ -47,6 +52,7 @@ import {
 } from './handwriting-processing.engine.js';
 import {
   assertHandwritingPreparationTransition,
+  canTransitionHandwritingPreparation,
   HANDWRITING_UPLOAD_STATUSES,
 } from './handwriting-preparation-state.js';
 
@@ -80,6 +86,21 @@ const CORRECTABLE_WORKER_ERRORS = new Set([
   'TEMPLATE_PAGE_ORDER',
   'MARKERS_NOT_FOUND',
 ]);
+
+/** Why the client's handwriting cannot be deleted right now. */
+export const HANDWRITING_DELETE_IN_ORDER = 'HANDWRITING_DELETE_IN_ORDER';
+export const HANDWRITING_DELETE_PROCESSING = 'HANDWRITING_DELETE_PROCESSING';
+/** Orders that no longer need their handwriting. */
+const CLOSED_ORDER_STATUSES: readonly OrderStatus[] = [
+  OrderStatus.COMPLETED,
+  OrderStatus.EXPIRED,
+  OrderStatus.CANCELLED,
+];
+/** Orders in which the client may still choose another handwriting. */
+const DRAFT_ORDER_STATUSES: readonly OrderStatus[] = [
+  OrderStatus.CREATED,
+  OrderStatus.CONFIGURING,
+];
 
 type TransactionClient = Prisma.TransactionClient;
 
@@ -162,6 +183,129 @@ export class AutomatedHandwritingService
 
   disable(user: User, profileId: string) {
     return this.legacy.disable(user, profileId);
+  }
+
+  /**
+   * The client deletes their own handwriting. The row stays for finished
+   * orders and their compilations, but it is hidden everywhere and the
+   * uploaded samples are erased from storage. Unpaid drafts that chose this
+   * handwriting lose the choice; an order being paid or produced forbids it.
+   */
+  async deleteOwn(user: User, profileId: string): Promise<void> {
+    const profile = await this.getOwn(user, profileId);
+    const keys = await this.prisma.$transaction(
+      async (transaction) => {
+        const preparation = await transaction.handwritingPreparation.findUnique(
+          {
+            where: { profileId: profile.id },
+            include: { sourceFiles: { where: { deletedAt: null } } },
+          },
+        );
+        // The worker would write its result into a deleted profile.
+        if (preparation?.status === HandwritingPreparationStatus.PROCESSING) {
+          throw new ConflictException(HANDWRITING_DELETE_PROCESSING);
+        }
+        const orders = await transaction.order.findMany({
+          where: {
+            handwritingProfileId: profile.id,
+            status: { notIn: [...CLOSED_ORDER_STATUSES] },
+          },
+          select: {
+            id: true,
+            status: true,
+            version: true,
+            invoices: { where: { status: 'ISSUED' }, select: { id: true } },
+          },
+        });
+        if (
+          orders.some(
+            (order) =>
+              !DRAFT_ORDER_STATUSES.includes(order.status) ||
+              order.invoices.length > 0,
+          )
+        ) {
+          throw new ConflictException(HANDWRITING_DELETE_IN_ORDER);
+        }
+        const deletedAt = new Date();
+        for (const order of orders) {
+          const detached = await transaction.order.updateMany({
+            where: { id: order.id, version: order.version },
+            data: {
+              handwritingProfileId: null,
+              writingStyle: WritingStyle.PRINT,
+              productionHoldReason: null,
+              productionHoldAt: null,
+              status: OrderStatus.CONFIGURING,
+              version: { increment: 1 },
+            },
+          });
+          if (detached.count !== 1) {
+            throw new ConflictException('Order was changed');
+          }
+          await invalidateOrderPricing(transaction, order.id);
+          await invalidateOrderCapacity(transaction, order.id);
+        }
+        const deleted = await transaction.handwritingProfile.updateMany({
+          where: { id: profile.id, ownerId: user.id, deletedAt: null },
+          data: {
+            status: HandwritingProfileStatus.INACTIVE,
+            previewStorageKey: null,
+            deletedAt,
+          },
+        });
+        if (deleted.count !== 1) {
+          throw new ConflictException('Handwriting was changed');
+        }
+        if (preparation !== null) {
+          const closed = await transaction.handwritingPreparation.updateMany({
+            where: { id: preparation.id, status: preparation.status },
+            data: {
+              ...(canTransitionHandwritingPreparation(
+                preparation.status,
+                HandwritingPreparationStatus.CANCELLED,
+              )
+                ? { status: HandwritingPreparationStatus.CANCELLED }
+                : {}),
+              storageKey: null,
+              lockedAt: null,
+            },
+          });
+          if (closed.count !== 1) {
+            throw new ConflictException(HANDWRITING_DELETE_PROCESSING);
+          }
+          await transaction.handwritingSourceFile.updateMany({
+            where: { preparationId: preparation.id, deletedAt: null },
+            data: { deletedAt },
+          });
+        }
+        await transaction.adminAuditEvent.create({
+          data: {
+            actorUserId: user.id,
+            action: 'HANDWRITING_DELETED',
+            entityType: 'HandwritingProfile',
+            entityId: profile.id,
+            metadata: {
+              detachedOrderIds: orders.map(({ id }) => id),
+              previousStatus: profile.status,
+              preparationStatus: preparation?.status ?? null,
+              paid: preparation?.paidAt != null,
+            },
+          },
+        });
+        return [
+          profile.previewStorageKey,
+          preparation?.storageKey ?? null,
+          ...(preparation?.sourceFiles ?? []).map(
+            ({ storageKey }) => storageKey,
+          ),
+        ];
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+    const unique = new Set(keys.filter((key): key is string => key !== null));
+    await Promise.allSettled(
+      [...unique].map((key) => this.storage.delete(key)),
+    );
   }
 
   getForAdmin(admin: User, profileId: string) {

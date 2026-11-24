@@ -302,6 +302,7 @@ export class CatalogQueryService {
 
   listAdminHandwritingProfiles(page = 0) {
     return this.prisma.handwritingProfile.findMany({
+      where: { deletedAt: null },
       orderBy: [{ status: 'asc' }, { type: 'asc' }, { name: 'asc' }],
       skip: Math.max(0, page) * 8,
       take: 9,
