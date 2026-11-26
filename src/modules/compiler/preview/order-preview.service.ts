@@ -62,6 +62,8 @@ export interface OrderPagePreview {
   /** The order has no handwriting yet: a catalog one was used. */
   defaultHandwriting: boolean;
   pageCount: number;
+  /** Word shapes / charts the pen leaves out (lines, frames, arrows). */
+  skippedObjects: number;
 }
 
 /**
@@ -242,6 +244,14 @@ export class OrderPreviewService {
         handwritingName: font.name,
         defaultHandwriting: order.handwritingProfileId === null,
         pageCount: layout.pages.length,
+        skippedObjects: normalized.warnings.reduce(
+          (sum, warning) =>
+            warning.code === 'UNDRAWABLE_OBJECTS_SKIPPED' &&
+            typeof warning.parameters?.count === 'number'
+              ? sum + warning.parameters.count
+              : sum,
+          0,
+        ),
       };
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(

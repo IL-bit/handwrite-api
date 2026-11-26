@@ -151,6 +151,68 @@ function findAll(
   return result;
 }
 
+/** A `w:drawing` the pen can draw: exactly one embedded bitmap with a size. */
+function isDrawablePicture(drawing: unknown): boolean {
+  return (
+    findAll(drawing, 'a:blip').length === 1 &&
+    findAll(drawing, 'wp:extent').length === 1
+  );
+}
+
+/**
+ * Drops what the pen cannot draw before anything else looks at the tree:
+ * - `mc:Fallback`: Word's legacy (VML `w:pict`) copy of the same object as
+ *   its `mc:Choice` — only the modern copy is kept;
+ * - Word shapes, charts, SmartArt and legacy VML (`w:pict`): lines, frames
+ *   and arrows have no picture to vectorize. They used to fail the whole
+ *   document (UNSUPPORTED_IMAGE) — now they are left out with a warning;
+ * - `mc:AlternateContent` whose modern copy is a real picture is unwrapped
+ *   so the picture is drawn like a plain `w:drawing`.
+ * Mutates `value` (a freshly parsed tree).
+ */
+function stripUndrawableObjects(
+  value: unknown,
+  skipped: { count: number },
+): void {
+  if (Array.isArray(value)) {
+    for (let index = value.length - 1; index >= 0; index -= 1) {
+      const node = record(value[index]);
+      if (node === null) continue;
+      if ('mc:Fallback' in node) {
+        value.splice(index, 1);
+        continue;
+      }
+      if ('w:pict' in node) {
+        skipped.count += 1;
+        value.splice(index, 1);
+        continue;
+      }
+      if ('w:drawing' in node && !isDrawablePicture(node)) {
+        skipped.count += 1;
+        value.splice(index, 1);
+        continue;
+      }
+      if ('mc:AlternateContent' in node) {
+        const drawings = findAll(node, 'w:drawing').filter(isDrawablePicture);
+        if (drawings.length === 1) {
+          value.splice(index, 1, drawings[0]);
+        } else {
+          skipped.count += 1;
+          value.splice(index, 1);
+        }
+        continue;
+      }
+      stripUndrawableObjects(node, skipped);
+    }
+    return;
+  }
+  const node = record(value);
+  if (node === null) return;
+  for (const child of Object.values(node)) {
+    stripUndrawableObjects(child, skipped);
+  }
+}
+
 function twipsToMm(value: unknown): number {
   const twips = Number(value);
   if (!Number.isFinite(twips) || twips < 0) {
@@ -451,6 +513,8 @@ export class DocumentNormalizer {
     if (xml === undefined)
       throw new CompilationError('DOCX_REQUIRED_PART_MISSING');
     const parsed = this.parser.parse(xml.toString('utf8')) as unknown;
+    const skippedObjects = { count: 0 };
+    stripUndrawableObjects(parsed, skippedObjects);
     for (const [element, code] of [
       ['w:tbl', 'UNSUPPORTED_TABLE'],
       ['w:pict', 'UNSUPPORTED_IMAGE'],
@@ -493,6 +557,13 @@ export class DocumentNormalizer {
     );
     const blocks: NormalizedBlock[] = [];
     const warnings: CompilationWarning[] = [];
+    if (skippedObjects.count > 0) {
+      warnings.push({
+        code: 'UNDRAWABLE_OBJECTS_SKIPPED',
+        severity: 'WARNING',
+        parameters: { count: skippedObjects.count },
+      });
+    }
     let paragraphNumber = 0;
     const relationships = this.relationships(docx);
     const picture: PictureReader = (drawing, sourceReference, indentMm) =>
