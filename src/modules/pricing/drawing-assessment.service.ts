@@ -29,56 +29,53 @@ export class DrawingAssessmentService {
    * administrator review is requested.
    */
   async ensureCandidates(orderId: string, analysisId: string): Promise<number> {
-    return this.prisma.$transaction(async (transaction) => {
-      const analysis = await transaction.documentAnalysis.findFirst({
-        where: {
-          id: analysisId,
+    // One statement per kind of write: a document with dozens of pictures
+    // used to run one upsert per picture inside an interactive transaction
+    // and overrun its 5 s timeout (P2028), which broke the order flow.
+    const analysis = await this.prisma.documentAnalysis.findFirst({
+      where: {
+        id: analysisId,
+        orderId,
+        status: DocumentAnalysisStatus.COMPLETED,
+        orderFile: { isCurrent: true },
+      },
+      select: { contentSummary: true },
+    });
+    if (analysis === null) {
+      throw new ConflictException('Drawing analysis is not current');
+    }
+    const summary = analysis.contentSummary;
+    const count =
+      typeof summary === 'object' &&
+      summary !== null &&
+      !Array.isArray(summary) &&
+      Number.isSafeInteger((summary as Record<string, unknown>).embeddedImages)
+        ? Number((summary as Record<string, unknown>).embeddedImages)
+        : 0;
+    if (count > 0) {
+      await this.prisma.orderDrawingAssessment.createMany({
+        data: Array.from({ length: count }, (_, index) => ({
           orderId,
-          status: DocumentAnalysisStatus.COMPLETED,
-          orderFile: { isCurrent: true },
-        },
-      });
-      if (analysis === null) {
-        throw new ConflictException('Drawing analysis is not current');
-      }
-      const summary = analysis.contentSummary;
-      const count =
-        typeof summary === 'object' &&
-        summary !== null &&
-        !Array.isArray(summary) &&
-        Number.isSafeInteger(
-          (summary as Record<string, unknown>).embeddedImages,
-        )
-          ? Number((summary as Record<string, unknown>).embeddedImages)
-          : 0;
-      for (let index = 0; index < count; index += 1) {
-        await transaction.orderDrawingAssessment.upsert({
-          where: {
-            analysisId_stableKey: { analysisId, stableKey: `image:${index}` },
-          },
-          create: {
-            orderId,
-            analysisId,
-            stableKey: `image:${index}`,
-            drawingType: DrawingType.SKETCH,
-            complexity: DrawingComplexity.SIMPLE,
-            source: DrawingAssessmentSource.AUTOMATIC,
-            status: DrawingAssessmentStatus.CONFIRMED,
-            reason: AUTOMATIC_REASON,
-          },
-          update: {},
-        });
-      }
-      // pictures of orders that were waiting for the old manual review
-      await transaction.orderDrawingAssessment.updateMany({
-        where: { analysisId, status: DrawingAssessmentStatus.PROPOSED },
-        data: {
+          analysisId,
+          stableKey: `image:${index}`,
+          drawingType: DrawingType.SKETCH,
+          complexity: DrawingComplexity.SIMPLE,
+          source: DrawingAssessmentSource.AUTOMATIC,
           status: DrawingAssessmentStatus.CONFIRMED,
           reason: AUTOMATIC_REASON,
-        },
+        })),
+        skipDuplicates: true,
       });
-      return count;
+    }
+    // pictures of orders that were waiting for the old manual review
+    await this.prisma.orderDrawingAssessment.updateMany({
+      where: { analysisId, status: DrawingAssessmentStatus.PROPOSED },
+      data: {
+        status: DrawingAssessmentStatus.CONFIRMED,
+        reason: AUTOMATIC_REASON,
+      },
     });
+    return count;
   }
 
   listPending() {

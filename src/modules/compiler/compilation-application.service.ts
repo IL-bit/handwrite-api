@@ -62,8 +62,8 @@ function isUniqueConstraintError(error: unknown): boolean {
  * profiles that have a verified placement for the order media. The layout
  * takes max(document margin, this) so text never lands under the clamps.
  */
-async function plotterMarginsFor(
-  transaction: Prisma.TransactionClient,
+export async function plotterMarginsFor(
+  transaction: Pick<Prisma.TransactionClient, 'plotterProfile'>,
   mediaCode: string | null,
   mediaFormat: MediaFormat,
 ): Promise<PageMarginsMm | null> {

@@ -409,6 +409,9 @@ export class TelegramTransport
                 response.photo.body,
                 response.photo.filename,
               ),
+          response.photo.caption === undefined
+            ? undefined
+            : { caption: response.photo.caption },
         );
       }
       // A typed answer to a step (a date, a hash, a DOCX, a payment
@@ -590,6 +593,14 @@ export class TelegramTransport
               ],
               [{ text: '🏠 Главное меню', callback_data: 'event:home' }],
             ];
+      if (completed && notification.attempts === 0) {
+        // The client sees the result before choosing and paying: page 1
+        // written by the compiler. Best-effort — never blocks the message.
+        await this.sendAnalysisPreview(
+          notification.user.telegramId.toString(),
+          orderId,
+        );
+      }
       await this.bot.telegram.sendMessage(
         notification.user.telegramId.toString(),
         text,
@@ -615,6 +626,37 @@ export class TelegramTransport
           availableAt: new Date(Date.now() + 30_000),
         },
       });
+    }
+  }
+
+  private async sendAnalysisPreview(
+    chatId: string,
+    orderId: string,
+  ): Promise<void> {
+    if (
+      this.bot === undefined ||
+      typeof this.botService.orderPreviewPhoto !== 'function'
+    ) {
+      return;
+    }
+    try {
+      const photo = await Promise.race([
+        this.botService.orderPreviewPhoto(orderId),
+        new Promise<null>((resolve) => {
+          setTimeout(() => resolve(null), 45_000).unref();
+        }),
+      ]);
+      if (photo === null) return;
+      await this.bot.telegram.sendPhoto(
+        chatId,
+        Input.fromBuffer(photo.body, photo.filename),
+        { caption: photo.caption },
+      );
+    } catch {
+      this.logger.warn(
+        { orderId, errorCode: 'ANALYSIS_PREVIEW_SEND_FAILED' },
+        'Analysis preview delivery failed',
+      );
     }
   }
 
