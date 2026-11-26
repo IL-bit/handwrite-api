@@ -213,6 +213,172 @@ function stripUndrawableObjects(
   }
 }
 
+/** Tag of an ordered node (`preserveOrder` form): its one non-`:@` key. */
+function tagOf(node: OrderedNode): string | null {
+  for (const key of Object.keys(node)) if (key !== ':@') return key;
+  return null;
+}
+
+function textRun(text: string): OrderedNode {
+  return { 'w:r': [{ 'w:t': [{ '#text': text }] }] };
+}
+
+const TAB_RUN: OrderedNode = { 'w:r': [{ 'w:tab': [] }] };
+
+const TO_SUPERSCRIPT = new Map(
+  [...'0123456789+−-=()ni'].map((character, index) => [
+    character,
+    [...'⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿⁱ'][index]!,
+  ]),
+);
+const TO_SUBSCRIPT = new Map(
+  [...'0123456789+−-=()'].map((character, index) => [
+    character,
+    [...'₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎'][index]!,
+  ]),
+);
+
+/** x² / a₁ when every character has a Unicode script form, else x^(…). */
+function scripted(
+  text: string,
+  table: Map<string, string>,
+  marker: string,
+): string {
+  const characters = [...text.trim()];
+  if (characters.length === 0) return '';
+  if (characters.every((character) => table.has(character))) {
+    return characters.map((character) => table.get(character)!).join('');
+  }
+  return characters.length === 1
+    ? `${marker}${characters[0]}`
+    : `${marker}(${characters.join('')})`;
+}
+
+function mathValue(nodes: unknown, property: string): string | null {
+  const found = findAll(nodes, property)[0];
+  const value = found === undefined ? undefined : attributes(found)['m:val'];
+  return typeof value === 'string' ? value : null;
+}
+
+/** Office Math as one line of text a pen can write: a/b, x², √(x), ∑… */
+function linearMath(value: unknown): string {
+  if (Array.isArray(value)) return value.map(linearMath).join('');
+  const node = record(value);
+  if (node === null) return '';
+  const tag = tagOf(node);
+  if (tag === null) return '';
+  const inner = node[tag];
+  const part = (name: string) =>
+    linearMath(
+      (Array.isArray(inner) ? inner : [])
+        .map(record)
+        .filter(
+          (child): child is OrderedNode => child !== null && name in child,
+        )
+        .map((child) => child[name]),
+    );
+  const grouped = (text: string) =>
+    [...text].length > 1 && /[+\-−*/=<>±·×÷ ]/u.test(text) ? `(${text})` : text;
+  if (tag === '#text') return '';
+  if (tag === 'm:t' || tag === 'w:t') return textOf(children(node, tag));
+  if (tag.endsWith('Pr') || tag === 'w:rPr') return '';
+  switch (tag) {
+    case 'm:f':
+      return `${grouped(part('m:num'))}/${grouped(part('m:den'))}`;
+    case 'm:sSup':
+      return `${part('m:e')}${scripted(part('m:sup'), TO_SUPERSCRIPT, '^')}`;
+    case 'm:sSub':
+      return `${part('m:e')}${scripted(part('m:sub'), TO_SUBSCRIPT, '_')}`;
+    case 'm:sSubSup':
+      return `${part('m:e')}${scripted(part('m:sub'), TO_SUBSCRIPT, '_')}${scripted(part('m:sup'), TO_SUPERSCRIPT, '^')}`;
+    case 'm:rad': {
+      const degree = part('m:deg').trim();
+      return `${degree.length === 0 ? '' : scripted(degree, TO_SUPERSCRIPT, '^')}√(${part('m:e')})`;
+    }
+    case 'm:d': {
+      const begin = mathValue(inner, 'm:begChr') ?? '(';
+      const end = mathValue(inner, 'm:endChr') ?? ')';
+      const separator = mathValue(inner, 'm:sepChr') ?? '|';
+      const elements = (Array.isArray(inner) ? inner : [])
+        .map(record)
+        .filter(
+          (child): child is OrderedNode => child !== null && 'm:e' in child,
+        )
+        .map((child) => linearMath(child['m:e']));
+      return `${begin}${elements.join(separator)}${end}`;
+    }
+    case 'm:nary': {
+      const operator = mathValue(inner, 'm:chr') ?? '∫';
+      return `${operator}${scripted(part('m:sub'), TO_SUBSCRIPT, '_')}${scripted(part('m:sup'), TO_SUPERSCRIPT, '^')} ${part('m:e')}`;
+    }
+    case 'm:func':
+      return `${part('m:fName')} ${part('m:e')}`;
+    default:
+      return linearMath(inner);
+  }
+}
+
+/**
+ * Turns what the pen writes but the layout does not model into plain
+ * paragraphs, instead of refusing the whole document:
+ * - a table: one paragraph per row, cells separated by a tab, the
+ *   paragraphs of a cell joined with a space (no cell borders are drawn);
+ * - an equation (m:oMath / m:oMathPara): one line of text (a/b, x², √(x)).
+ * Mutates `value` (a freshly parsed tree).
+ */
+function flattenTablesAndEquations(
+  value: unknown,
+  counts: { tables: number; equations: number },
+): void {
+  if (Array.isArray(value)) {
+    for (let index = value.length - 1; index >= 0; index -= 1) {
+      const node = record(value[index]);
+      if (node === null) continue;
+      if ('m:oMathPara' in node || 'm:oMath' in node) {
+        counts.equations += 1;
+        const text = linearMath(node).replace(/\s+/gu, ' ').trim();
+        value.splice(index, 1, ...(text.length === 0 ? [] : [textRun(text)]));
+        continue;
+      }
+      // nested tables and equations inside the cells first
+      flattenTablesAndEquations(node, counts);
+      if ('w:tbl' in node) {
+        counts.tables += 1;
+        const rows = children(node, 'w:tbl')
+          .filter((child) => 'w:tr' in child)
+          .map((row) => {
+            const runs: OrderedNode[] = [];
+            const cells = children(row, 'w:tr').filter(
+              (child) => 'w:tc' in child,
+            );
+            cells.forEach((cell, cellIndex) => {
+              if (cellIndex > 0) runs.push(TAB_RUN);
+              const paragraphs = children(cell, 'w:tc').filter(
+                (child) => 'w:p' in child,
+              );
+              paragraphs.forEach((paragraph, paragraphIndex) => {
+                if (paragraphIndex > 0) runs.push(textRun(' '));
+                runs.push(
+                  ...children(paragraph, 'w:p').filter(
+                    (child) => !('w:pPr' in child),
+                  ),
+                );
+              });
+            });
+            return { 'w:p': runs };
+          });
+        value.splice(index, 1, ...rows);
+      }
+    }
+    return;
+  }
+  const node = record(value);
+  if (node === null) return;
+  for (const child of Object.values(node)) {
+    flattenTablesAndEquations(child, counts);
+  }
+}
+
 function twipsToMm(value: unknown): number {
   const twips = Number(value);
   if (!Number.isFinite(twips) || twips < 0) {
@@ -515,6 +681,8 @@ export class DocumentNormalizer {
     const parsed = this.parser.parse(xml.toString('utf8')) as unknown;
     const skippedObjects = { count: 0 };
     stripUndrawableObjects(parsed, skippedObjects);
+    const simplified = { tables: 0, equations: 0 };
+    flattenTablesAndEquations(parsed, simplified);
     for (const [element, code] of [
       ['w:tbl', 'UNSUPPORTED_TABLE'],
       ['w:pict', 'UNSUPPORTED_IMAGE'],
@@ -557,6 +725,20 @@ export class DocumentNormalizer {
     );
     const blocks: NormalizedBlock[] = [];
     const warnings: CompilationWarning[] = [];
+    if (simplified.tables > 0) {
+      warnings.push({
+        code: 'TABLES_WRITTEN_AS_TEXT',
+        severity: 'WARNING',
+        parameters: { count: simplified.tables },
+      });
+    }
+    if (simplified.equations > 0) {
+      warnings.push({
+        code: 'EQUATIONS_WRITTEN_AS_TEXT',
+        severity: 'WARNING',
+        parameters: { count: simplified.equations },
+      });
+    }
     if (skippedObjects.count > 0) {
       warnings.push({
         code: 'UNDRAWABLE_OBJECTS_SKIPPED',
