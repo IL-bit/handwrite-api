@@ -15,9 +15,14 @@ import type {
   ContentCategory,
   NormalizedBlock,
   NormalizedDocument,
+  NormalizedParagraph,
+  NormalizedTable,
+  NormalizedTableCell,
+  NormalizedTableRow,
   NormalizedTextRun,
   PageMarginsMm,
   ParagraphIndentMm,
+  ParagraphSpacing,
   PageSizeMm,
 } from '../compilation.types.js';
 
@@ -319,16 +324,17 @@ function linearMath(value: unknown): string {
 }
 
 /**
- * Turns what the pen writes but the layout does not model into plain
- * paragraphs, instead of refusing the whole document:
- * - a table: one paragraph per row, cells separated by a tab, the
- *   paragraphs of a cell joined with a space (no cell borders are drawn);
+ * Turns what the layout does not model into plain paragraphs, instead of
+ * refusing the whole document:
+ * - a table nested in a table cell (a top-level table is drawn as a real
+ *   table): one paragraph per row, cells separated by a tab;
  * - an equation (m:oMath / m:oMathPara): one line of text (a/b, x², √(x)).
  * Mutates `value` (a freshly parsed tree).
  */
 function flattenTablesAndEquations(
   value: unknown,
   counts: { tables: number; equations: number },
+  insideTable = false,
 ): void {
   if (Array.isArray(value)) {
     for (let index = value.length - 1; index >= 0; index -= 1) {
@@ -341,8 +347,8 @@ function flattenTablesAndEquations(
         continue;
       }
       // nested tables and equations inside the cells first
-      flattenTablesAndEquations(node, counts);
-      if ('w:tbl' in node) {
+      flattenTablesAndEquations(node, counts, insideTable || 'w:tbl' in node);
+      if ('w:tbl' in node && insideTable) {
         counts.tables += 1;
         const rows = children(node, 'w:tbl')
           .filter((child) => 'w:tr' in child)
@@ -375,7 +381,7 @@ function flattenTablesAndEquations(
   const node = record(value);
   if (node === null) return;
   for (const child of Object.values(node)) {
-    flattenTablesAndEquations(child, counts);
+    flattenTablesAndEquations(child, counts, insideTable);
   }
 }
 
@@ -435,9 +441,71 @@ function fontSizeFrom(runPropertyNodes: OrderedNode[]): number | null {
   return Number.isFinite(halfPoints) && halfPoints > 0 ? halfPoints / 2 : null;
 }
 
+/** Partial `w:spacing` (+ `w:contextualSpacing`): only what is declared. */
+interface PartialSpacing {
+  beforeMm?: number;
+  afterMm?: number;
+  beforeLines?: number;
+  afterLines?: number;
+  line?: ParagraphSpacing['line'];
+  contextual?: boolean;
+}
+
+/** Word's space of `w:beforeAutospacing` / `w:afterAutospacing` (14 pt). */
+const AUTO_SPACING_MM = 14 * (25.4 / 72);
+
+function isOn(value: unknown): boolean {
+  return value !== '0' && value !== 'false' && value !== 'off';
+}
+
+function spacingFrom(propertyNodes: OrderedNode[]): PartialSpacing {
+  const result: PartialSpacing = {};
+  const contextual = firstChild(propertyNodes, 'w:contextualSpacing');
+  if (contextual !== null) {
+    result.contextual = isOn(attributes(contextual)['w:val']);
+  }
+  const spacing = firstChild(propertyNodes, 'w:spacing');
+  if (spacing === null) return result;
+  const values = attributes(spacing);
+  const before = signedTwipsToMm(values['w:before']);
+  if (before !== null) result.beforeMm = Math.max(0, before);
+  const after = signedTwipsToMm(values['w:after']);
+  if (after !== null) result.afterMm = Math.max(0, after);
+  if (
+    values['w:beforeAutospacing'] !== undefined &&
+    isOn(values['w:beforeAutospacing'])
+  ) {
+    result.beforeMm = AUTO_SPACING_MM;
+  }
+  if (
+    values['w:afterAutospacing'] !== undefined &&
+    isOn(values['w:afterAutospacing'])
+  ) {
+    result.afterMm = AUTO_SPACING_MM;
+  }
+  const beforeLines = Number(values['w:beforeLines']);
+  if (values['w:beforeLines'] !== undefined && Number.isFinite(beforeLines)) {
+    result.beforeLines = Math.max(0, beforeLines / 100);
+  }
+  const afterLines = Number(values['w:afterLines']);
+  if (values['w:afterLines'] !== undefined && Number.isFinite(afterLines)) {
+    result.afterLines = Math.max(0, afterLines / 100);
+  }
+  const line = Number(values['w:line']);
+  if (values['w:line'] !== undefined && Number.isFinite(line) && line > 0) {
+    const rule = values['w:lineRule'];
+    result.line =
+      rule === 'exact' || rule === 'atLeast'
+        ? { rule, mm: line / 56.6929133858 }
+        : { rule: 'auto', multiple: line / 240 };
+  }
+  return result;
+}
+
 interface StyleRecord {
   basedOn: string | null;
   indent: PartialIndent;
+  spacing: PartialSpacing;
   fontSizePt: number | null;
 }
 
@@ -451,6 +519,7 @@ class DocumentStyleSheet {
   private readonly paragraphStyles = new Map<string, StyleRecord>();
   private readonly characterStyles = new Map<string, StyleRecord>();
   private defaultIndent: PartialIndent = {};
+  private defaultSpacing: PartialSpacing = {};
   private defaultFontSizePt: number | null = null;
   private defaultParagraphStyleId: string | null = null;
 
@@ -460,6 +529,7 @@ class DocumentStyleSheet {
     if (paragraphDefaults !== undefined) {
       const pPr = firstChild(childNodes(paragraphDefaults), 'w:pPr');
       this.defaultIndent = indentFrom(childNodes(pPr));
+      this.defaultSpacing = spacingFrom(childNodes(pPr));
     }
     const runDefaults = findAll(parsed, 'w:rPrDefault')[0];
     if (runDefaults !== undefined) {
@@ -476,6 +546,7 @@ class DocumentStyleSheet {
       const record: StyleRecord = {
         basedOn: typeof basedOn === 'string' ? basedOn : null,
         indent: indentFrom(childNodes(firstChild(nodes, 'w:pPr'))),
+        spacing: spacingFrom(childNodes(firstChild(nodes, 'w:pPr'))),
         fontSizePt: fontSizeFrom(childNodes(firstChild(nodes, 'w:rPr'))),
       };
       if (type === 'paragraph') {
@@ -520,6 +591,44 @@ class DocumentStyleSheet {
       ...this.paragraphChain(styleId).map((style) => style.indent),
       direct,
     ].reduce<PartialIndent>((result, layer) => ({ ...result, ...layer }), {});
+  }
+
+  /**
+   * Word spacing of a paragraph; null when neither docDefaults, the style
+   * chain nor the paragraph declares any.
+   */
+  resolveSpacing(
+    styleId: string | null,
+    direct: PartialSpacing,
+  ): ParagraphSpacing | null {
+    const layers = [
+      this.defaultSpacing,
+      ...this.paragraphChain(styleId).map((style) => style.spacing),
+      direct,
+    ];
+    if (layers.every((layer) => Object.keys(layer).length === 0)) return null;
+    const merged = layers.reduce<PartialSpacing>((result, layer) => {
+      const next = { ...result, ...layer };
+      // a later mm value cancels inherited «lines» (and the other way round)
+      if (layer.beforeMm !== undefined && layer.beforeLines === undefined)
+        delete next.beforeLines;
+      if (layer.afterMm !== undefined && layer.afterLines === undefined)
+        delete next.afterLines;
+      return next;
+    }, {});
+    return {
+      beforeMm: merged.beforeMm ?? 0,
+      afterMm: merged.afterMm ?? 0,
+      ...(merged.beforeLines === undefined
+        ? {}
+        : { beforeLines: merged.beforeLines }),
+      ...(merged.afterLines === undefined
+        ? {}
+        : { afterLines: merged.afterLines }),
+      ...(merged.line === undefined ? {} : { line: merged.line }),
+      ...(merged.contextual === true ? { contextual: true } : {}),
+      styleId: styleId ?? this.defaultParagraphStyleId ?? '',
+    };
   }
 
   /**
@@ -684,7 +793,6 @@ export class DocumentNormalizer {
     const simplified = { tables: 0, equations: 0 };
     flattenTablesAndEquations(parsed, simplified);
     for (const [element, code] of [
-      ['w:tbl', 'UNSUPPORTED_TABLE'],
       ['w:pict', 'UNSUPPORTED_IMAGE'],
       ['w:object', 'UNSUPPORTED_EMBEDDED_OBJECT'],
       ['w:altChunk', 'UNSUPPORTED_ALT_CHUNK'],
@@ -751,6 +859,7 @@ export class DocumentNormalizer {
     const picture: PictureReader = (drawing, sourceReference, indentMm) =>
       this.picture(docx, relationships, drawing, sourceReference, indentMm);
 
+    let tableNumber = 0;
     for (const child of bodyChildren) {
       if ('w:p' in child) {
         paragraphNumber += 1;
@@ -761,6 +870,18 @@ export class DocumentNormalizer {
           warnings,
           styleSheet,
           picture,
+        );
+      } else if ('w:tbl' in child) {
+        tableNumber += 1;
+        blocks.push(
+          this.table(
+            child,
+            tableNumber,
+            () => (paragraphNumber += 1),
+            warnings,
+            styleSheet,
+            picture,
+          ),
         );
       } else if (
         !('w:sectPr' in child) &&
@@ -785,6 +906,123 @@ export class DocumentNormalizer {
         },
       ],
       warnings,
+    };
+  }
+
+  /** A top-level Word table: grid, rows, cells of wrapped paragraphs. */
+  private table(
+    table: OrderedNode,
+    tableNumber: number,
+    nextParagraphNumber: () => number,
+    warnings: CompilationWarning[],
+    styleSheet: DocumentStyleSheet,
+    picture: PictureReader,
+  ): NormalizedTable {
+    const sourceReference = `table:${tableNumber}`;
+    const tableChildren = children(table, 'w:tbl');
+    const properties = firstChild(tableChildren, 'w:tblPr');
+    const propertyNodes =
+      properties === null ? [] : children(properties, 'w:tblPr');
+    const grid = firstChild(tableChildren, 'w:tblGrid');
+    const columnsMm = (grid === null ? [] : children(grid, 'w:tblGrid'))
+      .filter((node) => 'w:gridCol' in node)
+      .map((node) => twipsToMm(attributes(node)['w:w'] ?? 0));
+    const indent = firstChild(propertyNodes, 'w:tblInd');
+    const indentType = indent === null ? null : attributes(indent)['w:type'];
+    const indentMm =
+      indent === null || (indentType !== undefined && indentType !== 'dxa')
+        ? 0
+        : Math.max(0, Number(attributes(indent)['w:w']) / 56.6929133858 || 0);
+    const justification = firstChild(propertyNodes, 'w:jc');
+    const jc =
+      justification === null ? null : attributes(justification)['w:val'];
+    const rows: NormalizedTableRow[] = [];
+    let droppedObjects = 0;
+    for (const row of tableChildren.filter((node) => 'w:tr' in node)) {
+      const rowChildren = children(row, 'w:tr');
+      const rowProperties = firstChild(rowChildren, 'w:trPr');
+      const height =
+        rowProperties === null
+          ? null
+          : firstChild(children(rowProperties, 'w:trPr'), 'w:trHeight');
+      const cells: NormalizedTableCell[] = [];
+      for (const cell of rowChildren.filter((node) => 'w:tc' in node)) {
+        const cellChildren = children(cell, 'w:tc');
+        const cellProperties = firstChild(cellChildren, 'w:tcPr');
+        const cellPropertyNodes =
+          cellProperties === null ? [] : children(cellProperties, 'w:tcPr');
+        const span = firstChild(cellPropertyNodes, 'w:gridSpan');
+        const merge = firstChild(cellPropertyNodes, 'w:vMerge');
+        const vAlign = firstChild(cellPropertyNodes, 'w:vAlign');
+        const vAlignValue =
+          vAlign === null ? null : attributes(vAlign)['w:val'];
+        const blocks: NormalizedBlock[] = [];
+        for (const paragraph of cellChildren.filter((node) => 'w:p' in node)) {
+          this.appendParagraph(
+            paragraph,
+            nextParagraphNumber(),
+            blocks,
+            warnings,
+            styleSheet,
+            picture,
+          );
+        }
+        const paragraphs = blocks.filter(
+          (block): block is NormalizedParagraph =>
+            block.kind === 'paragraph' || block.kind === 'heading',
+        );
+        droppedObjects += blocks.length - paragraphs.length;
+        cells.push({
+          span: Math.max(
+            1,
+            Math.trunc(Number(span === null ? 1 : attributes(span)['w:val'])) ||
+              1,
+          ),
+          mergedWithAbove:
+            merge !== null && attributes(merge)['w:val'] !== 'restart',
+          verticalAlign:
+            vAlignValue === 'center'
+              ? 'center'
+              : vAlignValue === 'bottom'
+                ? 'bottom'
+                : 'top',
+          paragraphs,
+        });
+      }
+      rows.push({
+        minHeightMm:
+          height === null ? 0 : twipsToMm(attributes(height)['w:val'] ?? 0),
+        cells,
+      });
+    }
+    if (droppedObjects > 0) {
+      warnings.push({
+        code: 'UNDRAWABLE_OBJECTS_SKIPPED',
+        severity: 'WARNING',
+        sourceReference,
+        parameters: { count: droppedObjects },
+      });
+    }
+    const gridColumns = Math.max(
+      0,
+      ...rows.map((row) => row.cells.reduce((sum, cell) => sum + cell.span, 0)),
+    );
+    return {
+      kind: 'table',
+      sourceReference,
+      // a table without a usable grid: equal columns, sized by the layout
+      columnsMm:
+        columnsMm.length >= gridColumns && columnsMm.every((width) => width > 0)
+          ? columnsMm
+          : Array.from({ length: gridColumns }, () => 0),
+      indentMm,
+      alignment:
+        jc === 'center'
+          ? 'center'
+          : jc === 'right' || jc === 'end'
+            ? 'right'
+            : 'left',
+      rows,
     };
   }
 
@@ -833,6 +1071,10 @@ export class DocumentNormalizer {
       null,
       fontSizeFrom(childNodes(firstChild(propertyNodes, 'w:rPr'))),
     );
+    const spacing = styleSheet.resolveSpacing(
+      paragraphStyleId,
+      spacingFrom(propertyNodes),
+    );
     const alignmentValue = propertyValue(propertyNodes, 'w:jc');
     // Handwriting is never stretched: justified text is written from the left.
     const alignment: ParagraphAlignment | null =
@@ -875,6 +1117,7 @@ export class DocumentNormalizer {
         ...(paragraphMarkSize === null
           ? {}
           : { fontSizePt: paragraphMarkSize }),
+        ...(spacing === null ? {} : { spacing }),
       });
       currentRuns = [];
     };

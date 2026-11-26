@@ -26,7 +26,11 @@ import type {
   HandwritingAsset,
   LayoutGlyph,
   LayoutPage,
+  NormalizedBlock,
   NormalizedDocument,
+  NormalizedParagraph,
+  NormalizedTable,
+  NormalizedTextRun,
   PageLayout,
   PageMarginsMm,
   PageSizeMm,
@@ -119,6 +123,32 @@ export function effectiveMarginsMm(
   };
 }
 
+/** Word's default left / right cell margin. */
+const TABLE_CELL_PADDING_X_MM = 1.9;
+/** Room above and below the text of a cell. */
+const TABLE_CELL_PADDING_Y_MM = 1;
+/** A single line in Word is about 1.15 of the font size (Times, Calibri). */
+const WORD_SINGLE_LINE_EM = 1.15;
+const MM_PER_PT = 25.4 / 72;
+
+interface Point {
+  xMm: number;
+  yMm: number;
+}
+
+/** Text runs of a block, including every cell of a table. */
+function blockRuns(block: NormalizedBlock): NormalizedTextRun[] {
+  if (block.kind === 'paragraph' || block.kind === 'heading') return block.runs;
+  if (block.kind === 'table') {
+    return block.rows.flatMap((row) =>
+      row.cells.flatMap((cell) =>
+        cell.paragraphs.flatMap((paragraph) => paragraph.runs),
+      ),
+    );
+  }
+  return [];
+}
+
 /** Written in place of a character the handwriting has no cell for. */
 const MISSING_GLYPH_REPLACEMENT = '?';
 
@@ -180,6 +210,11 @@ export class PageLayoutEngine {
       maxX: pageSize.width - margins.right,
       maxY: pageSize.height - margins.bottom,
     };
+    /**
+     * Where text flows: the page's text column, or the inside of a table
+     * cell while that cell is being laid out (no page breaks there).
+     */
+    const column = { minX: bounds.minX, maxX: bounds.maxX, maxY: bounds.maxY };
     const createPage = (): LayoutPage => {
       const page: LayoutPage = {
         pageNumber: pages.length + 1,
@@ -205,13 +240,11 @@ export class PageLayoutEngine {
               grid,
               input.writingStyle === 'CURSIVE',
               section.blocks.flatMap((block) =>
-                !('runs' in block)
-                  ? []
-                  : block.runs.flatMap((run) => [
-                      ...withGlyphFallbacks(run.text, (character) =>
-                        glyphs.has(character),
-                      ),
-                    ]),
+                blockRuns(block).flatMap((run) => [
+                  ...withGlyphFallbacks(run.text, (character) =>
+                    glyphs.has(character),
+                  ),
+                ]),
               ),
             );
             return {
@@ -295,8 +328,11 @@ export class PageLayoutEngine {
     // Indents live inside the effective margin and never reach under it.
     const indentX = (offsetMm: number) =>
       Math.max(
-        bounds.minX,
-        Math.min(bounds.minX + offsetMm, bounds.maxX - MIN_LINE_WIDTH_MM),
+        column.minX,
+        Math.min(
+          column.minX + offsetMm,
+          Math.max(column.minX, column.maxX - MIN_LINE_WIDTH_MM),
+        ),
       );
     const pageIsEmpty = () =>
       page.glyphs.length === 0 &&
@@ -317,7 +353,7 @@ export class PageLayoutEngine {
           ? (empty.inkBottomOffsetMm ?? empty.emMm)
           : lineInkBottomMm;
       const heightMm = pending.length === 0 ? empty.lineHeightMm : lineHeightMm;
-      if (lineTopY + inkBottomMm > bounds.maxY + 1e-9 && !pageIsEmpty()) {
+      if (lineTopY + inkBottomMm > column.maxY + 1e-9 && !pageIsEmpty()) {
         newPage();
       }
       // `baselineYMm` of a layout glyph is the bottom of its em box
@@ -325,7 +361,7 @@ export class PageLayoutEngine {
       const shiftMm =
         pending.length === 0
           ? 0
-          : lineShiftShare * Math.max(0, bounds.maxX - lineRightX);
+          : lineShiftShare * Math.max(0, column.maxX - lineRightX);
       for (const { baselineShiftMm = 0, ...glyph } of pending)
         page.glyphs.push({
           ...glyph,
@@ -463,64 +499,105 @@ export class PageLayoutEngine {
       };
     };
 
-    let pictureIndex = 0;
-    for (const [blockIndex, block] of section.blocks.entries()) {
-      if (block.kind === 'explicitPageBreak') {
-        lineStartX = bounds.minX;
-        if (!pageIsEmpty()) newPage();
-        continue;
+    // Space between paragraphs as Word does it: the space after the
+    // previous paragraph (already below it) + the space before the next.
+    let previousParagraph: NormalizedParagraph | null = null;
+    let spaceAfterMm: { page: LayoutPage; mm: number } | null = null;
+    /**
+     * Word spacing of a paragraph in handwriting sizes. A Word line of the
+     * font (≈ 1.15 of its size) becomes the handwriting line of that size,
+     * and every Word distance grows in the same proportion. Notebooks keep
+     * their grid; a document without Word spacing keeps the configured one.
+     */
+    const paragraphSpacing = (
+      block: NormalizedParagraph,
+      metrics: TextMetrics,
+    ): {
+      beforeMm: number;
+      afterMm: number;
+      line: (runMetrics: TextMetrics) => number;
+    } => {
+      const spacing = block.spacing;
+      if (
+        spacing === undefined ||
+        grid !== undefined ||
+        typography === undefined
+      ) {
+        return {
+          beforeMm: 0,
+          afterMm:
+            block.kind === 'heading'
+              ? metrics.headingSpacingMm
+              : metrics.paragraphSpacingMm,
+          line: (runMetrics) => runMetrics.lineHeightMm,
+        };
       }
-      if (block.kind === 'picture') {
-        // Pictures are drawn with the «drawings» tool when the order has
-        // one, otherwise with the main text pen.
-        const toolId =
-          input.toolsByCategory.DRAWINGS ?? input.toolsByCategory.MAIN_TEXT;
-        if (toolId === undefined) {
-          throw new CompilationError(
-            'MISSING_TOOL_MAPPING',
-            block.sourceReference,
-          );
-        }
-        const left = indentX(block.indentMm?.leftMm ?? 0);
-        // Word size, shrunk to the text column and the page if larger
-        const scale = Math.min(
-          1,
-          (bounds.maxX - left) / block.widthMm,
-          (bounds.maxY - bounds.minY) / block.heightMm,
-        );
-        const heightMm = block.heightMm * scale;
-        if (lineTopY + heightMm > bounds.maxY + 1e-9 && !pageIsEmpty()) {
-          newPage();
-        }
-        const top = lineTopY;
-        pictureIndex += 1;
-        (page.pictures ??= []).push({
-          id: `picture:${pictureIndex}`,
-          lines: block.lines.map((line) =>
-            line.map((point) => ({
-              xMm: left + point.xMm * scale,
-              yMm: top + point.yMm * scale,
-            })),
-          ),
-          category: 'DRAWINGS',
-          toolId,
-          dependencyKey: `block:${blockIndex + 1}`,
-          sourceReference: block.sourceReference,
-        });
-        // notebooks: the text after the picture stays on the line grid
-        const occupied =
-          grid === undefined
-            ? heightMm
-            : Math.ceil(heightMm / grid.lineHeightMm - 1e-9) *
-              grid.lineHeightMm;
-        lineTopY += occupied;
-        lineStartX = bounds.minX;
-        x = bounds.minX;
-        continue;
-      }
-      const paragraphMetrics = metricsFor(
+      const sizePt = clampFontSizePt(
+        block.fontSizePt ??
+          block.runs[0]?.fontSizePt ??
+          typography.defaultFontSizePt,
+        typography,
+      );
+      const scale =
+        metrics.lineHeightMm / (sizePt * WORD_SINGLE_LINE_EM * MM_PER_PT);
+      const lineRule = spacing.line;
+      return {
+        beforeMm:
+          spacing.beforeLines !== undefined
+            ? spacing.beforeLines * metrics.lineHeightMm
+            : spacing.beforeMm * scale,
+        afterMm:
+          spacing.afterLines !== undefined
+            ? spacing.afterLines * metrics.lineHeightMm
+            : spacing.afterMm * scale,
+        line: (runMetrics) =>
+          lineRule === undefined
+            ? runMetrics.lineHeightMm
+            : lineRule.rule === 'auto'
+              ? runMetrics.lineHeightMm * lineRule.multiple
+              : lineRule.rule === 'atLeast'
+                ? Math.max(runMetrics.lineHeightMm, lineRule.mm * scale)
+                : // exact: never so tight that letters run into each other
+                  Math.max(runMetrics.emMm, lineRule.mm * scale),
+      };
+    };
+
+    const layoutParagraph = (
+      block: NormalizedParagraph,
+      blockIndex: number,
+      spaceAfter: boolean,
+    ) => {
+      const baseMetrics = metricsFor(
         block.fontSizePt ?? block.runs[0]?.fontSizePt,
       );
+      const spacing = paragraphSpacing(block, baseMetrics);
+      const spaced = (metrics: TextMetrics): TextMetrics => {
+        const lineHeight = spacing.line(metrics);
+        return lineHeight === metrics.lineHeightMm
+          ? metrics
+          : { ...metrics, lineHeightMm: lineHeight };
+      };
+      const paragraphMetrics = spaced(baseMetrics);
+      // contextual spacing: no gap between paragraphs of the same style
+      const sameStyle =
+        previousParagraph?.spacing !== undefined &&
+        block.spacing !== undefined &&
+        previousParagraph.spacing.styleId === block.spacing.styleId;
+      if (
+        sameStyle &&
+        previousParagraph?.spacing?.contextual === true &&
+        spaceAfterMm !== null &&
+        spaceAfterMm.page === page
+      ) {
+        lineTopY -= spaceAfterMm.mm;
+      }
+      // no space before at the top of a page (or of a cell)
+      if (
+        !(sameStyle && block.spacing?.contextual === true) &&
+        !pageIsEmpty()
+      ) {
+        lineTopY += spacing.beforeMm;
+      }
       let lastMetrics = paragraphMetrics;
       const indent = block.indentMm ?? { leftMm: 0, firstLineMm: 0 };
       lineStartX = indentX(indent.leftMm);
@@ -539,7 +616,9 @@ export class PageLayoutEngine {
             run.sourceReference,
           );
         }
-        const runMetrics = metricsFor(run.fontSizePt, run.sourceReference);
+        const runMetrics = spaced(
+          metricsFor(run.fontSizePt, run.sourceReference),
+        );
         lastMetrics = runMetrics;
         // A power or an index is the same handwriting, smaller: its em box
         // stands on the line's em box bottom (an index) or is raised to the
@@ -652,7 +731,7 @@ export class PageLayoutEngine {
             }
             return { placements, right, nextCursor: cursor };
           };
-          const fits = (right: number) => right <= bounds.maxX + 1e-9;
+          const fits = (right: number) => right <= column.maxX + 1e-9;
           const write = (laid: ReturnType<typeof piece>) => {
             for (const { character, placed } of laid.placements)
               emit(character, placed);
@@ -714,13 +793,265 @@ export class PageLayoutEngine {
         }
       }
       closeLine(lastMetrics);
-      lineTopY +=
-        block.kind === 'heading'
-          ? paragraphMetrics.headingSpacingMm
-          : paragraphMetrics.paragraphSpacingMm;
+      previousParagraph = block;
+      spaceAfterMm = spaceAfter ? { page, mm: spacing.afterMm } : null;
+      if (spaceAfterMm !== null) lineTopY += spaceAfterMm.mm;
       lineShiftShare = 0;
+      lineStartX = column.minX;
+      x = column.minX;
+    };
+    /**
+     * A Word table: its column widths stay as in Word (shrunk evenly only
+     * when wider than the text column), every border is drawn, and the text
+     * of each cell wraps inside the cell in the handwriting. A row is as tall
+     * as Word says, or taller when the handwriting needs more room; a row
+     * that does not fit goes to the next page with its own top border.
+     */
+    const layoutTable = (block: NormalizedTable, blockIndex: number) => {
+      const borderTool =
+        input.toolsByCategory.DRAWINGS ?? input.toolsByCategory.MAIN_TEXT;
+      if (borderTool === undefined) {
+        throw new CompilationError(
+          'MISSING_TOOL_MAPPING',
+          block.sourceReference,
+        );
+      }
+      const available = bounds.maxX - bounds.minX;
+      const declared = block.columnsMm.reduce((sum, width) => sum + width, 0);
+      const columnsMm =
+        declared > 0
+          ? block.columnsMm
+          : block.columnsMm.map(() => available / block.columnsMm.length);
+      const total = columnsMm.reduce((sum, width) => sum + width, 0);
+      if (total <= 0 || block.rows.length === 0) return;
+      const scale = Math.min(1, available / total);
+      const width = total * scale;
+      const left =
+        block.alignment === 'center'
+          ? bounds.minX + (available - width) / 2
+          : block.alignment === 'right'
+            ? bounds.maxX - width
+            : bounds.minX +
+              Math.max(0, Math.min(block.indentMm, available - width));
+      const edges = [left];
+      for (const columnWidth of columnsMm)
+        edges.push(edges.at(-1)! + columnWidth * scale);
+      const padY = grid === undefined ? TABLE_CELL_PADDING_Y_MM : 0;
+      const snap = (heightMm: number) =>
+        grid === undefined
+          ? heightMm
+          : Math.ceil(heightMm / grid.lineHeightMm - 1e-9) * grid.lineHeightMm;
+
+      if (pending.length > 0) closeLine(metricsFor(undefined));
+      lineShiftShare = 0;
+      let lines: Point[][] = [];
+      let borderIndex = 0;
+      let firstRowOnPage = true;
+      let lastRowEdges: Array<[number, number]> = [];
+      /** Closes the borders written on this page with a bottom line. */
+      const flushBorders = (bottom: number) => {
+        for (const [from, to] of lastRowEdges) {
+          lines.push([
+            { xMm: from, yMm: bottom },
+            { xMm: to, yMm: bottom },
+          ]);
+        }
+        if (lines.length === 0) return;
+        borderIndex += 1;
+        (page.pictures ??= []).push({
+          id: `table:${blockIndex + 1}:${borderIndex}`,
+          lines,
+          category: 'DRAWINGS',
+          toolId: borderTool,
+          dependencyKey: `block:${blockIndex + 1}`,
+          sourceReference: block.sourceReference,
+        });
+        lines = [];
+      };
+
+      for (const row of block.rows) {
+        // 1. every cell laid out on its own, from y = 0 of the cell
+        let gridColumn = 0;
+        const laidCells = row.cells.map((cell) => {
+          const from = edges[Math.min(gridColumn, edges.length - 1)]!;
+          gridColumn += Math.max(1, cell.span);
+          const to = edges[Math.min(gridColumn, edges.length - 1)]!;
+          const padX = Math.min(TABLE_CELL_PADDING_X_MM, (to - from) * 0.1);
+          const saved = {
+            page,
+            lineTopY,
+            x,
+            lineStartX,
+            minX: column.minX,
+            maxX: column.maxX,
+            maxY: column.maxY,
+            previousParagraph,
+            spaceAfterMm,
+          };
+          const scratch: LayoutPage = { ...page, glyphs: [], pictures: [] };
+          page = scratch;
+          column.minX = from + padX;
+          column.maxX = Math.max(column.minX + 1, to - padX);
+          column.maxY = Number.POSITIVE_INFINITY;
+          lineTopY = 0;
+          x = column.minX;
+          lineStartX = column.minX;
+          previousParagraph = null;
+          spaceAfterMm = null;
+          const paragraphs = cell.mergedWithAbove ? [] : cell.paragraphs;
+          paragraphs.forEach((paragraph, index) => {
+            layoutParagraph(
+              paragraph,
+              blockIndex,
+              index < paragraphs.length - 1,
+            );
+          });
+          const contentHeight = lineTopY;
+          const glyphsOfCell = scratch.glyphs;
+          page = saved.page;
+          lineTopY = saved.lineTopY;
+          x = saved.x;
+          lineStartX = saved.lineStartX;
+          column.minX = saved.minX;
+          column.maxX = saved.maxX;
+          column.maxY = saved.maxY;
+          previousParagraph = saved.previousParagraph;
+          spaceAfterMm = saved.spaceAfterMm;
+          return { cell, from, to, contentHeight, glyphs: glyphsOfCell };
+        });
+        if (laidCells.length === 0) continue;
+        const contentHeight = Math.max(
+          0,
+          ...laidCells.map((laid) => laid.contentHeight),
+        );
+        const rowHeight = snap(
+          Math.max(
+            row.minHeightMm,
+            contentHeight + 2 * padY,
+            metricsFor(undefined).lineHeightMm,
+          ),
+        );
+        // 2. a row that does not fit starts on the next page
+        if (lineTopY + rowHeight > bounds.maxY + 1e-9 && !pageIsEmpty()) {
+          flushBorders(lineTopY);
+          newPage();
+          firstRowOnPage = true;
+        }
+        const top = lineTopY;
+        const bottom = top + rowHeight;
+        // 3. borders: top of a cell (unless it continues the merged cell
+        //    above on the same page), left of every cell, right of the row
+        for (const laid of laidCells) {
+          if (firstRowOnPage || !laid.cell.mergedWithAbove) {
+            lines.push([
+              { xMm: laid.from, yMm: top },
+              { xMm: laid.to, yMm: top },
+            ]);
+          }
+          lines.push([
+            { xMm: laid.from, yMm: top },
+            { xMm: laid.from, yMm: bottom },
+          ]);
+        }
+        const rowRight = laidCells.at(-1)!.to;
+        lines.push([
+          { xMm: rowRight, yMm: top },
+          { xMm: rowRight, yMm: bottom },
+        ]);
+        // 4. the text moved into its cell
+        for (const laid of laidCells) {
+          const free = Math.max(0, rowHeight - 2 * padY - laid.contentHeight);
+          const offset =
+            top +
+            padY +
+            (laid.cell.verticalAlign === 'center'
+              ? free / 2
+              : laid.cell.verticalAlign === 'bottom'
+                ? free
+                : 0);
+          for (const glyph of laid.glyphs) {
+            page.glyphs.push({
+              ...glyph,
+              baselineYMm: glyph.baselineYMm + offset,
+            });
+          }
+        }
+        lineTopY = bottom;
+        lastRowEdges = laidCells.map(
+          (laid) => [laid.from, laid.to] as [number, number],
+        );
+        firstRowOnPage = false;
+      }
+      flushBorders(lineTopY);
+      // the text after the table: one paragraph gap below it
+      previousParagraph = null;
+      spaceAfterMm = { page, mm: metricsFor(undefined).paragraphSpacingMm };
+      lineTopY += spaceAfterMm.mm;
       lineStartX = bounds.minX;
       x = bounds.minX;
+    };
+    let pictureIndex = 0;
+    for (const [blockIndex, block] of section.blocks.entries()) {
+      if (block.kind === 'explicitPageBreak') {
+        lineStartX = bounds.minX;
+        if (!pageIsEmpty()) newPage();
+        continue;
+      }
+      if (block.kind === 'picture') {
+        // Pictures are drawn with the «drawings» tool when the order has
+        // one, otherwise with the main text pen.
+        const toolId =
+          input.toolsByCategory.DRAWINGS ?? input.toolsByCategory.MAIN_TEXT;
+        if (toolId === undefined) {
+          throw new CompilationError(
+            'MISSING_TOOL_MAPPING',
+            block.sourceReference,
+          );
+        }
+        const left = indentX(block.indentMm?.leftMm ?? 0);
+        // Word size, shrunk to the text column and the page if larger
+        const scale = Math.min(
+          1,
+          (bounds.maxX - left) / block.widthMm,
+          (bounds.maxY - bounds.minY) / block.heightMm,
+        );
+        const heightMm = block.heightMm * scale;
+        if (lineTopY + heightMm > bounds.maxY + 1e-9 && !pageIsEmpty()) {
+          newPage();
+        }
+        const top = lineTopY;
+        pictureIndex += 1;
+        (page.pictures ??= []).push({
+          id: `picture:${pictureIndex}`,
+          lines: block.lines.map((line) =>
+            line.map((point) => ({
+              xMm: left + point.xMm * scale,
+              yMm: top + point.yMm * scale,
+            })),
+          ),
+          category: 'DRAWINGS',
+          toolId,
+          dependencyKey: `block:${blockIndex + 1}`,
+          sourceReference: block.sourceReference,
+        });
+        // notebooks: the text after the picture stays on the line grid
+        const occupied =
+          grid === undefined
+            ? heightMm
+            : Math.ceil(heightMm / grid.lineHeightMm - 1e-9) *
+              grid.lineHeightMm;
+        lineTopY += occupied;
+        previousParagraph = null;
+        spaceAfterMm = null;
+        lineStartX = bounds.minX;
+        x = bounds.minX;
+        continue;
+      }
+      if (block.kind === 'table') {
+        layoutTable(block, blockIndex);
+        continue;
+      }
+      layoutParagraph(block, blockIndex, true);
     }
 
     if (missingCharacters.size > 0) {
