@@ -1,6 +1,5 @@
 import type { ValidatedDocx } from '../document-processing/docx-validator.service.js';
 import { MEDIA_PAGE_GEOMETRY } from '../document-processing/paper-size.js';
-import { CompilationError } from './compilation-errors.js';
 import type {
   CompilationInput,
   HandwritingAsset,
@@ -350,15 +349,16 @@ describe('typographic characters from Word', () => {
       BASE_HANDWRITING_CHARACTERS.includes(glyph.unicodeSequence),
     );
 
-    let error: unknown;
-    try {
-      layout(document(paragraph('if (a) { b }')), {}, asset);
-    } catch (caught) {
-      error = caught;
-    }
+    const result = layout(document(paragraph('if (a) { b }')), {}, asset);
 
-    expect(error).toBeInstanceOf(CompilationError);
-    expect((error as CompilationError).code).toBe('MISSING_GLYPH');
-    expect((error as CompilationError).sourceReference).toContain('«{» U+007B');
+    // the order is written; the operator sees which characters were replaced
+    expect(result.warnings).toContainEqual(
+      expect.objectContaining({
+        code: 'MISSING_GLYPHS_REPLACED',
+        parameters: expect.objectContaining({
+          characters: expect.stringContaining('«{» U+007B'),
+        }),
+      }),
+    );
   });
 });

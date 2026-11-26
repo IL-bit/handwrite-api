@@ -263,28 +263,68 @@ describe('compiler prototype pipeline', () => {
     }
   });
 
-  it('fails explicitly for unsupported tables and missing glyphs', () => {
+  it('writes a table row by row instead of refusing the document', () => {
     const table = SAMPLE_DOCX.replace(
       '<w:p><w:r><w:t>А Б</w:t></w:r></w:p>',
-      '<w:tbl/>',
+      '<w:tbl><w:tblPr/><w:tr><w:tc><w:p><w:r><w:t>Имя</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Балл</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Аня</w:t></w:r></w:p><w:p><w:r><w:t>Б.</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>5</w:t></w:r></w:p></w:tc></w:tr></w:tbl>',
     );
-    expect(() =>
-      new DocumentNormalizer().normalize(docx(table), 'a'.repeat(64)),
-    ).toThrow('UNSUPPORTED_TABLE');
-    const unsupported = SAMPLE_DOCX.replace('А Б', '🙂');
+    const normalized = new DocumentNormalizer().normalize(
+      docx(table),
+      'a'.repeat(64),
+    );
+    const texts = normalized.sections[0]!.blocks.map((block) =>
+      'runs' in block ? block.runs.map((run) => run.text).join('') : '',
+    );
+    expect(texts.slice(0, 2)).toEqual(['Имя    Балл', 'Аня Б.    5']);
+    expect(normalized.warnings).toContainEqual(
+      expect.objectContaining({
+        code: 'TABLES_WRITTEN_AS_TEXT',
+        parameters: { count: 1 },
+      }),
+    );
+  });
+
+  it('writes an equation as one line of text', () => {
+    const math = SAMPLE_DOCX.replace(
+      '<w:r><w:t>А Б</w:t></w:r>',
+      '<w:r><w:t>S = </w:t></w:r><m:oMath><m:f><m:fPr/><m:num><m:r><m:t>a+b</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f><m:r><m:t>+</m:t></m:r><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>',
+    );
+    const normalized = new DocumentNormalizer().normalize(
+      docx(math),
+      'a'.repeat(64),
+    );
+    const first = normalized.sections[0]!.blocks[0]!;
+    if (!('runs' in first)) throw new Error('paragraph expected');
+    // x² arrives as x + a superscript «2»
+    expect(first.runs.map((run) => run.text).join('')).toBe('S = (a+b)/2+x2');
+    expect(first.runs.at(-1)).toMatchObject({
+      text: '2',
+      verticalAlign: 'superscript',
+    });
+    expect(normalized.warnings).toContainEqual(
+      expect.objectContaining({ code: 'EQUATIONS_WRITTEN_AS_TEXT' }),
+    );
+  });
+
+  it('writes «?» for a character the handwriting has no cell for', () => {
+    const unsupported = SAMPLE_DOCX.replace('А Б', 'А 🙂');
     const normalized = new DocumentNormalizer().normalize(
       docx(unsupported),
       'a'.repeat(64),
     );
-    expect(() =>
-      new PageLayoutEngine().layout(
-        normalized,
-        createPrototypeHandwritingAsset(),
-        DEFAULT_COMPILER_CONFIGURATION,
-        input(),
-        false,
-      ),
-    ).toThrow('MISSING_GLYPH');
+    const layout = new PageLayoutEngine().layout(
+      normalized,
+      createPrototypeHandwritingAsset(),
+      DEFAULT_COMPILER_CONFIGURATION,
+      input(),
+      false,
+    );
+    expect(layout.warnings).toContainEqual(
+      expect.objectContaining({
+        code: 'MISSING_GLYPHS_REPLACED',
+        parameters: expect.objectContaining({ count: 1 }),
+      }),
+    );
   });
 
   it('rejects malformed and forward-incompatible asset/configuration data', () => {

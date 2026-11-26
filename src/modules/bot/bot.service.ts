@@ -13038,17 +13038,13 @@ export class BotService {
     handwritingName: string;
     defaultHandwriting: boolean;
     pageCount: number;
-    skippedObjects: number;
+    notes: string[];
   }): string {
     return [
       '👁 Так будет выглядеть первая страница твоей работы.',
       `Почерк: ${preview.handwritingName}${preview.defaultHandwriting ? ' (пример — свой почерк выберешь дальше)' : ''}.`,
       `Всего страниц после переноса: ${preview.pageCount}.`,
-      ...(preview.skippedObjects > 0
-        ? [
-            `⚠️ Фигуры и диаграммы Word (${preview.skippedObjects} шт.: линии, рамки, стрелки) плоттер не рисует — они будут пропущены. Картинки рисуются.`,
-          ]
-        : []),
+      ...preview.notes,
       'Плоттер пишет настоящей синей ручкой; живой почерк немного отличается от строки к строке.',
     ].join('\n');
   }

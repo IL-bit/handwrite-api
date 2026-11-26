@@ -26,6 +26,7 @@ import {
 import { plotterMarginsFor } from '../compilation-application.service.js';
 import type {
   CompilationInput,
+  CompilationWarning,
   ContentCategory,
 } from '../compilation.types.js';
 import {
@@ -62,8 +63,51 @@ export interface OrderPagePreview {
   /** The order has no handwriting yet: a catalog one was used. */
   defaultHandwriting: boolean;
   pageCount: number;
-  /** Word shapes / charts the pen leaves out (lines, frames, arrows). */
-  skippedObjects: number;
+  /** What the pen writes differently from Word, for the client. */
+  notes: string[];
+}
+
+function warningCount(warnings: CompilationWarning[], code: string): number {
+  return warnings.reduce(
+    (sum, warning) =>
+      warning.code === code && typeof warning.parameters?.count === 'number'
+        ? sum + warning.parameters.count
+        : sum,
+    0,
+  );
+}
+
+/** The simplifications of the whole document, in the client's words. */
+export function previewNotes(warnings: CompilationWarning[]): string[] {
+  const notes: string[] = [];
+  const tables = warningCount(warnings, 'TABLES_WRITTEN_AS_TEXT');
+  if (tables > 0) {
+    notes.push(
+      `📋 Таблицы (${tables} шт.) будут написаны построчно: ячейки через отступ, без линий сетки.`,
+    );
+  }
+  const equations = warningCount(warnings, 'EQUATIONS_WRITTEN_AS_TEXT');
+  if (equations > 0) {
+    notes.push(
+      `🧮 Формулы (${equations} шт.) будут написаны в одну строку: дроби через «/», степени и индексы мелко над/под строкой.`,
+    );
+  }
+  const shapes = warningCount(warnings, 'UNDRAWABLE_OBJECTS_SKIPPED');
+  if (shapes > 0) {
+    notes.push(
+      `⚠️ Фигуры и диаграммы Word (${shapes} шт.: линии, рамки, стрелки) плоттер не рисует — они будут пропущены. Картинки рисуются.`,
+    );
+  }
+  const missing = warnings.find(
+    (warning) => warning.code === 'MISSING_GLYPHS_REPLACED',
+  );
+  const characters = missing?.parameters?.characters;
+  if (typeof characters === 'string') {
+    notes.push(
+      `❓ Этих символов нет в почерке, вместо них будет «?»: ${characters}.`,
+    );
+  }
+  return notes;
 }
 
 /**
@@ -244,14 +288,7 @@ export class OrderPreviewService {
         handwritingName: font.name,
         defaultHandwriting: order.handwritingProfileId === null,
         pageCount: layout.pages.length,
-        skippedObjects: normalized.warnings.reduce(
-          (sum, warning) =>
-            warning.code === 'UNDRAWABLE_OBJECTS_SKIPPED' &&
-            typeof warning.parameters?.count === 'number'
-              ? sum + warning.parameters.count
-              : sum,
-          0,
-        ),
+        notes: previewNotes(layout.warnings),
       };
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(

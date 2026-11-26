@@ -119,6 +119,9 @@ export function effectiveMarginsMm(
   };
 }
 
+/** Written in place of a character the handwriting has no cell for. */
+const MISSING_GLYPH_REPLACEMENT = '?';
+
 @Injectable()
 export class PageLayoutEngine {
   layout(
@@ -188,6 +191,7 @@ export class PageLayoutEngine {
       return page;
     };
     const warnings = [...document.warnings];
+    const missingCharacters = new Set<string>();
     const typography = configuration.typography;
     const metricsCache = new Map<number, TextMetrics>();
     // A5 / notebooks: one fixed size on a 5 mm grid, Word sizes are ignored.
@@ -559,21 +563,26 @@ export class PageLayoutEngine {
             : run.verticalAlign === 'subscript'
               ? SUBSCRIPT_DROP * runMetrics.emMm
               : 0;
-        const text = withGlyphFallbacks(run.text, (character) =>
-          glyphs.has(character),
-        );
-        for (const character of text) {
+        // A character the handwriting has no cell for is written as «?»
+        // (or left out) with a warning: one rare symbol must not stop a
+        // whole order. The warning names each character for the operator.
+        let text = '';
+        for (const character of withGlyphFallbacks(run.text, (candidate) =>
+          glyphs.has(candidate),
+        )) {
           if (
-            character !== ' ' &&
-            character !== '\t' &&
-            character !== '\n' &&
-            !glyphs.has(character)
+            character === ' ' ||
+            character === '\t' ||
+            character === '\n' ||
+            glyphs.has(character)
           ) {
-            throw new CompilationError(
-              'MISSING_GLYPH',
-              `${run.sourceReference}: ${describeCharacter(character)}`,
-            );
+            text += character;
+            continue;
           }
+          missingCharacters.add(describeCharacter(character));
+          text += glyphs.has(MISSING_GLYPH_REPLACEMENT)
+            ? MISSING_GLYPH_REPLACEMENT
+            : ' ';
         }
         const segments = text.split(/(\s+)/u);
         for (const segment of segments) {
@@ -714,6 +723,16 @@ export class PageLayoutEngine {
       x = bounds.minX;
     }
 
+    if (missingCharacters.size > 0) {
+      warnings.push({
+        code: 'MISSING_GLYPHS_REPLACED',
+        severity: 'WARNING',
+        parameters: {
+          count: missingCharacters.size,
+          characters: [...missingCharacters].slice(0, 20).join(', '),
+        },
+      });
+    }
     return { schemaVersion: 1, pages, warnings };
   }
 }
