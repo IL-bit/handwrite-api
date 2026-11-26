@@ -139,15 +139,64 @@ describe('pictures in a DOCX', () => {
     expect(strokes[0]!.category).toBe('DRAWINGS');
   });
 
-  it('still refuses a chart or a shape without a picture', () => {
+  it('leaves out a chart or a shape without a picture, keeping the text', () => {
     const docx = pictureDocx();
     const xml = docx.parts
       .get('word/document.xml')!
       .toString('utf8')
       .replace('<a:blip r:embed="rId9"/>', '');
     docx.parts.set('word/document.xml', Buffer.from(xml));
-    expect(() =>
-      new DocumentNormalizer().normalize(docx, 'a'.repeat(64)),
-    ).toThrow(CompilationError);
+    const normalized = new DocumentNormalizer().normalize(docx, 'a'.repeat(64));
+    expect(normalized.sections[0]!.blocks.map((block) => block.kind)).toEqual([
+      'paragraph',
+    ]);
+    expect(normalized.warnings).toContainEqual(
+      expect.objectContaining({
+        code: 'UNDRAWABLE_OBJECTS_SKIPPED',
+        parameters: { count: 1 },
+      }),
+    );
+  });
+
+  it('does not fail on a Word shape with its legacy VML copy (mc:Fallback)', () => {
+    // Word saves every shape (line, frame, arrow) twice: DrawingML in
+    // mc:Choice and VML w:pict in mc:Fallback. A 35-page DOCX with such a
+    // shape used to fail the preview and the compilation (UNSUPPORTED_IMAGE).
+    const docx = pictureDocx();
+    const shape = `<mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:extent cx="900000" cy="10000"/><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>подпись</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice><mc:Fallback><w:pict><v:line/></w:pict></mc:Fallback></mc:AlternateContent>`;
+    const xml = docx.parts
+      .get('word/document.xml')!
+      .toString('utf8')
+      .replace('<w:t>До</w:t></w:r>', `<w:t>До</w:t></w:r><w:r>${shape}</w:r>`);
+    docx.parts.set('word/document.xml', Buffer.from(xml));
+    const normalized = new DocumentNormalizer().normalize(docx, 'a'.repeat(64));
+    expect(normalized.sections[0]!.blocks.map((block) => block.kind)).toEqual([
+      'paragraph',
+      'picture',
+      'paragraph',
+    ]);
+    expect(normalized.warnings).toContainEqual(
+      expect.objectContaining({ code: 'UNDRAWABLE_OBJECTS_SKIPPED' }),
+    );
+  });
+
+  it('draws a picture wrapped in mc:AlternateContent', () => {
+    const docx = pictureDocx();
+    const xml = docx.parts
+      .get('word/document.xml')!
+      .toString('utf8')
+      .replace(
+        /<w:drawing>.*<\/w:drawing>/su,
+        (drawing) =>
+          `<mc:AlternateContent><mc:Choice Requires="wp14">${drawing}</mc:Choice><mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent>`,
+      );
+    docx.parts.set('word/document.xml', Buffer.from(xml));
+    const blocks = new DocumentNormalizer().normalize(docx, 'a'.repeat(64))
+      .sections[0]!.blocks;
+    expect(blocks.map((block) => block.kind)).toEqual([
+      'paragraph',
+      'picture',
+      'paragraph',
+    ]);
   });
 });

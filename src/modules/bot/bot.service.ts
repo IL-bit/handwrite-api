@@ -13007,7 +13007,7 @@ export class BotService {
     if (preview === null) {
       return this.acknowledge(
         update,
-        'Пример пока недоступен: дождись окончания анализа документа.',
+        'Не удалось построить пример страницы. Напиши в поддержку — мы проверим документ.',
       );
     }
     return {
@@ -13038,11 +13038,17 @@ export class BotService {
     handwritingName: string;
     defaultHandwriting: boolean;
     pageCount: number;
+    skippedObjects: number;
   }): string {
     return [
       '👁 Так будет выглядеть первая страница твоей работы.',
       `Почерк: ${preview.handwritingName}${preview.defaultHandwriting ? ' (пример — свой почерк выберешь дальше)' : ''}.`,
       `Всего страниц после переноса: ${preview.pageCount}.`,
+      ...(preview.skippedObjects > 0
+        ? [
+            `⚠️ Фигуры и диаграммы Word (${preview.skippedObjects} шт.: линии, рамки, стрелки) плоттер не рисует — они будут пропущены. Картинки рисуются.`,
+          ]
+        : []),
       'Плоттер пишет настоящей синей ручкой; живой почерк немного отличается от строки к строке.',
     ].join('\n');
   }

@@ -9,6 +9,7 @@ import {
   InvoiceStatus,
   OrderActorKind,
   OrderStatus,
+  PaymentMethod,
   PaymentAttemptStatus,
   PaymentJobStatus,
   PaymentJobType,
@@ -349,12 +350,41 @@ export class PaymentReviewService {
       if (invoice === null) {
         throw new ConflictException('No open invoice to waive');
       }
+      // The database allows only DRAFT → ISSUED → PAID (trigger
+      // protect_invoice_snapshot): a draft is issued first, without
+      // payment details, and closed in the same transaction.
+      let version = invoice.version;
+      if (invoice.status === InvoiceStatus.DRAFT) {
+        const issued = await transaction.invoice.updateMany({
+          where: {
+            id: invoice.id,
+            status: InvoiceStatus.DRAFT,
+            version,
+          },
+          data: {
+            status: InvoiceStatus.ISSUED,
+            paymentMethod: PaymentMethod.BANK_CARD,
+            // not real details: a marker that no transfer was requested
+            paymentDetailsSnapshot: {
+              method: PaymentMethod.BANK_CARD,
+              waivedByAdmin: true,
+              clientNote: 'Оплата не требуется: заказ администратора',
+            },
+            issuedAt: waivedAt,
+            expiresAt: new Date(waivedAt.getTime() + 60 * 60 * 1_000),
+            version: { increment: 1 },
+          },
+        });
+        if (issued.count !== 1) {
+          throw new ConflictException('Invoice was already changed');
+        }
+        version += 1;
+      }
       const paid = await transaction.invoice.updateMany({
-        where: { id: invoice.id, version: invoice.version },
+        where: { id: invoice.id, status: InvoiceStatus.ISSUED, version },
         data: {
           status: InvoiceStatus.PAID,
           paidAt: waivedAt,
-          issuedAt: invoice.issuedAt ?? waivedAt,
           version: { increment: 1 },
         },
       });
