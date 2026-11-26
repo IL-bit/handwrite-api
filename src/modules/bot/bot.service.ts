@@ -68,6 +68,7 @@ import {
 } from '../catalog/catalog-pricing-admin.service.js';
 import { CUSTOM_HANDWRITING_PRICING_KEY } from '../catalog/system-handwriting.js';
 import { CompilationApplicationService } from '../compiler/compilation-application.service.js';
+import { OrderPreviewService } from '../compiler/preview/order-preview.service.js';
 import { CompilerResourcesService } from '../compiler/compiler-resources.service.js';
 import { ProductionQueueService } from '../production/production-queue.service.js';
 import { ProductionApplicationService } from '../production/production-application.service.js';
@@ -244,7 +245,7 @@ export interface BotResponse {
   deactivateSource?: boolean;
   /** Delete the incoming message (e.g. an admin message with a card number). */
   deleteSourceMessage?: boolean;
-  photo?: { body: Buffer | Readable; filename: string };
+  photo?: { body: Buffer | Readable; filename: string; caption?: string };
 }
 
 type PaymentInputField =
@@ -736,6 +737,7 @@ export class BotService {
     @Optional()
     private readonly exchangeRates?: ManualExchangeRateService,
     @Optional() private readonly plotterProfiles?: PlotterProfileService,
+    @Optional() private readonly orderPreview?: OrderPreviewService,
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
@@ -1166,6 +1168,18 @@ export class BotService {
       return callback.startsWith('event:')
         ? { ...response, presentation: 'new-screen' }
         : response;
+    }
+    const orderPreview = /^order:preview:([a-z0-9-]{1,40})$/u.exec(callback);
+    if (orderPreview !== null) {
+      return this.showOrderPreview(update, user, orderPreview[1] ?? '');
+    }
+    const orderFree = /^order:free:(confirm:)?([a-z0-9-]{1,40})$/u.exec(
+      callback,
+    );
+    if (orderFree !== null) {
+      return orderFree[1] === undefined
+        ? this.askAdminFreeOrder(update, user, orderFree[2] ?? '')
+        : this.completeAdminFreeOrder(update, user, orderFree[2] ?? '');
     }
     const orderPayment = /^order:pay:([a-z0-9-]{1,40})$/u.exec(callback);
     if (orderPayment !== null) {
@@ -3275,7 +3289,7 @@ export class BotService {
     }
     const rows = orders.map((order) => [
       {
-        text: `${this.orderStatus(order.status)} · ${order.publicId.slice(0, 8)}`,
+        text: `${this.orderStatus(order.status)} · ${formatAdminDate(order.createdAt)} · ${order.publicId.slice(0, 8)}`,
         callback_data: `order:v:${order.id}`,
       },
     ]);
@@ -3450,6 +3464,14 @@ export class BotService {
         {
           text: '🔄 Обновить статус',
           callback_data: `order:v:${orderId}`,
+        },
+      ]);
+    }
+    if (summary.analysisStatus === 'COMPLETED' && this.orderPreview) {
+      actionRows.push([
+        {
+          text: '👁 Пример страницы',
+          callback_data: `order:preview:${orderId}`,
         },
       ]);
     }
@@ -12816,8 +12838,9 @@ export class BotService {
 
   private async paymentMethodResponse(
     update: ParsedBotUpdate,
-    invoice: { amountKgs: Prisma.Decimal; publicId: string },
+    invoice: { amountKgs: Prisma.Decimal; publicId: string; orderId?: string },
     notice?: string,
+    user?: User,
   ): Promise<BotResponse> {
     const methods = await this.availablePaymentMethods();
     const lines = ['<b>💳 Оплата заказа</b>', ''];
@@ -12855,7 +12878,173 @@ export class BotService {
     rows.push([
       { text: '📜 Правила оплаты', callback_data: BOT_CALLBACKS.PAYMENT_RULES },
     ]);
+    rows.push(...this.adminFreeRows(user, invoice.orderId));
     return this.screen(update, lines.join('\n'), navigationKeyboard(rows));
+  }
+
+  /** «Без оплаты» for an administrator's own order (test / internal). */
+  private adminFreeRows(
+    user: User | undefined,
+    orderId: string | undefined,
+  ): BotInlineKeyboard['inline_keyboard'] {
+    if (
+      user === undefined ||
+      orderId === undefined ||
+      user.role !== UserRole.ADMIN ||
+      this.paymentReview === undefined
+    ) {
+      return [];
+    }
+    return [
+      [
+        {
+          text: '🛠 Без оплаты → сразу в работу (админ)',
+          callback_data: `order:free:${orderId}`,
+        },
+      ],
+    ];
+  }
+
+  /** Second step: what «без оплаты» does, before anything changes. */
+  private async askAdminFreeOrder(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    if (!(await this.adminGuard.canActivate(user.telegramId))) {
+      return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, userId: user.id },
+      select: { publicId: true, status: true },
+    });
+    if (order === null || order.status !== OrderStatus.AWAITING_PAYMENT) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    return this.screen(
+      update,
+      [
+        '<b>🛠 Заказ без оплаты</b>',
+        '',
+        `Заказ: <code>${escapeHtml(order.publicId)}</code>`,
+        '',
+        'Счёт закроется без перевода (с отметкой в журнале администратора), заказ станет оплаченным и сразу уйдёт в производство: задание и компиляция запустятся автоматически, как после обычной оплаты.',
+        '',
+        'Доступно только для твоих собственных заказов.',
+      ].join('\n'),
+      navigationKeyboard([
+        [
+          {
+            text: '✅ Да, запустить без оплаты',
+            callback_data: `order:free:confirm:${orderId}`,
+          },
+        ],
+        [{ text: '↩️ Назад к оплате', callback_data: `order:pay:${orderId}` }],
+      ]),
+    );
+  }
+
+  private async completeAdminFreeOrder(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    if (
+      !(await this.adminGuard.canActivate(user.telegramId)) ||
+      this.paymentReview === undefined
+    ) {
+      return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+    }
+    let order: { publicId: string; status: OrderStatus };
+    try {
+      order = await this.paymentReview.waiveOwnOrderPayment(user, orderId);
+    } catch (error) {
+      if (
+        error instanceof ConflictException ||
+        error instanceof ForbiddenException ||
+        error instanceof NotFoundException
+      ) {
+        return this.showOrderCard(update, user, orderId);
+      }
+      throw error;
+    }
+    await this.clearSession(user.id);
+    this.logger.info(
+      { orderId, errorCode: 'ADMIN_ORDER_PAYMENT_WAIVED' },
+      'Administrator order sent to production without payment',
+    );
+    return this.screen(
+      update,
+      [
+        '<b>✅ Заказ запущен без оплаты</b>',
+        '',
+        `Заказ: <code>${escapeHtml(order.publicId)}</code>`,
+        `Статус: ${this.orderStatus(order.status)}`,
+        '',
+        'Производственное задание и компиляция создаются автоматически в течение минуты. Заказ виден в «📦 Мои заказы» и в админке «Заказы».',
+      ].join('\n'),
+      navigationKeyboard([
+        [{ text: '📦 Открыть заказ', callback_data: `order:v:${orderId}` }],
+        [{ text: '📦 Мои заказы', callback_data: BOT_CALLBACKS.MY_ORDERS }],
+      ]),
+    );
+  }
+
+  /** First page of the order written with its handwriting, as a picture. */
+  private async showOrderPreview(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+  ): Promise<BotResponse> {
+    const owned = await this.prisma.order.findFirst({
+      where: { id: orderId, userId: user.id },
+      select: { id: true },
+    });
+    if (owned === null || this.orderPreview === undefined) {
+      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
+    }
+    const preview = await this.orderPreview.renderFirstPage(orderId);
+    if (preview === null) {
+      return this.acknowledge(
+        update,
+        'Пример пока недоступен: дождись окончания анализа документа.',
+      );
+    }
+    return {
+      chatId: update.chatId,
+      callbackAnswer: 'Пример страницы отправлен',
+      photo: {
+        body: preview.png,
+        filename: 'preview-page-1.png',
+        caption: this.previewCaption(preview),
+      },
+    };
+  }
+
+  /** Public for the analysis notification of the transport. */
+  async orderPreviewPhoto(
+    orderId: string,
+  ): Promise<{ body: Buffer; filename: string; caption: string } | null> {
+    const preview = await this.orderPreview?.renderFirstPage(orderId);
+    if (preview === undefined || preview === null) return null;
+    return {
+      body: preview.png,
+      filename: 'preview-page-1.png',
+      caption: this.previewCaption(preview),
+    };
+  }
+
+  private previewCaption(preview: {
+    handwritingName: string;
+    defaultHandwriting: boolean;
+    pageCount: number;
+  }): string {
+    return [
+      '👁 Так будет выглядеть первая страница твоей работы.',
+      `Почерк: ${preview.handwritingName}${preview.defaultHandwriting ? ' (пример — свой почерк выберешь дальше)' : ''}.`,
+      `Всего страниц после переноса: ${preview.pageCount}.`,
+      'Плоттер пишет настоящей синей ручкой; живой почерк немного отличается от строки к строке.',
+    ].join('\n');
   }
 
   private async choosePaymentMethod(
@@ -12982,6 +13171,7 @@ export class BotService {
       },
     );
     return this.paymentDetailsScreen(update, user, invoice, order.publicId, {
+      orderId,
       notice: options.notice,
       extraRows:
         options.allowMethodChange === true
@@ -13082,7 +13272,7 @@ export class BotService {
         return this.reservationExpiredScreen(update, invoice.orderId);
       }
     }
-    return this.paymentMethodResponse(update, invoice, notice);
+    return this.paymentMethodResponse(update, invoice, notice, user);
   }
 
   private reservationExpiredScreen(
@@ -13217,9 +13407,17 @@ export class BotService {
     options: {
       notice?: string;
       extraRows?: BotInlineKeyboard['inline_keyboard'];
+      orderId?: string;
     } = {},
   ): BotResponse {
     const details = readPaymentDetailsSnapshot(invoice.paymentDetailsSnapshot);
+    options = {
+      ...options,
+      extraRows: [
+        ...(options.extraRows ?? []),
+        ...this.adminFreeRows(user, options.orderId),
+      ],
+    };
     const noticeLines =
       options.notice === undefined ? [] : [options.notice, ''];
     const deadline =

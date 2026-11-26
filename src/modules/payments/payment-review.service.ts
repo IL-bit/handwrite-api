@@ -311,6 +311,148 @@ export class PaymentReviewService {
     });
   }
 
+  /**
+   * An administrator's own order goes to production without a payment
+   * (test and internal orders). The initial invoice is closed as PAID with
+   * a zero-payment audit trail and the same `payment.confirmed.v1` event as
+   * a confirmed receipt, so production and the automatic compilation start
+   * exactly as after a real payment. Client orders are never waived here.
+   */
+  async waiveOwnOrderPayment(admin: User, orderId: string) {
+    this.assertAdmin(admin);
+    const waivedAt = new Date();
+    return this.runSerializable(async (transaction) => {
+      const order = await transaction.order.findUnique({
+        where: { id: orderId },
+        select: {
+          id: true,
+          userId: true,
+          status: true,
+          productionHoldReason: true,
+        },
+      });
+      if (order === null) throw new NotFoundException('Order not found');
+      if (order.userId !== admin.id) {
+        throw new ForbiddenException('Only an own order can skip payment');
+      }
+      if (order.status !== OrderStatus.AWAITING_PAYMENT) {
+        throw new ConflictException('Order is not awaiting payment');
+      }
+      const invoice = await transaction.invoice.findFirst({
+        where: {
+          orderId,
+          kind: 'INITIAL',
+          status: { in: [InvoiceStatus.DRAFT, InvoiceStatus.ISSUED] },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (invoice === null) {
+        throw new ConflictException('No open invoice to waive');
+      }
+      const paid = await transaction.invoice.updateMany({
+        where: { id: invoice.id, version: invoice.version },
+        data: {
+          status: InvoiceStatus.PAID,
+          paidAt: waivedAt,
+          issuedAt: invoice.issuedAt ?? waivedAt,
+          version: { increment: 1 },
+        },
+      });
+      if (paid.count !== 1) {
+        throw new ConflictException('Invoice was already changed');
+      }
+      // pending receipts of this invoice are no longer needed
+      await transaction.paymentAttempt.updateMany({
+        where: {
+          invoiceId: invoice.id,
+          status: {
+            in: [
+              PaymentAttemptStatus.SUBMITTED,
+              PaymentAttemptStatus.UNDER_REVIEW,
+            ],
+          },
+        },
+        data: {
+          status: PaymentAttemptStatus.REJECTED,
+          reviewedByUserId: admin.id,
+          reviewedAt: waivedAt,
+          rejectionReasonCode: PaymentRejectionReason.OTHER,
+          rejectionMessage: 'Оплата не требуется: заказ администратора',
+          version: { increment: 1 },
+        },
+      });
+      await transaction.capacityReservation.updateMany({
+        where: { orderId, status: 'HELD' },
+        data: { status: 'CONSUMED' },
+      });
+      await transaction.order.update({
+        where: { id: orderId },
+        data: {
+          status:
+            order.productionHoldReason === 'HANDWRITING_NOT_READY'
+              ? OrderStatus.WAITING_FOR_HANDWRITING
+              : OrderStatus.PAID,
+          paymentHold: false,
+          version: { increment: 1 },
+        },
+      });
+      await Promise.all([
+        transaction.adminAuditEvent.create({
+          data: {
+            actorUserId: admin.id,
+            action: 'PAYMENT_WAIVED_OWN_ORDER',
+            entityType: 'Invoice',
+            entityId: invoice.id,
+            metadata: {
+              orderId,
+              amountKgs: invoice.amountKgs.toString(),
+            },
+          },
+        }),
+        transaction.orderEvent.create({
+          data: {
+            orderId,
+            type: 'PAYMENT_WAIVED',
+            actorKind: OrderActorKind.ADMIN,
+            actorUserId: admin.id,
+            idempotencyKey: `payment.waived:${invoice.id}`,
+            metadata: { invoiceId: invoice.id },
+          },
+        }),
+        transaction.outboxMessage.create({
+          data: {
+            eventType: 'payment.confirmed.v1',
+            aggregateType: 'Invoice',
+            aggregateId: invoice.id,
+            idempotencyKey: `payment.waived:${invoice.id}`,
+            payload: { invoiceId: invoice.id, orderId, waived: true },
+          },
+        }),
+        ...(handwritingSetupProfileIds(invoice.priceSnapshot).length > 0
+          ? [
+              transaction.outboxMessage.create({
+                data: {
+                  eventType: HANDWRITING_SETUP_PAID_EVENT,
+                  aggregateType: 'Invoice',
+                  aggregateId: invoice.id,
+                  idempotencyKey: `handwriting.setup-paid:${invoice.id}`,
+                  payload: {
+                    invoiceId: invoice.id,
+                    orderId,
+                    reviewedByUserId: admin.id,
+                  },
+                },
+              }),
+            ]
+          : []),
+      ]);
+      return transaction.order.findUniqueOrThrow({
+        where: { id: orderId },
+        select: { id: true, publicId: true, status: true },
+      });
+    });
+  }
+
   async reject(
     admin: User,
     attemptPublicId: string,
