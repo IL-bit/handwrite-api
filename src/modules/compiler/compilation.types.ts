@@ -109,6 +109,27 @@ export interface ParagraphIndentMm {
   firstLineMm: number;
 }
 
+/**
+ * Word paragraph spacing as declared, in Word units: the layout turns it
+ * into handwriting sizes (a Word line of the font → a handwriting line).
+ */
+export interface ParagraphSpacing {
+  /** Space before / after, mm in Word. */
+  beforeMm: number;
+  afterMm: number;
+  /** `w:beforeLines` / `w:afterLines`: in lines, wins over the mm value. */
+  beforeLines?: number;
+  afterLines?: number;
+  /** Line spacing: a multiple of a single line, or a Word height in mm. */
+  line?:
+    | { rule: 'auto'; multiple: number }
+    | { rule: 'exact' | 'atLeast'; mm: number };
+  /** `w:contextualSpacing`: no space between paragraphs of one style. */
+  contextual?: boolean;
+  /** Paragraph style, for `contextual`. */
+  styleId: string;
+}
+
 /** DOCX `w:jc` other than left; justified text is written from the left. */
 export type ParagraphAlignment = 'center' | 'right';
 
@@ -123,6 +144,11 @@ export type NormalizedBlock =
       alignment?: ParagraphAlignment;
       /** Size of the paragraph mark: height of an empty paragraph. */
       fontSizePt?: number;
+      /**
+       * Word spacing (`w:spacing`, docDefaults → styles → direct). Absent
+       * when the document declares none: the configured spacing is used.
+       */
+      spacing?: ParagraphSpacing;
     }
   | {
       kind: 'explicitPageBreak';
@@ -138,7 +164,44 @@ export type NormalizedBlock =
       /** Pen lines, mm from the picture's top-left corner at Word size. */
       lines: Array<Array<{ xMm: number; yMm: number }>>;
       indentMm?: ParagraphIndentMm;
-    };
+    }
+  | NormalizedTable;
+
+/** A paragraph block — what a table cell holds. */
+export type NormalizedParagraph = Extract<
+  NormalizedBlock,
+  { kind: 'paragraph' | 'heading' }
+>;
+
+/**
+ * A Word table as Word draws it: fixed column widths (`w:tblGrid`), every
+ * border drawn, text wrapped inside each cell in the handwriting.
+ */
+export interface NormalizedTable {
+  kind: 'table';
+  sourceReference: string;
+  /** Widths of the grid columns in Word, mm. */
+  columnsMm: number[];
+  /** Left offset from the text column (`w:tblInd`), mm. */
+  indentMm: number;
+  alignment: 'left' | 'center' | 'right';
+  rows: NormalizedTableRow[];
+}
+
+export interface NormalizedTableRow {
+  /** Word row height (`w:trHeight`); the row grows if the text needs more. */
+  minHeightMm: number;
+  cells: NormalizedTableCell[];
+}
+
+export interface NormalizedTableCell {
+  /** Grid columns the cell spans (`w:gridSpan`). */
+  span: number;
+  /** Continues the cell above (`w:vMerge`): no border between them, no text. */
+  mergedWithAbove: boolean;
+  verticalAlign: 'top' | 'center' | 'bottom';
+  paragraphs: NormalizedParagraph[];
+}
 
 export interface NormalizedSection {
   paperSizeMm: PageSizeMm;

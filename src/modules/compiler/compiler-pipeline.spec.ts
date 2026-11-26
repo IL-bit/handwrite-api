@@ -263,25 +263,143 @@ describe('compiler prototype pipeline', () => {
     }
   });
 
-  it('writes a table row by row instead of refusing the document', () => {
+  it('draws a Word table with its borders and column widths', () => {
+    // columns 2000 + 4000 twips = 35.28 + 70.56 mm; row 1 at least 600 twips
     const table = SAMPLE_DOCX.replace(
       '<w:p><w:r><w:t>А Б</w:t></w:r></w:p>',
-      '<w:tbl><w:tblPr/><w:tr><w:tc><w:p><w:r><w:t>Имя</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Балл</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Аня</w:t></w:r></w:p><w:p><w:r><w:t>Б.</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>5</w:t></w:r></w:p></w:tc></w:tr></w:tbl>',
+      '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="4000"/></w:tblGrid>' +
+        '<w:tr><w:trPr><w:trHeight w:val="600"/></w:trPr><w:tc><w:p><w:r><w:t>Имя</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Балл</w:t></w:r></w:p></w:tc></w:tr>' +
+        '<w:tr><w:tc><w:p><w:r><w:t>Аня</w:t></w:r></w:p><w:p><w:r><w:t>Б.</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>5</w:t></w:r></w:p></w:tc></w:tr></w:tbl>',
     );
     const normalized = new DocumentNormalizer().normalize(
       docx(table),
       'a'.repeat(64),
     );
-    const texts = normalized.sections[0]!.blocks.map((block) =>
-      'runs' in block ? block.runs.map((run) => run.text).join('') : '',
+    const block = normalized.sections[0]!.blocks[0]!;
+    if (block.kind !== 'table') throw new Error('table expected');
+    expect(
+      block.columnsMm.map((width) => Math.round(width * 100) / 100),
+    ).toEqual([35.28, 70.56]);
+    expect(normalized.warnings).not.toContainEqual(
+      expect.objectContaining({ code: 'TABLES_WRITTEN_AS_TEXT' }),
     );
-    expect(texts.slice(0, 2)).toEqual(['Имя    Балл', 'Аня Б.    5']);
-    expect(normalized.warnings).toContainEqual(
-      expect.objectContaining({
-        code: 'TABLES_WRITTEN_AS_TEXT',
-        parameters: { count: 1 },
-      }),
+
+    const layout = new PageLayoutEngine().layout(
+      normalized,
+      createPrototypeHandwritingAsset(),
+      DEFAULT_COMPILER_CONFIGURATION,
+      input(),
+      false,
     );
+    const page = layout.pages[0]!;
+    const borders = page.pictures?.find((picture) =>
+      picture.id.startsWith('table:'),
+    );
+    expect(borders).toBeDefined();
+    const left = page.printableBounds.minX;
+    const verticalXs = new Set(
+      borders!.lines
+        .filter((line) => line[0]!.xMm === line[1]!.xMm)
+        .map((line) => Math.round(line[0]!.xMm * 100) / 100),
+    );
+    // three vertical borders: left, between the columns, right
+    expect([...verticalXs].sort((x, y) => x - y)).toEqual([
+      Math.round(left * 100) / 100,
+      Math.round((left + 35.28) * 100) / 100,
+      Math.round((left + 105.83) * 100) / 100,
+    ]);
+    const horizontalYs = [
+      ...new Set(
+        borders!.lines
+          .filter((line) => line[0]!.yMm === line[1]!.yMm)
+          .map((line) => Math.round(line[0]!.yMm * 100) / 100),
+      ),
+    ].sort((x, y) => x - y);
+    expect(horizontalYs).toHaveLength(3);
+    const [rowTop, rowSplit, rowBottom] = horizontalYs as [
+      number,
+      number,
+      number,
+    ];
+    const glyph = (character: string) =>
+      page.glyphs.find((candidate) => candidate.character === character)!;
+    // text in its cell: «И» in column 1 row 1, «Б» of «Балл» in column 2
+    expect(glyph('И').xMm).toBeGreaterThan(left);
+    expect(glyph('И').xMm).toBeLessThan(left + 35.28);
+    expect(glyph('л').xMm).toBeGreaterThan(left + 35.28);
+    expect(glyph('И').baselineYMm).toBeGreaterThan(rowTop);
+    expect(glyph('И').baselineYMm).toBeLessThan(rowSplit);
+    // the two paragraphs of a cell are two lines inside the second row
+    const nya = glyph('н');
+    const dot = glyph('.');
+    expect(nya.baselineYMm).toBeGreaterThan(rowSplit);
+    expect(dot.baselineYMm).toBeGreaterThan(nya.baselineYMm);
+    expect(dot.baselineYMm).toBeLessThanOrEqual(rowBottom);
+    expect(rowSplit - rowTop).toBeGreaterThanOrEqual(
+      600 / 56.6929133858 - 1e-6,
+    );
+  });
+
+  it('wraps the text of a narrow cell inside the cell', () => {
+    const table = SAMPLE_DOCX.replace(
+      '<w:p><w:r><w:t>А Б</w:t></w:r></w:p>',
+      '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="1200"/><w:gridCol w:w="3000"/></w:tblGrid>' +
+        '<w:tr><w:tc><w:p><w:r><w:t>АБВ ГДЕ ЖЗИ КЛМ</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Н</w:t></w:r></w:p></w:tc></w:tr></w:tbl>',
+    );
+    const layout = new PageLayoutEngine().layout(
+      new DocumentNormalizer().normalize(docx(table), 'a'.repeat(64)),
+      createPrototypeHandwritingAsset(),
+      DEFAULT_COMPILER_CONFIGURATION,
+      input(),
+      false,
+    );
+    const page = layout.pages[0]!;
+    const right = page.printableBounds.minX + 1200 / 56.6929133858;
+    const cellGlyphs = page.glyphs.filter((glyph) => glyph.character !== 'Н');
+    for (const glyph of cellGlyphs) expect(glyph.xMm).toBeLessThan(right);
+    const lines = new Set(cellGlyphs.map((glyph) => glyph.baselineYMm));
+    expect(lines.size).toBeGreaterThan(1);
+  });
+
+  it('keeps Word line and paragraph spacing, sized for the handwriting', () => {
+    const paragraphs = (pPr: string) =>
+      SAMPLE_DOCX.replace(
+        '<w:p><w:r><w:t>А Б</w:t></w:r></w:p>',
+        `<w:p><w:pPr>${pPr}</w:pPr><w:r><w:t>А Б В Г Д Е Ж З И К Л М Н О П Р С Т У Ф Х Ц Ч Ш Щ Э Ю Я А Б В Г Д Е Ж З И К Л М Н О П Р С Т</w:t></w:r></w:p>` +
+          `<w:p><w:pPr>${pPr}</w:pPr><w:r><w:t>Б</w:t></w:r></w:p>`,
+      ).replace(
+        /<w:p>\s*<w:pPr><w:pStyle w:val="Heading1"\/>[\s\S]*?<\/w:p>/u,
+        '',
+      );
+    const lineTops = (pPr: string) => {
+      const layout = new PageLayoutEngine().layout(
+        new DocumentNormalizer().normalize(
+          docx(paragraphs(pPr)),
+          'a'.repeat(64),
+        ),
+        createPrototypeHandwritingAsset(),
+        DEFAULT_COMPILER_CONFIGURATION,
+        input(),
+        false,
+      );
+      return [
+        ...new Set(layout.pages[0]!.glyphs.map((glyph) => glyph.baselineYMm)),
+      ].sort((x, y) => x - y);
+    };
+    const single = lineTops('<w:spacing w:after="0" w:line="240"/>');
+    const oneAndHalf = lineTops('<w:spacing w:after="0" w:line="360"/>');
+    const lineSingle = single[1]! - single[0]!;
+    expect(oneAndHalf[1]! - oneAndHalf[0]!).toBeCloseTo(lineSingle * 1.5, 6);
+    // 14 pt Word line (≈ 5.68 mm) = one handwriting line: space after of
+    // one Word line adds one handwriting line between the paragraphs
+    const after = lineTops('<w:spacing w:after="322" w:line="240"/>');
+    const gap = (tops: number[]) => tops.at(-1)! - tops.at(-2)!;
+    expect(gap(after) - gap(single)).toBeCloseTo(lineSingle, 1);
+    // contextual spacing: no gap between two paragraphs of the same style
+    const contextual = lineTops(
+      '<w:contextualSpacing/><w:spacing w:after="322" w:line="240"/>',
+    );
+    expect(gap(contextual)).toBeCloseTo(gap(single), 6);
   });
 
   it('writes an equation as one line of text', () => {

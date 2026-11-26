@@ -83,7 +83,7 @@ export function previewNotes(warnings: CompilationWarning[]): string[] {
   const tables = warningCount(warnings, 'TABLES_WRITTEN_AS_TEXT');
   if (tables > 0) {
     notes.push(
-      `📋 Таблицы (${tables} шт.) будут написаны построчно: ячейки через отступ, без линий сетки.`,
+      `📋 Вложенные таблицы (${tables} шт.) — таблица внутри ячейки — будут написаны построчно внутри своей ячейки.`,
     );
   }
   const equations = warningCount(warnings, 'EQUATIONS_WRITTEN_AS_TEXT');
