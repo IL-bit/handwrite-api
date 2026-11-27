@@ -21,6 +21,15 @@ export const LINE_WAVE_EM = 0.03;
 export const LINE_WAVE_LENGTH_MM = 85;
 /** Largest tilt of a whole line (rise per mm of run). */
 export const LINE_TILT = 0.004;
+/**
+ * A hand never starts every line on one vertical: the start of a line
+ * wanders by up to this much (mm) to the right or left of the margin.
+ */
+export const LINE_START_SPREAD_MM = 1.1;
+/** Over this run from the margin (mm) the start shift fades out. */
+export const LINE_START_FADE_MM = 50;
+/** Up/down shift of a whole line, so line gaps differ (mm). */
+export const LINE_GAP_SPREAD_MM = 0.3;
 /** Share of joins where the pen is lifted inside a word. */
 export const PEN_LIFT_SHARE = 0.07;
 
@@ -87,6 +96,30 @@ export function lineDriftMm(
       Math.sin((2 * Math.PI * xMm) / length + phase * Math.PI) +
     LINE_TILT * tilt * xMm
   );
+}
+
+/**
+ * Shift of a point of a line (mm, y positive down the sheet): the start of
+ * the line wanders off the margin and fades back over the first
+ * `LINE_START_FADE_MM`, so the right edge stays where the layout put it;
+ * the whole line sits a little higher or lower than its neighbours.
+ */
+export function lineShiftMm(
+  seed: string,
+  pageNumber: number,
+  baselineYMm: number,
+  xMm: number,
+  marginXMm: number,
+): Point {
+  const [start = 0, gap = 0] = spread(
+    `${seed}:line-shift:${pageNumber}:${baselineYMm.toFixed(2)}`,
+    2,
+  );
+  const fade = Math.max(0, 1 - (xMm - marginXMm) / LINE_START_FADE_MM);
+  return {
+    xMm: LINE_START_SPREAD_MM * start * fade,
+    yMm: LINE_GAP_SPREAD_MM * gap,
+  };
 }
 
 /**

@@ -205,7 +205,15 @@ export function parsePlotterProfileConfiguration(
 
   requireKeys(
     profile.penControl,
-    ['mode', 'upPositionMm', 'downPositionMm', 'feedMmPerMinute'],
+    [
+      'mode',
+      'upPositionMm',
+      'downPositionMm',
+      'feedMmPerMinute',
+      ...(isObject(profile.penControl) && 'dynamics' in profile.penControl
+        ? ['dynamics']
+        : []),
+    ],
     'penControl',
   );
   const pen = profile.penControl!;
@@ -224,6 +232,31 @@ export function parsePlotterProfileConfiguration(
     'penControl.downPositionMm',
   );
   ensure(positive(pen.feedMmPerMinute), 'penControl.feedMmPerMinute');
+  if (pen.dynamics !== undefined) {
+    requireKeys(
+      pen.dynamics,
+      ['touchPositionMm', 'lightPositionMm', 'rampMm'],
+      'penControl.dynamics',
+    );
+    const { touchPositionMm, lightPositionMm, rampMm } = pen.dynamics;
+    const strictlyBetween = (value: number, a: number, b: number) =>
+      value > Math.min(a, b) && value < Math.max(a, b);
+    // up → touch → light → down, each one closer to the paper
+    ensure(
+      finite(touchPositionMm) &&
+        strictlyBetween(touchPositionMm, pen.upPositionMm, pen.downPositionMm),
+      'penControl.dynamics.touchPositionMm',
+    );
+    ensure(
+      finite(lightPositionMm) &&
+        strictlyBetween(lightPositionMm, touchPositionMm, pen.downPositionMm),
+      'penControl.dynamics.lightPositionMm',
+    );
+    ensure(
+      finite(rampMm) && rampMm >= 0 && rampMm <= 5,
+      'penControl.dynamics.rampMm',
+    );
+  }
 
   requireKeys(profile.feeds, ['rapidMmPerMinute', 'drawMmPerMinute'], 'feeds');
   const feeds = profile.feeds!;

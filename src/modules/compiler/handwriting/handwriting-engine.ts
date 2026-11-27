@@ -23,6 +23,7 @@ import {
   LEAD_IN_CUT_EM,
   letterVariation,
   lineDriftMm,
+  lineShiftMm,
   penLifted,
   smoothStroke,
 } from './natural-variation.js';
@@ -299,10 +300,18 @@ export class HandwritingEngine {
           );
           const varied = (point: { x: number; y: number }): Point => {
             const sheet = plainSheet(vary(point));
+            const shift = lineShiftMm(
+              seed,
+              page.pageNumber,
+              placement.baselineYMm,
+              plainSheet(point).xMm,
+              page.printableBounds.minX,
+            );
             return {
-              xMm: sheet.xMm,
+              xMm: sheet.xMm + shift.xMm,
               yMm:
                 sheet.yMm +
+                shift.yMm +
                 lineDriftMm(
                   seed,
                   page.pageNumber,

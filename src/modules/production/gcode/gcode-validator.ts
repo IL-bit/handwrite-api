@@ -6,6 +6,7 @@ import type {
 } from '../production.types.js';
 import { WorkspaceValidator } from '../workspace-validator.js';
 import { GCodeParser } from './gcode-parser.js';
+import { between } from './pen-dynamics.js';
 
 const POSITION_TOLERANCE_MM = 0.001;
 
@@ -22,6 +23,52 @@ function samePoint(left: Point, right: Point): boolean {
     Math.abs(left.xMm - right.xMm) <= POSITION_TOLERANCE_MM &&
     Math.abs(left.yMm - right.yMm) <= POSITION_TOLERANCE_MM
   );
+}
+
+/** Distance from `point` to the segment `a`–`b`. */
+function segmentDistance(point: Point, a: Point, b: Point): number {
+  const dx = b.xMm - a.xMm;
+  const dy = b.yMm - a.yMm;
+  const lengthSquared = dx * dx + dy * dy;
+  const t =
+    lengthSquared === 0
+      ? 0
+      : Math.max(
+          0,
+          Math.min(
+            1,
+            ((point.xMm - a.xMm) * dx + (point.yMm - a.yMm) * dy) /
+              lengthSquared,
+          ),
+        );
+  return Math.hypot(point.xMm - (a.xMm + dx * t), point.yMm - (a.yMm + dy * t));
+}
+
+/**
+ * `actual` without the points that are not in `expected` but lie on the
+ * expected segment they fall in. Anything else is left for the round-trip
+ * check to reject.
+ */
+function withoutPointsOn(actual: Point[], expected: Point[]): Point[] {
+  const kept: Point[] = [];
+  let next = 0;
+  for (const point of actual) {
+    const target = expected[next];
+    if (target !== undefined && samePoint(point, target)) {
+      kept.push(point);
+      next += 1;
+      continue;
+    }
+    const before = expected[next - 1];
+    if (
+      before !== undefined &&
+      target !== undefined &&
+      segmentDistance(point, before, target) <= POSITION_TOLERANCE_MM * 2
+    )
+      continue;
+    kept.push(point);
+  }
+  return kept;
 }
 
 @Injectable()
@@ -48,6 +95,15 @@ export class GCodeValidator {
     let current: Point | null = null;
     const actualDrawPoints: Point[][] = [];
     let activeStroke: Point[] | null = null;
+    const pen = profile.penControl;
+    const dynamics = pen.dynamics;
+    // depths at which the pen writes: one with plain plunges, a range with
+    // pen dynamics (from the landing height to full pressure)
+    const contactFrom = dynamics?.touchPositionMm ?? pen.downPositionMm;
+    const inContact = (z: number) =>
+      between(z, contactFrom, pen.downPositionMm) ||
+      Math.abs(z - contactFrom) <= POSITION_TOLERANCE_MM ||
+      Math.abs(z - pen.downPositionMm) <= POSITION_TOLERANCE_MM;
     for (const command of commands) {
       if (!profile.gcode.allowedCommands.includes(command.command)) {
         throw new Error('UNSUPPORTED_GCODE_COMMAND');
@@ -61,15 +117,27 @@ export class GCodeValidator {
         continue;
       }
       if (!millimeters || !absolute) throw new Error('GCODE_MODE_NOT_SET');
-      if (command.z !== undefined) {
-        if (command.x !== undefined || command.y !== undefined) {
+      if (
+        command.z !== undefined &&
+        (command.x !== undefined || command.y !== undefined)
+      ) {
+        // a draw move that also changes the pressure (pen dynamics only)
+        if (
+          dynamics === undefined ||
+          command.command !== 'G1' ||
+          command.x === undefined ||
+          command.y === undefined
+        ) {
           throw new Error('UNSUPPORTED_GCODE_COMMAND');
         }
+        if (!penDown) throw new Error('INVALID_DRAW_MOVE');
+        if (!inContact(command.z)) throw new Error('GCODE_Z_OUT_OF_RANGE');
+      } else if (command.z !== undefined) {
         if (
           command.feed === undefined ||
           !sameNumber(
             command.feed,
-            profile.penControl.feedMmPerMinute,
+            pen.feedMmPerMinute,
             profile.gcode.decimalPlaces,
           ) ||
           command.feed > profile.axisLimits.maxZFeedMmPerMinute
@@ -77,21 +145,17 @@ export class GCodeValidator {
           throw new Error('GCODE_FEED_OUT_OF_RANGE');
         }
         if (
-          Math.abs(command.z - profile.penControl.downPositionMm) <=
-          POSITION_TOLERANCE_MM
-        ) {
-          if (penDown || current === null) throw new Error('INVALID_PEN_STATE');
-          penDown = true;
-          activeStroke = [current];
-        } else if (
-          Math.abs(command.z - profile.penControl.upPositionMm) <=
-          POSITION_TOLERANCE_MM
+          Math.abs(command.z - pen.upPositionMm) <= POSITION_TOLERANCE_MM
         ) {
           if (penDown && activeStroke !== null) {
             actualDrawPoints.push(activeStroke);
           }
           penDown = false;
           activeStroke = null;
+        } else if (inContact(command.z)) {
+          if (penDown || current === null) throw new Error('INVALID_PEN_STATE');
+          penDown = true;
+          activeStroke = [current];
         } else {
           throw new Error('GCODE_Z_OUT_OF_RANGE');
         }
@@ -127,6 +191,15 @@ export class GCodeValidator {
       current = next;
     }
     if (penDown) throw new Error('FINAL_PEN_NOT_UP');
+    if (dynamics !== undefined) {
+      // pen dynamics add points where a landing or a lift ends; they lie on
+      // a segment of the stroke, so the line on the paper is unchanged
+      actualDrawPoints.forEach((stroke, strokeIndex) => {
+        const expected = expectedDrawPoints[strokeIndex];
+        if (expected !== undefined)
+          actualDrawPoints[strokeIndex] = withoutPointsOn(stroke, expected);
+      });
+    }
     if (
       actualDrawPoints.length !== expectedDrawPoints.length ||
       actualDrawPoints.some(

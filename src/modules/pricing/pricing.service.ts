@@ -104,21 +104,30 @@ export class PricingService {
       rules.roundingPolicy.scale,
       roundingMode,
     );
-    if (!rounded.equals(running)) {
+    if (rounded.isNegative()) {
+      throw new BadRequestException('price total cannot be negative');
+    }
+    // Every line is shown to the client at two decimals. Coefficients can
+    // leave sub-cent remainders on several lines at once, so the adjustment
+    // reconciles the displayed lines with the rounded total rather than
+    // with the unrounded running sum.
+    const displayedTotal = lineItems.reduce(
+      (total, item) => total.plus(item.amountAfterKgs),
+      ZERO,
+    );
+    const adjustment = rounded.minus(displayedTotal);
+    if (!adjustment.isZero()) {
       lineItems.push(
         this.line(
           'ROUNDING_ADJUSTMENT',
           `rounding:${rules.roundingPolicy.mode}:${rules.roundingPolicy.scale}`,
           '1',
-          rounded.minus(running),
-          rounded.minus(running).abs(),
-          rounded.minus(running),
+          adjustment,
+          adjustment.abs(),
+          adjustment,
           'Округление итоговой суммы',
         ),
       );
-    }
-    if (rounded.isNegative()) {
-      throw new BadRequestException('price total cannot be negative');
     }
     const lineItemTotal = lineItems.reduce(
       (total, item) => total.plus(item.amountAfterKgs),

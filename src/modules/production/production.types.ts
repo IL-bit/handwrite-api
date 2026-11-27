@@ -20,6 +20,19 @@ export interface MediaPlacement {
   isVerified: boolean;
 }
 
+/**
+ * How the pen moves like a hand (see `gcode/pen-dynamics.ts`). Z positions
+ * are machine coordinates between `upPositionMm` and `downPositionMm`.
+ */
+export interface PenDynamics {
+  /** Height the pen lands at and leaves from (just above the paper). */
+  touchPositionMm: number;
+  /** Depth on strokes going up the sheet (lighter than `downPositionMm`). */
+  lightPositionMm: number;
+  /** Length of the landing and the lift along the stroke (mm). */
+  rampMm: number;
+}
+
 export interface PlotterProfileConfiguration {
   schemaVersion: 1;
   units: 'MM';
@@ -35,6 +48,8 @@ export interface PlotterProfileConfiguration {
     upPositionMm: number;
     downPositionMm: number;
     feedMmPerMinute: number;
+    /** Pressure and landing on the move; absent = straight plunges. */
+    dynamics?: PenDynamics;
   };
   feeds: { rapidMmPerMinute: number; drawMmPerMinute: number };
   axisLimits: {
