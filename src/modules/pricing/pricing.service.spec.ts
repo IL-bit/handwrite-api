@@ -333,4 +333,40 @@ describe('PricingService', () => {
       ]),
     );
   });
+
+  it('keeps the breakdown equal to the total when coefficients leave sub-cent amounts', () => {
+    // Approved catalog: BASIC 15 KGS/page, system font ×1.1. An Express
+    // coefficient with four decimals makes the urgency line end in a
+    // half-cent, so each displayed line rounds up independently.
+    const rules: PricingRules = {
+      schemaVersion: 4,
+      quoteValidityMinutes: 60,
+      tariffPricesByVersion: { basic: '15' },
+      drawingPricePerExtraByTariffVersion: { basic: '12' },
+      handwritingCoefficients: { inter: '1.1' },
+      mediaPrices: { a4: '0' },
+      urgencyCoefficients: { STANDARD: '1', EXPRESS: '1.15' },
+      roundingPolicy: { mode: 'HALF_UP', scale: 2 },
+    };
+    const result = service.calculate(
+      input({
+        pageCount: 1,
+        tariffVersionId: 'basic',
+        handwritingProfileId: 'inter',
+        mediaTypeId: 'a4',
+        toolSelections: [],
+        contentCategories: [],
+        urgency: 'EXPRESS',
+        urgencyCoefficient: '1.15',
+      }),
+      rules,
+    );
+
+    expect(result.totalKgs).toBe('18.98');
+    const lineSum = result.lineItems.reduce(
+      (sum, item) => sum + Math.round(Number(item.amountAfterKgs) * 100),
+      0,
+    );
+    expect(lineSum).toBe(1898);
+  });
 });
