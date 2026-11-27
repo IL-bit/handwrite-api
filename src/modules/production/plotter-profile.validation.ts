@@ -258,7 +258,19 @@ export function parsePlotterProfileConfiguration(
     );
   }
 
-  requireKeys(profile.feeds, ['rapidMmPerMinute', 'drawMmPerMinute'], 'feeds');
+  const variableFeed =
+    isObject(profile.feeds) &&
+    ('drawMinMmPerMinute' in profile.feeds ||
+      'drawMaxMmPerMinute' in profile.feeds);
+  requireKeys(
+    profile.feeds,
+    [
+      'rapidMmPerMinute',
+      'drawMmPerMinute',
+      ...(variableFeed ? ['drawMinMmPerMinute', 'drawMaxMmPerMinute'] : []),
+    ],
+    'feeds',
+  );
   const feeds = profile.feeds!;
   ensure(positive(feeds.rapidMmPerMinute), 'feeds.rapidMmPerMinute');
   ensure(positive(feeds.drawMmPerMinute), 'feeds.drawMmPerMinute');
@@ -287,6 +299,19 @@ export function parsePlotterProfileConfiguration(
   );
   ensure(feeds.rapidMmPerMinute <= maxXyFeed, 'feeds.rapidMmPerMinute');
   ensure(feeds.drawMmPerMinute <= maxXyFeed, 'feeds.drawMmPerMinute');
+  if (variableFeed) {
+    ensure(
+      positive(feeds.drawMinMmPerMinute) &&
+        feeds.drawMinMmPerMinute <= feeds.drawMmPerMinute,
+      'feeds.drawMinMmPerMinute',
+    );
+    ensure(
+      positive(feeds.drawMaxMmPerMinute) &&
+        feeds.drawMaxMmPerMinute >= feeds.drawMmPerMinute &&
+        feeds.drawMaxMmPerMinute <= maxXyFeed,
+      'feeds.drawMaxMmPerMinute',
+    );
+  }
   ensure(
     pen.feedMmPerMinute <= limits.maxZFeedMmPerMinute,
     'penControl.feedMmPerMinute',

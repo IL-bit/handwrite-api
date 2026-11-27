@@ -48,7 +48,9 @@ export function penStroke(
   for (let index = 1; index < points.length; index += 1) {
     const a = points[index - 1]!;
     const b = points[index]!;
-    lengths.push(lengths[index - 1]! + Math.hypot(b.xMm - a.xMm, b.yMm - a.yMm));
+    lengths.push(
+      lengths[index - 1]! + Math.hypot(b.xMm - a.xMm, b.yMm - a.yMm),
+    );
   }
   const total = lengths.at(-1)!;
   const ramp = Math.min(dynamics.rampMm, total * RAMP_SHARE);

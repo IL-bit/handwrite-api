@@ -5,6 +5,7 @@ import { GCodeGenerator, formatNumber } from './gcode-generator.js';
 import { GCodeParser } from './gcode-parser.js';
 import { GCodeValidator } from './gcode-validator.js';
 import { penStroke } from './pen-dynamics.js';
+import { strokeFeeds } from './feed-dynamics.js';
 import { parsePlotterProfileConfiguration } from '../plotter-profile.validation.js';
 
 describe('production G-code', () => {
@@ -95,15 +96,13 @@ describe('production G-code', () => {
     const strokeCommands: ToolpathCommand[] = [
       { kind: 'MOVE_RAPID', pageNumber: 1, toolId: 'blue', point: stroke[0]! },
       { kind: 'PEN_DOWN', pageNumber: 1, toolId: 'blue' },
-      ...stroke.slice(1).map(
-        (point): ToolpathCommand => ({
-          kind: 'MOVE_DRAW',
-          pageNumber: 1,
-          toolId: 'blue',
-          sourceId: 'stroke-1',
-          point,
-        }),
-      ),
+      ...stroke.slice(1).map((point): ToolpathCommand => ({
+        kind: 'MOVE_DRAW',
+        pageNumber: 1,
+        toolId: 'blue',
+        sourceId: 'stroke-1',
+        point,
+      })),
       { kind: 'PEN_UP', pageNumber: 1, toolId: 'blue' },
     ];
 
@@ -183,6 +182,99 @@ describe('production G-code', () => {
       const wrong = structuredClone(dynamic);
       wrong.penControl.dynamics!.lightPositionMm = 0.5;
       expect(() => parsePlotterProfileConfiguration(wrong)).toThrow();
+    });
+  });
+
+  describe('variable feed', () => {
+    // test profile: draw feed 600, axes up to well above that
+    const variable = createTestPlotterProfile();
+    variable.feeds = {
+      ...variable.feeds,
+      drawMinMmPerMinute: 400,
+      drawMaxMmPerMinute: 700,
+    };
+    // a long straight run, then a sharp corner, then a tight curl
+    const stroke = [
+      { xMm: 10, yMm: 20 },
+      { xMm: 15, yMm: 20 },
+      { xMm: 20, yMm: 20 },
+      { xMm: 20, yMm: 25 },
+      { xMm: 20.3, yMm: 25.2 },
+      { xMm: 20.5, yMm: 25.1 },
+      { xMm: 20.6, yMm: 24.8 },
+    ];
+    const strokeCommands: ToolpathCommand[] = [
+      { kind: 'MOVE_RAPID', pageNumber: 1, toolId: 'blue', point: stroke[0]! },
+      { kind: 'PEN_DOWN', pageNumber: 1, toolId: 'blue' },
+      ...stroke.slice(1).map((point): ToolpathCommand => ({
+        kind: 'MOVE_DRAW',
+        pageNumber: 1,
+        toolId: 'blue',
+        sourceId: 'stroke-1',
+        point,
+      })),
+      { kind: 'PEN_UP', pageNumber: 1, toolId: 'blue' },
+    ];
+
+    it('speeds up on straight runs and slows down in corners and curls', () => {
+      const feeds = strokeFeeds(stroke, 600, 400, 700);
+      expect(feeds[1]).toBeGreaterThan(600);
+      // the segments on both sides of the corner at (20, 20)
+      expect(feeds[2]).toBeLessThan(600);
+      expect(feeds[3]).toBeLessThan(600);
+      expect(feeds.at(-1)).toBeLessThan(600);
+      for (const feed of feeds.slice(1)) {
+        expect(feed).toBeGreaterThanOrEqual(400);
+        expect(feed).toBeLessThanOrEqual(700);
+      }
+    });
+
+    it('writes the feeds and passes the validator', () => {
+      const body = generator.generate(strokeCommands, variable);
+      const feeds = new Set(
+        parser
+          .parse(body, 3)
+          .filter(
+            (command) => command.x !== undefined && command.command === 'G1',
+          )
+          .map((command) => command.feed),
+      );
+      expect(feeds.size).toBeGreaterThan(1);
+      expect(() =>
+        validator.validate(body, variable, placement, [stroke], 100, 10_000),
+      ).not.toThrow();
+      expect(() => parsePlotterProfileConfiguration(variable)).not.toThrow();
+    });
+
+    it('keeps one feed without bounds and rejects bad bounds', () => {
+      const body = generator.generate(strokeCommands, profile);
+      expect(
+        new Set(
+          parser
+            .parse(body, 3)
+            .filter(
+              (command) => command.x !== undefined && command.command === 'G1',
+            )
+            .map((command) => command.feed),
+        ),
+      ).toEqual(new Set([600]));
+      // a variable-feed file on a one-feed profile is rejected
+      expect(() =>
+        validator.validate(
+          generator.generate(strokeCommands, variable),
+          profile,
+          placement,
+          [stroke],
+          100,
+          10_000,
+        ),
+      ).toThrow('INVALID_DRAW_MOVE');
+      const wrong = structuredClone(variable);
+      wrong.feeds.drawMaxMmPerMinute = 500;
+      expect(() => parsePlotterProfileConfiguration(wrong)).toThrow();
+      const half = structuredClone(variable);
+      delete half.feeds.drawMaxMmPerMinute;
+      expect(() => parsePlotterProfileConfiguration(half)).toThrow();
     });
   });
 });

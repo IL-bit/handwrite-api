@@ -51,7 +51,16 @@ export interface PlotterProfileConfiguration {
     /** Pressure and landing on the move; absent = straight plunges. */
     dynamics?: PenDynamics;
   };
-  feeds: { rapidMmPerMinute: number; drawMmPerMinute: number };
+  feeds: {
+    rapidMmPerMinute: number;
+    drawMmPerMinute: number;
+    /**
+     * Both set: the draw feed changes with the stroke like a hand's speed
+     * (`gcode/feed-dynamics.ts`) within these bounds; absent: one feed.
+     */
+    drawMinMmPerMinute?: number;
+    drawMaxMmPerMinute?: number;
+  };
   axisLimits: {
     maxXFeedMmPerMinute: number;
     maxYFeedMmPerMinute: number;
