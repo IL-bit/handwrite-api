@@ -678,9 +678,16 @@ export class PageLayoutEngine {
           const characters = [...segment].map((character) =>
             character === '\t' ? ' ' : character,
           );
+          // the hand writes the start and the end of a word differently
+          const wordLength = characters.filter(
+            (character) => character !== ' ',
+          ).length;
+          let wordIndex = 0;
           const emit = (character: string, placed: Placement) => {
             if (character === ' ') return;
             glyphIndex += 1;
+            const word = { index: wordIndex, length: wordLength };
+            wordIndex += 1;
             pending.push({
               id: `glyph:${glyphIndex}`,
               character,
@@ -695,6 +702,7 @@ export class PageLayoutEngine {
                 : { variantId: placed.variantId }),
               ...(placed.joinPrevious ? { joinPrevious: true } : {}),
               ...(baselineShiftMm === 0 ? {} : { baselineShiftMm }),
+              word,
             });
             lineEmBottomMm = Math.max(
               lineEmBottomMm,

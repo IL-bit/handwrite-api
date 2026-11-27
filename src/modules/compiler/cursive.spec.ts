@@ -352,9 +352,14 @@ describe('cursive («пропись») compilation', () => {
         ),
       ),
     ).toBeGreaterThan(0.005);
-    // print text is written as laid out
+    // print text of a traced hand varies too, the same way every time
     const print = compile('мама', undefined, asset, true);
-    expect(print.strokes).toEqual(compile('мама', undefined, asset).strokes);
+    expect(print.strokes).toEqual(
+      compile('мама', undefined, asset, true).strokes,
+    );
+    expect(print.strokes).not.toEqual(
+      compile('мама', undefined, asset).strokes,
+    );
   });
 
   it('reads «<», «>» and «&» written in Word as themselves', () => {

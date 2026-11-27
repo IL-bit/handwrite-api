@@ -337,6 +337,8 @@ export interface LayoutGlyph {
   variantId?: string;
   /** Cursive layout only: joined to the previous glyph of the word. */
   joinPrevious?: boolean;
+  /** Place of the glyph in its word (0-based) and the word's length. */
+  word?: { index: number; length: number };
 }
 
 /** A picture placed on the page: its pen lines in sheet mm. */
