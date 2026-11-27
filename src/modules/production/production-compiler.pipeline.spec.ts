@@ -233,7 +233,7 @@ describe('PAID → compilation COMPLETED → READY_TO_PRINT with NC (X+ / Y−)'
         origin: 'SHEET_TOP_LEFT',
         description: 'Оси: X+ / Y−, ноль — верхний левый угол листа',
       });
-      expect(manifest.generatorVersion).toBe('grbl-lines-v2');
+      expect(manifest.generatorVersion).toBe('grbl-lines-v3');
 
       expect(
         productionArtifactFilename('HW-1001', {
