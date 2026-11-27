@@ -96,6 +96,15 @@ export class GCodeValidator {
     const actualDrawPoints: Point[][] = [];
     let activeStroke: Point[] | null = null;
     const pen = profile.penControl;
+    const { drawMmPerMinute, drawMinMmPerMinute, drawMaxMmPerMinute } =
+      profile.feeds;
+    const step = 10 ** -profile.gcode.decimalPlaces;
+    // one draw feed, or any feed within the profile's bounds
+    const drawFeedAllowed = (feed: number) =>
+      drawMinMmPerMinute === undefined || drawMaxMmPerMinute === undefined
+        ? sameNumber(feed, drawMmPerMinute, profile.gcode.decimalPlaces)
+        : feed >= drawMinMmPerMinute - step &&
+          feed <= drawMaxMmPerMinute + step;
     const dynamics = pen.dynamics;
     // depths at which the pen writes: one with plain plunges, a range with
     // pen dynamics (from the landing height to full pressure)
@@ -144,9 +153,7 @@ export class GCodeValidator {
         ) {
           throw new Error('GCODE_FEED_OUT_OF_RANGE');
         }
-        if (
-          Math.abs(command.z - pen.upPositionMm) <= POSITION_TOLERANCE_MM
-        ) {
+        if (Math.abs(command.z - pen.upPositionMm) <= POSITION_TOLERANCE_MM) {
           if (penDown && activeStroke !== null) {
             actualDrawPoints.push(activeStroke);
           }
@@ -178,11 +185,7 @@ export class GCodeValidator {
         if (
           !penDown ||
           command.feed === undefined ||
-          !sameNumber(
-            command.feed,
-            profile.feeds.drawMmPerMinute,
-            profile.gcode.decimalPlaces,
-          )
+          !drawFeedAllowed(command.feed)
         ) {
           throw new Error('INVALID_DRAW_MOVE');
         }

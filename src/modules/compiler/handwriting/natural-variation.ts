@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Point } from '../compilation.types.js';
+import { type LetterContext, NEUTRAL_CONTEXT } from './letter-variety.js';
 
 /**
  * «Пропись» from one template sample per letter repeats every letter
@@ -15,10 +16,22 @@ export const LETTER_SHEAR_SPREAD = 0.045;
 export const LETTER_RISE_SPREAD = 0.025;
 /** Smooth wobble of the letter's own shape (em). */
 export const SHAPE_WOBBLE_EM = 0.008;
-/** How far a line drifts up/down along its length (em). */
-export const LINE_WAVE_EM = 0.03;
-/** Length of one drift wave along the line (mm). */
-export const LINE_WAVE_LENGTH_MM = 85;
+/**
+ * Slow bend of the whole letter (em): a stroke comes out a little steeper,
+ * a crossbar a little lower, a bowl rounder. Its wave is about a letter
+ * long, so it changes the shape, not the outline.
+ */
+export const SHAPE_BEND_EM = 0.022;
+/**
+ * The baseline floats up and down along the line: smooth noise of two
+ * scales (mm, largest shift either way). A long swell ...
+ */
+export const BASELINE_SWELL_MM = 0.3;
+/** ... over about this run (mm), */
+export const BASELINE_SWELL_LENGTH_MM = 55;
+/** and a short ripple of a few letters. */
+export const BASELINE_RIPPLE_MM = 0.12;
+export const BASELINE_RIPPLE_LENGTH_MM = 14;
 /** Largest tilt of a whole line (rise per mm of run). */
 export const LINE_TILT = 0.004;
 /**
@@ -30,8 +43,12 @@ export const LINE_START_SPREAD_MM = 1.1;
 export const LINE_START_FADE_MM = 50;
 /** Up/down shift of a whole line, so line gaps differ (mm). */
 export const LINE_GAP_SPREAD_MM = 0.3;
-/** Share of joins where the pen is lifted inside a word. */
-export const PEN_LIFT_SHARE = 0.07;
+/** Share of joins where the pen is lifted inside a long word ... */
+export const PEN_LIFT_SHARE = 0.13;
+/** ... and inside a short one (a hand rarely breaks «и», «что»). */
+export const SHORT_WORD_PEN_LIFT_SHARE = 0.03;
+/** A word with this many letters or more is a long one. */
+export const PEN_LIFT_WORD_LETTERS = 5;
 
 /** Longest part of a lead-in cut away to meet a high tail (em). */
 export const LEAD_IN_CUT_EM = 0.3;
@@ -77,7 +94,31 @@ export function samplePick(key: string): number {
   return createHash('sha256').update(key).digest().readUInt32BE(0);
 }
 
-/** Up/down drift of a line at `xMm` (mm, positive is down the sheet). */
+/** Smooth noise in [-1, 1] at `t` (lattice steps), one value per step. */
+const noiseLattice = new Map<string, number>();
+function latticeValue(key: string, step: number): number {
+  const id = `${key}:${step}`;
+  let value = noiseLattice.get(id);
+  if (value === undefined) {
+    if (noiseLattice.size > 50_000) noiseLattice.clear();
+    [value = 0] = spread(id, 1);
+    noiseLattice.set(id, value);
+  }
+  return value;
+}
+export function smoothNoise(key: string, t: number): number {
+  const step = Math.floor(t);
+  const f = t - step;
+  // smoothstep keeps the slope continuous at the lattice points
+  const w = f * f * (3 - 2 * f);
+  return latticeValue(key, step) * (1 - w) + latticeValue(key, step + 1) * w;
+}
+
+/**
+ * Up/down drift of a line at `xMm` (mm, positive is down the sheet): the
+ * baseline floats on smooth noise of two scales and the whole line tilts a
+ * little. Scaled to the letter size against the 7 mm reference em.
+ */
 export function lineDriftMm(
   seed: string,
   pageNumber: number,
@@ -85,15 +126,15 @@ export function lineDriftMm(
   xMm: number,
   emMm: number,
 ): number {
-  const [phase = 0, tilt = 0, waveLength = 0] = spread(
-    `${seed}:line:${pageNumber}:${baselineYMm.toFixed(2)}`,
-    3,
-  );
-  const length = LINE_WAVE_LENGTH_MM * (1 + 0.3 * waveLength);
+  const key = `${seed}:line:${pageNumber}:${baselineYMm.toFixed(2)}`;
+  const [tilt = 0] = spread(key, 1);
+  const size = Math.min(1.5, Math.max(0.5, emMm / 7));
   return (
-    LINE_WAVE_EM *
-      emMm *
-      Math.sin((2 * Math.PI * xMm) / length + phase * Math.PI) +
+    size *
+      (BASELINE_SWELL_MM *
+        smoothNoise(`${key}:swell`, xMm / BASELINE_SWELL_LENGTH_MM) +
+        BASELINE_RIPPLE_MM *
+          smoothNoise(`${key}:ripple`, xMm / BASELINE_RIPPLE_LENGTH_MM)) +
     LINE_TILT * tilt * xMm
   );
 }
@@ -131,13 +172,23 @@ export function letterVariation(
   key: string,
   unitsPerEm: number,
   pivot: { x: number; y: number },
+  context: LetterContext = NEUTRAL_CONTEXT,
 ): (point: { x: number; y: number }) => { x: number; y: number } {
   const [scale = 0, shear = 0, rise = 0, fx = 0, fy = 0, px = 0, py = 0] =
     spread(key, 7);
-  const k = 1 + LETTER_SCALE_SPREAD * scale;
-  const s = LETTER_SHEAR_SPREAD * shear;
-  const dy = LETTER_RISE_SPREAD * rise * unitsPerEm;
-  const wobble = SHAPE_WOBBLE_EM * unitsPerEm;
+  const [bx = 0, by = 0, bpx = 0, bpy = 0, bdx = 0, bdy = 0] = spread(
+    `${key}:bend`,
+    6,
+  );
+  const amount = context.amount;
+  const k = 1 + LETTER_SCALE_SPREAD * amount * scale + context.scaleBias;
+  const s = LETTER_SHEAR_SPREAD * amount * shear + context.shearBias;
+  const dy = LETTER_RISE_SPREAD * amount * rise * unitsPerEm;
+  const wobble = SHAPE_WOBBLE_EM * amount * unitsPerEm;
+  const bend = SHAPE_BEND_EM * amount * unitsPerEm;
+  // a wave about one letter long, along a direction of its own
+  const bendFrequencyX = (2 * Math.PI) / (unitsPerEm * (0.9 + 0.3 * bx));
+  const bendFrequencyY = (2 * Math.PI) / (unitsPerEm * (0.9 + 0.3 * by));
   // a wave about a third of the letter long: bends strokes, keeps loops
   const frequencyX = (2 * Math.PI) / (unitsPerEm * (0.3 + 0.1 * fx));
   const frequencyY = (2 * Math.PI) / (unitsPerEm * (0.3 + 0.1 * fy));
@@ -148,16 +199,32 @@ export function letterVariation(
       x:
         x -
         s * (y - pivot.y) +
-        wobble * Math.sin(point.y * frequencyY + px * Math.PI),
-      y: y + dy + wobble * Math.sin(point.x * frequencyX + py * Math.PI),
+        wobble * Math.sin(point.y * frequencyY + px * Math.PI) +
+        bend * bdx * Math.sin(point.y * bendFrequencyY + bpy * Math.PI),
+      y:
+        y +
+        dy +
+        wobble * Math.sin(point.x * frequencyX + py * Math.PI) +
+        bend * bdy * Math.sin(point.x * bendFrequencyX + bpx * Math.PI),
     };
   };
 }
 
-/** Whether the pen is lifted before this join (deterministic per letter). */
-export function penLifted(seed: string, placementId: string): boolean {
+/**
+ * Whether the pen is lifted before this join (deterministic per letter):
+ * a hand breaks long words now and then, short ones hardly ever.
+ */
+export function penLifted(
+  seed: string,
+  placementId: string,
+  wordLength?: number,
+): boolean {
   const [value = 0] = spread(`${seed}:lift:${placementId}`, 1);
-  return (value + 1) / 2 < PEN_LIFT_SHARE;
+  const share =
+    wordLength === undefined || wordLength >= PEN_LIFT_WORD_LETTERS
+      ? PEN_LIFT_SHARE
+      : SHORT_WORD_PEN_LIFT_SHARE;
+  return (value + 1) / 2 < share;
 }
 
 /**

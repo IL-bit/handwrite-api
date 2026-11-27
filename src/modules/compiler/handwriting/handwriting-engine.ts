@@ -26,7 +26,18 @@ import {
   lineShiftMm,
   penLifted,
   smoothStroke,
+  spread,
 } from './natural-variation.js';
+import {
+  BLEND_MAX_SHARE,
+  BLEND_MIN_SHARE,
+  blendPartners,
+  blendVariants,
+  fatigue,
+  isTracedHand,
+  letterContext,
+  varyLoops,
+} from './letter-variety.js';
 import { GLYPH_SIMPLIFY_MM, simplifyPoints } from './simplify-points.js';
 
 type Bounds = { minX: number; minY: number; maxX: number; maxY: number };
@@ -222,9 +233,11 @@ function variantFor(glyph: HandwritingGlyph, seed: string, sourceId: string) {
 @Injectable()
 export class HandwritingEngine {
   /**
-   * `naturalVariation` (on by default) gives «пропись» the drift of a hand:
-   * letters vary a little in size, lean, height and shape, lines wave, and
-   * the pen is now and then lifted inside a word. Print text is unchanged.
+   * `naturalVariation` (on by default) gives the writing the drift of a
+   * hand: no letter is written as its stored sample (see
+   * `letter-variety.ts`), the baseline floats, and the pen is now and then
+   * lifted inside a long word. It applies to «пропись» and to the print
+   * text of a traced hand; an outline font is written as it is.
    */
   vectorize(
     layout: PageLayout,
@@ -233,6 +246,7 @@ export class HandwritingEngine {
     options: { naturalVariation?: boolean } = {},
   ): StrokeGroup[] {
     const naturalVariation = options.naturalVariation ?? true;
+    const tracedHand = isTracedHand(asset.glyphs);
     const glyphs = new Map(
       asset.glyphs.map((glyph) => [glyph.unicodeSequence, glyph]),
     );
@@ -250,7 +264,7 @@ export class HandwritingEngine {
             placement.sourceReference,
           );
         }
-        const variant =
+        let variant =
           placement.variantId === undefined
             ? variantFor(glyph, seed, placement.id)
             : glyph.variants.find(
@@ -258,6 +272,47 @@ export class HandwritingEngine {
               );
         if (variant === undefined)
           throw new CompilationError('MISSING_GLYPH_VARIANT');
+        const joined =
+          placement.variantId !== undefined && variant.cursive !== undefined;
+        // the letter varies when it is joined writing or a traced hand
+        const varies = naturalVariation && (joined || tracedHand);
+        if (varies) {
+          // a shape between two samples of the letter
+          const partners = blendPartners(
+            variant,
+            joined ? glyph.variants : printVariants(glyph),
+          );
+          if (partners.length > 0) {
+            const [pick = 0, share = 0] = spread(
+              `${seed}:blend:${placement.id}`,
+              2,
+            );
+            const partner =
+              partners[
+                Math.min(
+                  partners.length - 1,
+                  Math.floor(((pick + 1) / 2) * partners.length),
+                )
+              ]!;
+            variant =
+              blendVariants(
+                variant,
+                partner,
+                BLEND_MIN_SHARE +
+                  ((BLEND_MAX_SHARE - BLEND_MIN_SHARE) * (share + 1)) / 2,
+                asset.unitsPerEm,
+              ) ?? variant;
+          }
+        }
+        const bounds = page.printableBounds;
+        const context = letterContext(
+          fatigue(
+            page.pageNumber,
+            (placement.baselineYMm - bounds.minY) /
+              Math.max(1, bounds.maxY - bounds.minY),
+          ),
+          placement.word,
+        );
         const scale = placement.heightMm / asset.unitsPerEm;
         const plainSheet = (point: { x: number; y: number }): Point => ({
           xMm: placement.xMm + point.x * scale,
@@ -280,9 +335,15 @@ export class HandwritingEngine {
                 asset.unitsPerEm,
               )
             : null;
-        const sourceStrokes = written?.strokes ?? variant.strokes;
+        const sourceStrokes = varies
+          ? varyLoops(
+              written?.strokes ?? variant.strokes,
+              `${seed}:letter:${placement.id}`,
+              context.amount,
+            )
+          : (written?.strokes ?? variant.strokes);
         let toSheet = plainSheet;
-        if (naturalVariation && written !== null) {
+        if (varies) {
           // the letter varies around the bottom of its ink; the line drifts
           let minX = Number.POSITIVE_INFINITY;
           let maxX = Number.NEGATIVE_INFINITY;
@@ -297,6 +358,7 @@ export class HandwritingEngine {
             `${seed}:letter:${placement.id}`,
             asset.unitsPerEm,
             { x: (minX + maxX) / 2, y: Math.min(maxY, asset.unitsPerEm) },
+            context,
           );
           const varied = (point: { x: number; y: number }): Point => {
             const sheet = plainSheet(vary(point));
@@ -334,7 +396,9 @@ export class HandwritingEngine {
         );
         const reachMm = placement.heightMm * ANCHOR_REACH_EM;
         if (placement.joinPrevious === true && previousExit !== null) {
-          const lifted = naturalVariation && penLifted(seed, placement.id);
+          const lifted =
+            naturalVariation &&
+            penLifted(seed, placement.id, placement.word?.length);
           let entry =
             written?.entry === undefined ? null : toSheet(written.entry);
           // the lead-in starts at the height of the tail (as laid out)
