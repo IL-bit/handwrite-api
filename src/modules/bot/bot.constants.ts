@@ -24,6 +24,8 @@ export const BOT_CALLBACKS = {
   ADMIN_DELIVERY: 'admin:delivery',
   ADMIN_SUPPORT: 'admin:support',
   ADMIN_SYSTEM: 'admin:system',
+  ADMIN_PURGE_OWN_ORDERS: 'admin:purge-own',
+  ADMIN_PURGE_OWN_ORDERS_CONFIRM: 'admin:purge-own:confirm',
   ADMIN_TARIFFS: 'admin:tariffs',
   ADMIN_TARIFF_CREATE: 'admin:tariff:new',
   ADMIN_CATALOG_READINESS: 'admin:catalog:readiness',
