@@ -171,6 +171,7 @@ import {
   PAYMENT_TERMS_VERSION,
 } from './bot.constants.js';
 import { TelegramAdminGuard } from './guards/telegram-admin.guard.js';
+import { OwnOrdersPurgeService } from '../orders/own-orders-purge.service.js';
 import { createAdminMenu } from './keyboards/admin-menu.keyboard.js';
 import {
   networkErrorCode,
@@ -738,6 +739,7 @@ export class BotService {
     private readonly exchangeRates?: ManualExchangeRateService,
     @Optional() private readonly plotterProfiles?: PlotterProfileService,
     @Optional() private readonly orderPreview?: OrderPreviewService,
+    @Optional() private readonly ownOrdersPurge?: OwnOrdersPurgeService,
   ) {
     this.documentMaxSize =
       config?.get('DOCUMENT_MAX_SIZE_BYTES', { infer: true }) ?? 20_000_000;
@@ -1969,6 +1971,16 @@ export class BotService {
           return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
         }
         return this.showSystemStatus(update);
+      case BOT_CALLBACKS.ADMIN_PURGE_OWN_ORDERS:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.showPurgeOwnOrders(update, user);
+      case BOT_CALLBACKS.ADMIN_PURGE_OWN_ORDERS_CONFIRM:
+        if (!(await this.adminGuard.canActivate(user.telegramId))) {
+          return this.acknowledge(update, BOT_MESSAGES.ADMIN_DENIED);
+        }
+        return this.purgeOwnOrders(update, user);
       default:
         return this.acknowledge(update, BOT_MESSAGES.UNKNOWN);
     }
@@ -5561,6 +5573,79 @@ export class BotService {
         ? `×${value}`
         : formatKgs(value)
       : 'не настроено';
+  }
+
+  /** Confirmation before the administrator wipes their own orders. */
+  private async showPurgeOwnOrders(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.ownOrdersPurge === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const count = await this.ownOrdersPurge.countOwn(user);
+    if (count === 0) {
+      return this.screen(
+        update,
+        '<b>🧹 Удалить мои заказы</b>\n\nУ вас нет своих заказов — удалять нечего.',
+        navigationKeyboard([], BOT_CALLBACKS.ADMIN_OPEN),
+      );
+    }
+    return this.screen(
+      update,
+      [
+        '<b>🧹 Удалить мои заказы</b>',
+        '',
+        `Будет удалено ваших заказов: <b>${count}</b>.`,
+        'Вместе с ними удалятся файлы, анализы, счета и оплаты, компиляции, производственные задания, архивы и выдачи этих заказов.',
+        '',
+        'Заказы других клиентов не затрагиваются.',
+        '',
+        '<b>⚠️ Действие необратимо.</b>',
+      ].join('\n'),
+      navigationKeyboard(
+        [
+          [
+            {
+              text: `🗑 Да, удалить ${count}`,
+              callback_data: BOT_CALLBACKS.ADMIN_PURGE_OWN_ORDERS_CONFIRM,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
+    );
+  }
+
+  private async purgeOwnOrders(
+    update: ParsedBotUpdate,
+    user: User,
+  ): Promise<BotResponse> {
+    if (this.ownOrdersPurge === undefined) {
+      return this.reply(update, BOT_MESSAGES.TEMPORARY_ERROR);
+    }
+    const result = await this.ownOrdersPurge.purgeOwn(user);
+    // the session may still point at a deleted order
+    await this.clearSession(user.id);
+    this.logger.info(
+      { userId: user.id, orders: result.orders },
+      'Administrator purged own orders',
+    );
+    return this.screen(
+      update,
+      `<b>✅ Заказы удалены</b>\n\nУдалено ваших заказов: <b>${result.orders}</b>.\nТеперь свои шрифты можно удалить в разделе «Мои шрифты».`,
+      navigationKeyboard(
+        [
+          [
+            {
+              text: '✍️ Мои шрифты',
+              callback_data: BOT_CALLBACKS.MY_HANDWRITINGS,
+            },
+          ],
+        ],
+        BOT_CALLBACKS.ADMIN_OPEN,
+      ),
+    );
   }
 
   /**

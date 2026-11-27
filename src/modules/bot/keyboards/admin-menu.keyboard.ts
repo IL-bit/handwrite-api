@@ -46,6 +46,12 @@ export function createAdminMenu(): BotInlineKeyboard {
           callback_data: BOT_CALLBACKS.ADMIN_SYSTEM,
         },
       ],
+      [
+        {
+          text: '🧹 Удалить мои заказы',
+          callback_data: BOT_CALLBACKS.ADMIN_PURGE_OWN_ORDERS,
+        },
+      ],
       [{ text: '🏠 Клиентское меню', callback_data: BOT_CALLBACKS.ADMIN_BACK }],
     ],
   };
