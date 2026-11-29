@@ -54,6 +54,11 @@ function inside(points: readonly Point[], bounds: Bounds): boolean {
   );
 }
 
+/** Least gap between the ink of two joined letters (em). */
+export const LETTER_GAP_EM = 0.015;
+/** Push of the line taken back at each space between words (em). */
+export const PUSH_ABSORB_EM = 0.15;
+
 const MAX_ASSET_GLYPHS = 512;
 const MAX_VARIANTS_PER_GLYPH = 8;
 const MAX_STROKES_PER_GLYPH = 256;
@@ -262,6 +267,11 @@ export class HandwritingEngine {
       let previousExitFontY: number | null = null;
       // id of the first letter of the word being written
       let wordStart: string | null = null;
+      // how far the line is moved right so letters do not run into each
+      // other (mm), the line it belongs to and the right of the last letter
+      let pushMm = 0;
+      let pushLine: number | null = null;
+      let previousRight: number | null = null;
       for (const placement of page.glyphs) {
         const glyph = glyphs.get(placement.character);
         if (glyph === undefined) {
@@ -403,9 +413,57 @@ export class HandwritingEngine {
           )
             toSheet = varied;
         }
+        // Varied letters (a blend of two samples, leaning, larger) may run
+        // into the letter before them, which the layout cannot know: such a
+        // letter moves right, and so does the rest of the line, until the
+        // spaces between words take the shift back.
+        if (placement.baselineYMm !== pushLine) {
+          pushLine = placement.baselineYMm;
+          pushMm = 0;
+          previousRight = null;
+        }
+        if (placement.word?.index === 0)
+          pushMm = Math.max(0, pushMm - PUSH_ABSORB_EM * placement.heightMm);
+        {
+          const base = toSheet;
+          let push = pushMm;
+          if (placement.joinPrevious === true && previousRight !== null) {
+            let minInk = Number.POSITIVE_INFINITY;
+            for (const stroke of sourceStrokes)
+              for (const point of stroke.points)
+                minInk = Math.min(minInk, base(point).xMm + push);
+            const need =
+              previousRight + LETTER_GAP_EM * placement.heightMm - minInk;
+            if (need > 0) push += need;
+          }
+          const pushed =
+            (shift: number) => (point: { x: number; y: number }) => {
+              const sheet = base(point);
+              return { xMm: sheet.xMm + shift, yMm: sheet.yMm };
+            };
+          // a push that leaves the printable area is not made
+          if (
+            push > 0 &&
+            !sourceStrokes.every((stroke) =>
+              inside(stroke.points.map(pushed(push)), page.printableBounds),
+            )
+          )
+            push = 0;
+          pushMm = push;
+          if (push > 0) toSheet = pushed(push);
+        }
         const sheetStrokes = sourceStrokes.map((stroke) =>
           stroke.points.map(toSheet),
         );
+        // the next letter keeps clear of this one
+        let letterRight: number | null = null;
+        for (const points of sheetStrokes)
+          for (const point of points)
+            letterRight =
+              letterRight === null
+                ? point.xMm
+                : Math.max(letterRight, point.xMm);
+        previousRight = letterRight;
         const reachMm = placement.heightMm * ANCHOR_REACH_EM;
         if (placement.joinPrevious === true && previousExit !== null) {
           const lifted =

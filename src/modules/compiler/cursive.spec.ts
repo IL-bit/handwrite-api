@@ -304,6 +304,63 @@ describe('cursive («пропись») compilation', () => {
     ).toHaveLength(2);
   });
 
+  it('keeps the ink of varied joined letters clear of the letter before', () => {
+    // two samples of a letter of different width: the blend of them is
+    // wider than the sample the layout placed
+    const base = templateCursiveAsset();
+    const asset: HandwritingAsset = {
+      ...base,
+      glyphs: base.glyphs.map((glyph) => {
+        const sample = glyph.variants.find((v) => v.cursive !== undefined);
+        if (sample === undefined) return glyph;
+        const widen = (point: { x: number; y: number }) => ({
+          x: 300 + (point.x - 300) * 1.8,
+          y: point.y,
+        });
+        const wide: HandwritingGlyphVariant = {
+          id: 'cursive-2',
+          strokes: sample.strokes.map((stroke) => ({
+            ...stroke,
+            points: stroke.points.map(widen),
+          })),
+          cursive: {
+            ...sample.cursive,
+            ...(sample.cursive!.entry === undefined
+              ? {}
+              : { entry: widen(sample.cursive!.entry) }),
+            ...(sample.cursive!.exit === undefined
+              ? {}
+              : { exit: widen(sample.cursive!.exit) }),
+          },
+        };
+        return { ...glyph, variants: [...glyph.variants, wide] };
+      }),
+    };
+    const { glyphs, strokes } = compile(
+      'мама мыла раму мама мыла раму',
+      'CURSIVE',
+      asset,
+      true,
+    );
+    const extent = new Map<string, { min: number; max: number }>();
+    for (const stroke of strokes) {
+      if (stroke.sourceId.endsWith(':connector')) continue;
+      const id = stroke.sourceId.split(':stroke:')[0]!;
+      const e = extent.get(id) ?? { min: Infinity, max: -Infinity };
+      for (const point of stroke.points) {
+        e.min = Math.min(e.min, point.xMm);
+        e.max = Math.max(e.max, point.xMm);
+      }
+      extent.set(id, e);
+    }
+    for (let index = 1; index < glyphs.length; index += 1) {
+      if (glyphs[index]!.joinPrevious !== true) continue;
+      expect(extent.get(glyphs[index]!.id)!.min).toBeGreaterThan(
+        extent.get(glyphs[index - 1]!.id)!.max,
+      );
+    }
+  });
+
   it('draws a smooth connector when the exit is off the entry height', () => {
     const { strokes } = compile('мама', 'CURSIVE', cursiveAsset(600));
     const connectors = strokes.filter((stroke) =>
