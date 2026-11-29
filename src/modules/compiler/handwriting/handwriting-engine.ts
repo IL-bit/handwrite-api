@@ -13,6 +13,8 @@ import type {
 import {
   CONNECTOR_MIN_GAP_MM,
   connectorPoints,
+  joinsFromAbove,
+  letterBody,
   writtenForm,
   printVariants,
 } from './cursive.js';
@@ -256,6 +258,10 @@ export class HandwritingEngine {
       let previousExit: Point | null = null;
       // the direction the pen leaves that exit in
       let previousExitDirection: Point | undefined;
+      // height of that exit in the letter's own units
+      let previousExitFontY: number | null = null;
+      // id of the first letter of the word being written
+      let wordStart: string | null = null;
       for (const placement of page.glyphs) {
         const glyph = glyphs.get(placement.character);
         if (glyph === undefined) {
@@ -305,6 +311,8 @@ export class HandwritingEngine {
           }
         }
         const bounds = page.printableBounds;
+        // a word is named by its first letter: all its letters vary together
+        if (placement.word?.index === 0) wordStart = placement.id;
         const context = letterContext(
           fatigue(
             page.pageNumber,
@@ -312,6 +320,9 @@ export class HandwritingEngine {
               Math.max(1, bounds.maxY - bounds.minY),
           ),
           placement.word,
+          placement.word === undefined || wordStart === null
+            ? undefined
+            : `${seed}:${wordStart}`,
         );
         const scale = placement.heightMm / asset.unitsPerEm;
         const plainSheet = (point: { x: number; y: number }): Point => ({
@@ -333,6 +344,7 @@ export class HandwritingEngine {
                   cursive: NonNullable<typeof variant.cursive>;
                 },
                 asset.unitsPerEm,
+                letterBody(asset),
               )
             : null;
         const sourceStrokes = varies
@@ -402,15 +414,27 @@ export class HandwritingEngine {
           let entry =
             written?.entry === undefined ? null : toSheet(written.entry);
           // the lead-in starts at the height of the tail (as laid out)
-          if (entry !== null && !lifted)
+          if (entry !== null && !lifted) {
+            const cut = cutLeadIn(
+              sheetStrokes,
+              entry,
+              previousExit,
+              placement.heightMm * LEAD_IN_CUT_EM,
+              reachMm,
+            );
+            // from a high tail the join goes to where the pen starts
             entry =
-              cutLeadIn(
-                sheetStrokes,
-                entry,
-                previousExit,
-                placement.heightMm * LEAD_IN_CUT_EM,
-                reachMm,
-              ) ?? entry;
+              cut ??
+              (written?.start !== undefined &&
+              previousExitFontY !== null &&
+              joinsFromAbove(
+                previousExitFontY,
+                written.entry!.y,
+                letterBody(asset),
+              )
+                ? toSheet(written.start)
+                : entry);
+          }
           if (
             entry !== null &&
             !lifted &&
@@ -449,6 +473,7 @@ export class HandwritingEngine {
         }
         previousExit =
           written?.exit === undefined ? null : toSheet(written.exit);
+        previousExitFontY = written?.exit?.y ?? null;
         previousExitDirection =
           previousExit === null || !naturalVariation
             ? undefined

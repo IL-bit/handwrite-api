@@ -6,6 +6,8 @@ import {
   isCursiveLetter,
   JOIN_GAP_EM,
   JOIN_SLOPE_RATIO,
+  joinsFromAbove,
+  letterBody,
   writtenForm,
   type WrittenForm,
 } from '../handwriting/cursive.js';
@@ -45,6 +47,8 @@ interface JoinPoint {
   exitX: number;
   /** Height of the exit in font units. */
   exitY: number;
+  /** Rightmost ink of the letter (mm): the next one starts no further left. */
+  right: number;
 }
 
 interface Placement {
@@ -58,6 +62,9 @@ interface Placement {
   joinPrevious: boolean;
   variantId?: string;
 }
+
+/** How far a joined letter may reach under the previous one (em). */
+const LETTER_OVERLAP_EM = 0.01;
 
 const writtenExtentCache = new WeakMap<
   WrittenForm,
@@ -447,7 +454,11 @@ export class PageLayoutEngine {
         };
       }
       const scale = metrics.emMm / asset.unitsPerEm;
-      const written = writtenForm(variant, asset.unitsPerEm);
+      const written = writtenForm(
+        variant,
+        asset.unitsPerEm,
+        letterBody(asset),
+      );
       const extent = writtenExtent(written);
       const joinPrevious = joinsPrevious && written.entry !== undefined;
       // A tail ending above the baseline flows into the next upstroke: the
@@ -467,20 +478,36 @@ export class PageLayoutEngine {
             ANCHOR_REACH_EM * metrics.emMm,
           )
         : undefined;
+      // from a high tail the join goes to where the letter's pen starts
+      const anchor =
+        joinPrevious &&
+        cut === undefined &&
+        written.start !== undefined &&
+        joinsFromAbove(previous.exitY, written.entry!.y, letterBody(asset))
+          ? written.start
+          : written.entry;
       // the joining stroke needs room to climb or drop between the anchors
       const joinGap = !joinPrevious
         ? 0
         : cut !== undefined
           ? CUT_JOIN_GAP_EM * metrics.emMm
           : JOIN_GAP_EM * metrics.emMm +
-            JOIN_SLOPE_RATIO *
-              Math.abs(previous.exitY - written.entry!.y) *
-              scale;
-      const originX = !joinPrevious
+            JOIN_SLOPE_RATIO * Math.abs(previous.exitY - anchor!.y) * scale;
+      const joinedX = !joinPrevious
         ? cursor - extent.minX * scale
         : cut !== undefined
           ? previous.exitX + joinGap - cut.xMm
-          : previous.exitX + joinGap - written.entry!.x * scale;
+          : previous.exitX + joinGap - anchor!.x * scale;
+      // a joined letter never runs into the one before it (the first leg of
+      // «т» leans left of where its pen starts)
+      const originX = !joinPrevious
+        ? joinedX
+        : Math.max(
+            joinedX,
+            previous.right -
+              LETTER_OVERLAP_EM * metrics.emMm -
+              extent.minX * scale,
+          );
       const right = originX + extent.maxX * scale;
       return {
         originX,
@@ -493,6 +520,7 @@ export class PageLayoutEngine {
                 character,
                 exitX: originX + written.exit.x * scale,
                 exitY: written.exit.y,
+                right,
               },
         joinPrevious,
         variantId: variant.id,

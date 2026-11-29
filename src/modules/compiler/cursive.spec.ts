@@ -262,6 +262,48 @@ describe('cursive («пропись») compilation', () => {
     ).toHaveLength(3);
   });
 
+  it('joins letters written without a lead-in or a tail at the edges of their ink', () => {
+    // «о» as a hand writes it: an oval, no lead-in and no tail
+    const base = cursiveAsset();
+    const asset: HandwritingAsset = {
+      ...base,
+      glyphs: base.glyphs.map((glyph) =>
+        glyph.unicodeSequence !== 'о'
+          ? glyph
+          : {
+              ...glyph,
+              variants: [
+                ...glyph.variants.filter((v) => v.cursive === undefined),
+                {
+                  id: 'cursive',
+                  strokes: [
+                    {
+                      closed: true,
+                      points: [
+                        { x: 100, y: 500 },
+                        { x: 0, y: 600 },
+                        { x: 100, y: BASELINE_Y },
+                        { x: 200, y: 600 },
+                      ],
+                    },
+                  ],
+                  cursive: { form: 'free' },
+                },
+              ],
+            },
+      ),
+    };
+    const { glyphs, strokes } = compile('мом', 'CURSIVE', asset);
+    expect(glyphs.map((glyph) => glyph.joinPrevious ?? false)).toEqual([
+      false,
+      true,
+      true,
+    ]);
+    expect(
+      strokes.filter((stroke) => stroke.sourceId.endsWith(':connector')),
+    ).toHaveLength(2);
+  });
+
   it('draws a smooth connector when the exit is off the entry height', () => {
     const { strokes } = compile('мама', 'CURSIVE', cursiveAsset(600));
     const connectors = strokes.filter((stroke) =>
