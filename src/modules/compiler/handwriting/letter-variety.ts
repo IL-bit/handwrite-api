@@ -63,13 +63,27 @@ export function fatigue(pageNumber: number, pageShare: number): number {
   return 1 - Math.exp(-written / FATIGUE_PAGES);
 }
 
+/**
+ * A whole word comes out a little larger or smaller and leans a little
+ * more or less than its neighbours (share of the em / shear): `wordKey`
+ * names the word, so all its letters change together.
+ */
+export const WORD_SCALE_SPREAD = 0.05;
+export const WORD_LEAN_SPREAD = 0.05;
+
 export function letterContext(
   fatigueShare: number,
   word: { index: number; length: number } | undefined,
+  wordKey?: string,
 ): LetterContext {
   let amount = 1 + FATIGUE_SPREAD * fatigueShare;
   let scaleBias = FATIGUE_GROWTH * fatigueShare;
-  const shearBias = FATIGUE_LEAN * fatigueShare;
+  let shearBias = FATIGUE_LEAN * fatigueShare;
+  if (wordKey !== undefined) {
+    const [scale = 0, lean = 0] = spread(`${wordKey}:word`, 2);
+    scaleBias += WORD_SCALE_SPREAD * scale;
+    shearBias += WORD_LEAN_SPREAD * lean;
+  }
   if (word !== undefined && word.length > 1) {
     if (word.index === 0) amount *= WORD_START_CARE;
     else if (

@@ -70,6 +70,9 @@ export function connects(previous: string, next: string): boolean {
   );
 }
 
+/** Sag of a level join, share of its width (the curve sags ~3/4 of it). */
+export const CONNECTOR_SAG = 0.16;
+
 /** Below this gap the letters already touch: no connector is drawn. */
 export const CONNECTOR_MIN_GAP_MM = 0.05;
 
@@ -84,24 +87,32 @@ export function connectorPoints(
   steps = 8,
   directions?: { exit?: Point; entry?: Point },
 ): Point[] {
-  const handle = Math.max(Math.abs(to.xMm - from.xMm), 0.3) / 2;
-  // With the pen's own directions the join continues the tail of the letter
-  // and flows into the next one, as a hand moves; a direction going
-  // backwards (against the writing) is not followed.
-  const reach = Math.min(
-    Math.hypot(to.xMm - from.xMm, to.yMm - from.yMm) * 0.4,
-    handle * 1.6,
-  );
+  // One movement of the hand, not a wave: the pen leaves the tail forward
+  // along the line (or along the tail when it runs forward and not down),
+  // and comes into the next letter along the way it was going — a rising
+  // join arrives rising, a falling one falling. Both handles stay inside
+  // the heights of the two anchors, so the join never sags under the line
+  // or bulges above the letters.
+  const dx = Math.max(to.xMm - from.xMm, 0.3);
+  const dy = to.yMm - from.yMm;
+  const chord = Math.hypot(dx, dy);
   const exit = directions?.exit;
-  const entry = directions?.entry;
+  const forward =
+    exit !== undefined && exit.xMm > 0.5 && exit.yMm <= 0.3 ? exit : undefined;
   const c1 =
-    exit !== undefined && exit.xMm > 0.2
-      ? { xMm: from.xMm + exit.xMm * reach, yMm: from.yMm + exit.yMm * reach }
-      : { xMm: from.xMm + handle, yMm: from.yMm };
-  const c2 =
-    entry !== undefined && entry.xMm > 0.2
-      ? { xMm: to.xMm - entry.xMm * reach, yMm: to.yMm - entry.yMm * reach }
-      : { xMm: to.xMm - handle, yMm: to.yMm };
+    forward !== undefined
+      ? {
+          xMm: from.xMm + forward.xMm * chord * 0.35,
+          yMm: from.yMm + forward.yMm * chord * 0.35,
+        }
+      : { xMm: from.xMm + dx * 0.4, yMm: from.yMm };
+  const c2 = { xMm: to.xMm - dx * 0.3, yMm: to.yMm - dy * 0.3 };
+  const low = Math.max(from.yMm, to.yMm);
+  const high = Math.min(from.yMm, to.yMm);
+  // a level join is not ruled: it sags a little, as a pen's does
+  const sag = CONNECTOR_SAG * dx * (1 - Math.abs(dy) / chord);
+  for (const control of [c1, c2])
+    control.yMm = Math.min(low, Math.max(high, control.yMm)) + sag;
   const points: Point[] = [];
   for (let index = 0; index <= steps; index += 1) {
     const t = index / steps;
@@ -181,6 +192,11 @@ export interface WrittenForm {
   entry?: { x: number; y: number };
   /** End of the connection to the next letter, in font units. */
   exit?: { x: number; y: number };
+  /**
+   * Where the pen starts the letter itself (top of its first leg or oval),
+   * in font units: a join from a high tail comes here.
+   */
+  start?: { x: number; y: number };
 }
 
 /** Widest written connection into a letter (em). */
@@ -274,6 +290,7 @@ const MIN_SLOPE_RATIO = 0.5;
 export function writtenForm(
   variant: CursiveVariant,
   unitsPerEm: number,
+  body?: LetterBody,
 ): WrittenForm {
   const cached = writtenCache.get(variant);
   if (cached !== undefined) return cached;
@@ -338,11 +355,14 @@ export function writtenForm(
       });
   }
   if (ranges.length === 0) {
-    const form: WrittenForm = {
-      strokes: variant.strokes,
-      ...(entry === undefined ? {} : { entry }),
-      ...(exit === undefined ? {} : { exit }),
-    };
+    const form = withInkAnchors(
+      {
+        strokes: variant.strokes,
+        ...(entry === undefined ? {} : { entry }),
+        ...(exit === undefined ? {} : { exit }),
+      },
+      body,
+    );
     writtenCache.set(variant, form);
     return form;
   }
@@ -369,14 +389,139 @@ export function writtenForm(
     x: map(point.x),
     y: point.y,
   });
-  const form: WrittenForm = {
-    strokes: variant.strokes.map((stroke) => ({
-      ...stroke,
-      points: stroke.points.map(move),
-    })),
-    ...(entry === undefined ? {} : { entry: move(entry) }),
-    ...(exit === undefined ? {} : { exit: move(exit) }),
-  };
+  const form = withInkAnchors(
+    {
+      strokes: variant.strokes.map((stroke) => ({
+        ...stroke,
+        points: stroke.points.map(move),
+      })),
+      ...(entry === undefined ? {} : { entry: move(entry) }),
+      ...(exit === undefined ? {} : { exit: move(exit) }),
+    },
+    body,
+  );
   writtenCache.set(variant, form);
   return form;
+}
+
+/**
+ * A hand does not write a lead-in before «а», «о», «с», «д» (the pen goes
+ * straight to the oval) nor a tail after «о», «в», «б» (it leaves from the
+ * top), so the template often has no anchor there. Such a letter is still
+ * joined: the joining stroke comes to where its pen starts (the highest ink
+ * in the left part of the letter body) and leaves from its rightmost ink —
+ * between the top of the lowercase letters and the baseline, not on the
+ * flag of «б» or the loop of «д». Added after
+ * the squeeze: the first leg of «и» must not be taken for a lead-in and
+ * pressed together.
+ */
+function withInkAnchors(form: WrittenForm, body?: LetterBody): WrittenForm {
+  const margin =
+    body === undefined ? 0 : (body.baseline - body.top) * BODY_MARGIN_SHARE;
+  const inBody = (point: FontPoint) =>
+    body === undefined ||
+    (point.y >= body.top - margin && point.y <= body.baseline + margin);
+  const points = form.strokes.flatMap((stroke) => stroke.points);
+  const candidates = points.some(inBody) ? points.filter(inBody) : points;
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  for (const point of candidates) {
+    minX = Math.min(minX, point.x);
+    maxX = Math.max(maxX, point.x);
+  }
+  // The hand comes into a letter where its pen starts: the top of the oval
+  // of «а», «о», «д», the top of the first leg of «и», «ш», «у» — the
+  // highest ink in the left part of the letter.
+  const startReach = minX + (maxX - minX) * ENTRY_START_SHARE;
+  let left: FontPoint | undefined;
+  let right: FontPoint | undefined;
+  for (const point of candidates) {
+    if (
+      point.x <= startReach &&
+      (left === undefined ||
+        point.y < left.y ||
+        (point.y === left.y && point.x < left.x))
+    )
+      left = point;
+    if (
+      right === undefined ||
+      point.x > right.x ||
+      (point.x === right.x && point.y > right.y)
+    )
+      right = point;
+  }
+  if (left === undefined || right === undefined) return form;
+  return {
+    ...form,
+    entry: form.entry ?? { x: left.x, y: left.y },
+    exit: form.exit ?? { x: right.x, y: right.y },
+    start: { x: left.x, y: left.y },
+  };
+}
+
+/** A tail this much higher than the next entry (share of the letter body). */
+export const HIGH_EXIT_SHARE = 0.35;
+
+/**
+ * Whether a join comes from a tail high above the next letter's entry
+ * (after «о», «в», «Э»): a hand does not drop to the baseline there and
+ * climb again, it goes on to where the next letter's pen starts.
+ */
+export function joinsFromAbove(
+  exitY: number,
+  entryY: number,
+  body: LetterBody | undefined,
+): boolean {
+  return (
+    body !== undefined &&
+    entryY - exitY > HIGH_EXIT_SHARE * (body.baseline - body.top)
+  );
+}
+
+/** Height band of the lowercase letters in font units (y grows down). */
+export interface LetterBody {
+  /** Top of the lowercase letters. */
+  top: number;
+  /** The line they stand on. */
+  baseline: number;
+}
+
+/** Left part of a letter where its pen start is looked for (share of width). */
+const ENTRY_START_SHARE = 0.6;
+/** How far outside the band a fallback anchor may lie (share of its height). */
+const BODY_MARGIN_SHARE = 0.15;
+/** Lowercase letters without ascenders or descenders. */
+const BODY_LETTERS = [...'аимнопсш'];
+
+const bodyCache = new WeakMap<HandwritingAsset, LetterBody | null>();
+
+/**
+ * Where the lowercase letters of a hand stand: the median top and bottom of
+ * the joined forms of letters without ascenders or descenders.
+ */
+export function letterBody(asset: HandwritingAsset): LetterBody | undefined {
+  const cached = bodyCache.get(asset);
+  if (cached !== undefined) return cached ?? undefined;
+  const tops: number[] = [];
+  const bottoms: number[] = [];
+  for (const glyph of asset.glyphs) {
+    if (!BODY_LETTERS.includes(glyph.unicodeSequence)) continue;
+    for (const variant of glyph.variants) {
+      if (variant.cursive === undefined) continue;
+      const ys = variant.strokes.flatMap((stroke) =>
+        stroke.points.map((point) => point.y),
+      );
+      if (ys.length === 0) continue;
+      tops.push(Math.min(...ys));
+      bottoms.push(Math.max(...ys));
+    }
+  }
+  const median = (values: number[]) =>
+    [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+  const body =
+    tops.length === 0
+      ? null
+      : { top: median(tops), baseline: median(bottoms) };
+  bodyCache.set(asset, body);
+  return body ?? undefined;
 }
