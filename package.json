@@ -30,6 +30,7 @@
     "db:deploy": "npm run prisma:migrate:deploy && npm run catalog:release && npm run catalog:verify",
     "config:validate": "node dist/config/validate-production-env.js",
     "security:secrets": "node scripts/check-secrets.mjs",
+    "public:sync": "bash scripts/public-mirror-sync.sh",
     "storage:reconcile": "node dist/operations/storage-reconciliation.js",
     "agent:build": "tsc -p apps/plotter-agent/tsconfig.build.json",
     "agent:test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --config apps/plotter-agent/jest.config.cjs --runInBand",
