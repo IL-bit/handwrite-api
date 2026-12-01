@@ -111,6 +111,26 @@ describe('BotService', () => {
     expect(JSON.stringify(response?.keyboard)).toContain(BOT_CALLBACKS.SUPPORT);
   });
 
+  it('sends the Word guide as its own message from help and from old screens', async () => {
+    const { service } = createService(UserRole.CLIENT);
+
+    const help = await service.process(callbackUpdate(10, BOT_CALLBACKS.HELP));
+    expect(JSON.stringify(help?.keyboard)).toContain(BOT_CALLBACKS.WORD_GUIDE);
+
+    for (const update of [
+      callbackUpdate(11, BOT_CALLBACKS.WORD_GUIDE),
+      staleCallbackUpdate(12, BOT_CALLBACKS.WORD_GUIDE),
+    ]) {
+      const response = await service.process(update);
+      expect(response?.text).toBe(BOT_MESSAGES.WORD_GUIDE);
+      expect(response?.parseMode).toBe('HTML');
+      // not a screen: the upload screen the client is on stays
+      expect(response?.presentation).toBeUndefined();
+    }
+    expect(BOT_MESSAGES.WORD_GUIDE.length).toBeLessThan(4096);
+    expect(BOT_MESSAGES.WORD_GUIDE).toContain('PNG или JPEG');
+  });
+
   it('recovers stale navigation by opening a fresh requested screen', async () => {
     const processedTelegramUpdate = {
       create: jest.fn().mockResolvedValue({}),

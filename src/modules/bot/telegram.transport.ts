@@ -591,6 +591,12 @@ export class TelegramTransport
                   callback_data: `event:redoc:${orderId}`,
                 },
               ],
+              [
+                {
+                  text: '📝 Как оформить Word',
+                  callback_data: 'event:wordguide',
+                },
+              ],
               [{ text: '🏠 Главное меню', callback_data: 'event:home' }],
             ];
       if (completed && notification.attempts === 0) {

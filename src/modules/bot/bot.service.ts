@@ -1319,6 +1319,15 @@ export class BotService {
         productionFinish[1] ?? '',
       );
     }
+    if (callback === BOT_CALLBACKS.WORD_GUIDE) {
+      // a separate message: the screen the client is on stays as it is
+      return {
+        chatId: update.chatId,
+        text: BOT_MESSAGES.WORD_GUIDE,
+        parseMode: 'HTML',
+        callbackAnswer: '',
+      };
+    }
     if (callback === 'event:home') {
       return {
         ...this.screen(update, BOT_MESSAGES.START, createMainMenu(user.role)),
@@ -2091,6 +2100,12 @@ export class BotService {
       update,
       BOT_MESSAGES.HELP,
       navigationKeyboard([
+        [
+          {
+            text: '📝 Как оформить Word',
+            callback_data: BOT_CALLBACKS.WORD_GUIDE,
+          },
+        ],
         [
           {
             text: '📦 Выбрать заказ',
@@ -11713,6 +11728,12 @@ export class BotService {
         [
           [
             {
+              text: '📝 Как оформить Word',
+              callback_data: BOT_CALLBACKS.WORD_GUIDE,
+            },
+          ],
+          [
+            {
               text: '✖️ Отменить',
               callback_data: BOT_CALLBACKS.ORDER_CANCEL,
             },
@@ -12545,6 +12566,12 @@ export class BotService {
             ],
             [
               {
+                text: '📝 Как оформить Word',
+                callback_data: BOT_CALLBACKS.WORD_GUIDE,
+              },
+            ],
+            [
+              {
                 text: '✖️ Отменить',
                 callback_data: BOT_CALLBACKS.ORDER_CANCEL,
               },
@@ -12637,6 +12664,12 @@ export class BotService {
       `<b>Оформление · документ</b>\n\n${BOT_MESSAGES.ORDER_DOCUMENT}\n\nПроверь оформление, поля и размер страницы. После загрузки бот проверит структуру и количество страниц.`,
       navigationKeyboard(
         [
+          [
+            {
+              text: '📝 Как оформить Word',
+              callback_data: BOT_CALLBACKS.WORD_GUIDE,
+            },
+          ],
           [
             {
               text: '✖️ Отменить',
@@ -12776,6 +12809,12 @@ export class BotService {
       update,
       `<b>Замена документа</b>\n\n${BOT_MESSAGES.ORDER_DOCUMENT}\n\nНовый файл заменит текущий DOCX и будет проанализирован заново.`,
       navigationKeyboard([
+        [
+          {
+            text: '📝 Как оформить Word',
+            callback_data: BOT_CALLBACKS.WORD_GUIDE,
+          },
+        ],
         [
           {
             text: '✖️ Отменить заказ',
@@ -13969,6 +14008,12 @@ export class BotService {
       {
         text: '📎 Заменить DOCX',
         callback_data: BOT_CALLBACKS.ORDER_REPLACE_DOCUMENT,
+      },
+    ]);
+    rows.push([
+      {
+        text: '📝 Как оформить Word',
+        callback_data: BOT_CALLBACKS.WORD_GUIDE,
       },
     ]);
     return this.screen(
