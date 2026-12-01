@@ -17,6 +17,8 @@
 - [События и фоновые задачи](architecture/events.md)
 - [Хранение файлов](architecture/storage.md)
 - [CompilerModule](architecture/compiler.md)
+- [Word (DOCX) → NC: конвейер, координаты, матрица возможностей](architecture/docx-to-nc.md)
+- [Памятка клиенту: как оформить Word](client/word-guide.md)
 - [PlotterGatewayModule](architecture/plotter.md)
 - [Риски и ограничения](architecture/risks.md)
 - [Жизненный цикл заказа](business/order-lifecycle.md)

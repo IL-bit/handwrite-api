@@ -5,7 +5,7 @@ import type {
 } from './compilation.types.js';
 
 export const COMPILER_VERSION = 'compiler-prototype-v1';
-export const PARSER_VERSION = 'docx-normalizer-v2';
+export const PARSER_VERSION = 'docx-normalizer-v3';
 
 /** 8 pt = half a line (5 mm), 14 pt = one line (10 mm) — owner's decision. */
 export const DEFAULT_TYPOGRAPHY: CompilerTypography = {

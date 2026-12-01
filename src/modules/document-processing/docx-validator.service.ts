@@ -11,6 +11,8 @@ const REQUIRED_PARTS = new Set([
 const CAPTURED_PARTS = new Set([
   ...REQUIRED_PARTS,
   'word/styles.xml',
+  // list numbers and bullets
+  'word/numbering.xml',
   // pictures: the relationships name the media part of each one
   'word/_rels/document.xml.rels',
 ]);
@@ -73,12 +75,35 @@ function isUnsafeEntryName(name: string): boolean {
   );
 }
 
+/** Relationship type of a hyperlink: a web address, never fetched. */
+const HYPERLINK_RELATIONSHIP =
+  'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink';
+
+/**
+ * An external relationship other than a hyperlink (a linked picture or
+ * object, an attached template, a frame source) — something a renderer
+ * could try to load. Hyperlinks (a URL in the text, a reference list) are
+ * allowed: they are only text for the pen.
+ */
+export function hasUnsafeExternalRelationship(rels: string): boolean {
+  for (const [element] of rels.matchAll(/<(?:\w+:)?Relationship\b[^>]*>/gu)) {
+    if (!/\bTargetMode\s*=\s*["']External["']/iu.test(element)) continue;
+    const type = /\bType\s*=\s*["']([^"']*)["']/u.exec(element)?.[1];
+    if (type !== HYPERLINK_RELATIONSHIP) return true;
+  }
+  return false;
+}
+
 function assertSafeXml(xml: Buffer, relationshipPart: boolean): void {
   const prefix = xml.subarray(0, 16_384).toString('utf8');
   if (/<!DOCTYPE|<!ENTITY/iu.test(prefix)) {
     throw new InvalidDocxError('DOCX_UNSAFE_XML');
   }
-  if (relationshipPart && /TargetMode\s*=\s*["']External["']/iu.test(prefix)) {
+  if (
+    relationshipPart &&
+    /TargetMode\s*=\s*["']External["']/iu.test(xml.toString('utf8')) &&
+    hasUnsafeExternalRelationship(xml.toString('utf8'))
+  ) {
     throw new InvalidDocxError('DOCX_EXTERNAL_RELATIONSHIP');
   }
 }
