@@ -1,0 +1,26 @@
+name: Feature / task
+description: New functionality, improvement or refactoring
+title: 'feat: '
+labels: ['enhancement']
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What should change and why (user or business value).
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: Modules, endpoints, bot screens or DB models affected.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      placeholder: |
+        - [ ] ...
+        - [ ] Tests added / updated
+    validations:
+      required: true
