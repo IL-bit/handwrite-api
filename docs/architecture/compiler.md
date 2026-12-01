@@ -65,7 +65,7 @@ DOCX
 - SVG не содержит script, external URL, CSS, HTML или `foreignObject`; labels XML-escaped, размеры и лимиты проверяются.
 - Manifest не содержит public URL и строится без изменчивых storage keys, поэтому checksum воспроизводим для одинаковой геометрии и версий.
 
-Точный supported subset зафиксирован в [compiler-supported-features.md](compiler-supported-features.md).
+Что из Word поддержано, упрощается или останавливает заказ — [docx-to-nc.md](docx-to-nc.md).
 
 ## Production extension этапа 7
 

@@ -9,6 +9,7 @@ import {
 } from '../../document-processing/paper-size.js';
 import { CompilationError } from '../compilation-errors.js';
 import { vectorizePicture } from './image-vectorizer.js';
+import { DocumentNumbering, type NumberingLabel } from './numbering.js';
 import type {
   ParagraphAlignment,
   CompilationWarning,
@@ -223,6 +224,129 @@ function tagOf(node: OrderedNode): string | null {
   for (const key of Object.keys(node)) if (key !== ':@') return key;
   return null;
 }
+
+/** Wrappers whose content is ordinary text and paragraphs. */
+const TRANSPARENT_WRAPPERS: Readonly<Record<string, string>> = {
+  'w:customXml': 'w:customXmlPr',
+  'w:smartTag': 'w:smartTagPr',
+};
+
+interface FieldState {
+  /** Open fields, innermost last: still in the code, or in the result. */
+  stack: Array<'code' | 'result'>;
+  /** Fields met in the document. */
+  fields: number;
+}
+
+/**
+ * What everyday Word documents contain around their text, unwrapped so the
+ * text itself is written instead of the whole document being refused:
+ * - content controls (`w:sdt`: a template's title page, the table of
+ *   contents, citations) → their content;
+ * - custom XML and smart tags → their content;
+ * - fields (page numbers, dates, the table of contents, cross references)
+ *   → the result Word shows, the field code is dropped (`w:fldSimple` and
+ *   `w:fldChar … w:instrText … separate … end`, nested ones too).
+ * Returns a new array; `nodes` is a freshly parsed tree.
+ */
+function unwrapWordMarkup(nodes: unknown[], fields: FieldState): unknown[] {
+  const result: unknown[] = [];
+  for (const item of nodes) {
+    const node = record(item);
+    const tag = node === null ? null : tagOf(node);
+    if (node === null || tag === null || !Array.isArray(node[tag])) {
+      result.push(item);
+      continue;
+    }
+    const inner = node[tag] as unknown[];
+    if (tag === 'w:sdt') {
+      for (const part of inner) {
+        const content = record(part)?.['w:sdtContent'];
+        if (Array.isArray(content))
+          result.push(...unwrapWordMarkup(content, fields));
+      }
+      continue;
+    }
+    const wrapperProperties = TRANSPARENT_WRAPPERS[tag];
+    if (wrapperProperties !== undefined) {
+      result.push(
+        ...unwrapWordMarkup(
+          inner.filter((part) => !(wrapperProperties in (record(part) ?? {}))),
+          fields,
+        ),
+      );
+      continue;
+    }
+    if (tag === 'w:fldSimple') {
+      fields.fields += 1;
+      result.push(...unwrapWordMarkup(inner, fields));
+      continue;
+    }
+    if (tag === 'w:r') {
+      const kept: unknown[] = [];
+      let removed = false;
+      for (const part of inner) {
+        const child = record(part);
+        const childTag = child === null ? null : tagOf(child);
+        if (childTag === 'w:fldChar') {
+          const type = attributes(child!)['w:fldCharType'];
+          if (type === 'begin') {
+            fields.stack.push('code');
+            fields.fields += 1;
+          } else if (type === 'separate' && fields.stack.length > 0) {
+            fields.stack[fields.stack.length - 1] = 'result';
+          } else if (type === 'end') {
+            fields.stack.pop();
+          }
+          removed = true;
+          continue;
+        }
+        if (
+          childTag === 'w:instrText' ||
+          childTag === 'w:delInstrText' ||
+          (childTag !== 'w:rPr' && fields.stack.includes('code'))
+        ) {
+          removed = true;
+          continue;
+        }
+        kept.push(part);
+      }
+      // a run that held only field characters / code is gone entirely
+      if (
+        removed &&
+        !kept.some((part) => tagOf(record(part) ?? {}) !== 'w:rPr')
+      ) {
+        continue;
+      }
+      result.push(removed ? { ...node, 'w:r': kept } : node);
+      continue;
+    }
+    result.push({ ...node, [tag]: unwrapWordMarkup(inner, fields) });
+  }
+  return result;
+}
+
+/**
+ * Body-level marks with no content of their own (bookmarks, comment and
+ * permission ranges, proofing marks): Word puts them between paragraphs.
+ */
+const BODY_MARKS = new Set([
+  'w:bookmarkStart',
+  'w:bookmarkEnd',
+  'w:commentRangeStart',
+  'w:commentRangeEnd',
+  'w:permStart',
+  'w:permEnd',
+  'w:proofErr',
+  'w:moveFromRangeStart',
+  'w:moveFromRangeEnd',
+  'w:moveToRangeStart',
+  'w:moveToRangeEnd',
+  'w:customXmlInsRangeStart',
+  'w:customXmlInsRangeEnd',
+  'w:customXmlDelRangeStart',
+  'w:customXmlDelRangeEnd',
+]);
 
 function textRun(text: string): OrderedNode {
   return { 'w:r': [{ 'w:t': [{ '#text': text }] }] };
@@ -507,6 +631,42 @@ interface StyleRecord {
   indent: PartialIndent;
   spacing: PartialSpacing;
   fontSizePt: number | null;
+  /** `w:jc` of a paragraph style. */
+  alignment: string | null;
+  /** `w:caps` / `w:smallCaps`: the text is shown in capitals. */
+  caps: boolean | null;
+  /** `w:numPr` of a paragraph style (a «List Bullet» style). */
+  numbering: PartialNumbering;
+}
+
+/** `w:numPr`: list and level of a paragraph, only what is declared. */
+interface PartialNumbering {
+  numId?: string;
+  ilvl?: number;
+}
+
+function numberingFrom(propertyNodes: OrderedNode[]): PartialNumbering {
+  const numPr = firstChild(propertyNodes, 'w:numPr');
+  if (numPr === null) return {};
+  const nodes = childNodes(numPr);
+  const result: PartialNumbering = {};
+  const numId = propertyValue(nodes, 'w:numId');
+  if (typeof numId === 'string') result.numId = numId;
+  const ilvl = Number(propertyValue(nodes, 'w:ilvl'));
+  if (Number.isInteger(ilvl) && ilvl >= 0 && ilvl <= 8) result.ilvl = ilvl;
+  return result;
+}
+
+/** `w:caps` or `w:smallCaps` of run properties; null when neither is set. */
+function capsFrom(runPropertyNodes: OrderedNode[]): boolean | null {
+  let result: boolean | null = null;
+  for (const name of ['w:caps', 'w:smallCaps']) {
+    const property = firstChild(runPropertyNodes, name);
+    if (property === null) continue;
+    const on = isOn(attributes(property)['w:val']);
+    result = (result ?? false) || on;
+  }
+  return result;
 }
 
 /**
@@ -521,9 +681,13 @@ class DocumentStyleSheet {
   private defaultIndent: PartialIndent = {};
   private defaultSpacing: PartialSpacing = {};
   private defaultFontSizePt: number | null = null;
+  private defaultCaps: boolean | null = null;
   private defaultParagraphStyleId: string | null = null;
 
-  constructor(parsed: unknown) {
+  constructor(
+    parsed: unknown,
+    private readonly numbering: DocumentNumbering = new DocumentNumbering(null),
+  ) {
     if (parsed === null) return;
     const paragraphDefaults = findAll(parsed, 'w:pPrDefault')[0];
     if (paragraphDefaults !== undefined) {
@@ -535,6 +699,7 @@ class DocumentStyleSheet {
     if (runDefaults !== undefined) {
       const rPr = firstChild(childNodes(runDefaults), 'w:rPr');
       this.defaultFontSizePt = fontSizeFrom(childNodes(rPr));
+      this.defaultCaps = capsFrom(childNodes(rPr));
     }
     for (const style of findAll(parsed, 'w:style')) {
       const values = attributes(style);
@@ -543,11 +708,17 @@ class DocumentStyleSheet {
       if (typeof id !== 'string') continue;
       const nodes = childNodes(style);
       const basedOn = propertyValue(nodes, 'w:basedOn');
+      const paragraphProperties = childNodes(firstChild(nodes, 'w:pPr'));
+      const runProperties = childNodes(firstChild(nodes, 'w:rPr'));
+      const alignment = propertyValue(paragraphProperties, 'w:jc');
       const record: StyleRecord = {
         basedOn: typeof basedOn === 'string' ? basedOn : null,
-        indent: indentFrom(childNodes(firstChild(nodes, 'w:pPr'))),
-        spacing: spacingFrom(childNodes(firstChild(nodes, 'w:pPr'))),
-        fontSizePt: fontSizeFrom(childNodes(firstChild(nodes, 'w:rPr'))),
+        indent: indentFrom(paragraphProperties),
+        spacing: spacingFrom(paragraphProperties),
+        fontSizePt: fontSizeFrom(runProperties),
+        alignment: typeof alignment === 'string' ? alignment : null,
+        caps: capsFrom(runProperties),
+        numbering: numberingFrom(paragraphProperties),
       };
       if (type === 'paragraph') {
         this.paragraphStyles.set(id, record);
@@ -651,6 +822,51 @@ class DocumentStyleSheet {
       if (style.fontSizePt !== null) return style.fontSizePt;
     }
     return this.defaultFontSizePt;
+  }
+
+  /**
+   * Number or bullet of a list paragraph (direct `w:numPr`, else its
+   * style's), advancing the list; null outside lists.
+   */
+  listLabel(
+    styleId: string | null,
+    direct: PartialNumbering,
+  ): NumberingLabel | null {
+    const merged = [
+      ...this.paragraphChain(styleId).map((style) => style.numbering),
+      direct,
+    ].reduce<PartialNumbering>(
+      (result, layer) => ({ ...result, ...layer }),
+      {},
+    );
+    if (merged.numId === undefined) return null;
+    return this.numbering.next(merged.numId, merged.ilvl ?? 0);
+  }
+
+  /** `w:jc` of a paragraph: direct → nearest style of the chain. */
+  resolveAlignment(styleId: string | null, direct: unknown): unknown {
+    if (direct !== undefined) return direct;
+    for (const style of this.paragraphChain(styleId).reverse()) {
+      if (style.alignment !== null) return style.alignment;
+    }
+    return undefined;
+  }
+
+  /** Capitals of a run, resolved like its size. */
+  resolveCaps(
+    paragraphStyleId: string | null,
+    characterStyleId: string | null,
+    direct: boolean | null,
+  ): boolean {
+    if (direct !== null) return direct;
+    const nearestFirst = [
+      ...this.chain(this.characterStyles, characterStyleId).reverse(),
+      ...this.paragraphChain(paragraphStyleId).reverse(),
+    ];
+    for (const style of nearestFirst) {
+      if (style.caps !== null) return style.caps;
+    }
+    return this.defaultCaps ?? false;
   }
 }
 
@@ -768,7 +984,7 @@ type PictureReader = (
   drawing: OrderedNode,
   sourceReference: string,
   indentMm: ParagraphIndentMm | undefined,
-) => NormalizedBlock;
+) => NormalizedBlock | null;
 
 /** EMU (English Metric Units) per millimetre. */
 const EMU_PER_MM = 36_000;
@@ -787,7 +1003,11 @@ export class DocumentNormalizer {
     const xml = docx.parts.get('word/document.xml');
     if (xml === undefined)
       throw new CompilationError('DOCX_REQUIRED_PART_MISSING');
-    const parsed = this.parser.parse(xml.toString('utf8')) as unknown;
+    const fields: FieldState = { stack: [], fields: 0 };
+    const parsed = unwrapWordMarkup(
+      this.parser.parse(xml.toString('utf8')) as unknown[],
+      fields,
+    );
     const skippedObjects = { count: 0 };
     stripUndrawableObjects(parsed, skippedObjects);
     const simplified = { tables: 0, equations: 0 };
@@ -801,9 +1021,6 @@ export class DocumentNormalizer {
       ['w:del', 'UNSUPPORTED_TRACKED_CHANGES'],
       ['w:moveFrom', 'UNSUPPORTED_TRACKED_CHANGES'],
       ['w:moveTo', 'UNSUPPORTED_TRACKED_CHANGES'],
-      ['w:fldSimple', 'UNSUPPORTED_FIELD'],
-      ['w:instrText', 'UNSUPPORTED_FIELD'],
-      ['w:sdt', 'UNSUPPORTED_CONTENT_CONTROL'],
       ['m:oMath', 'UNSUPPORTED_EQUATION'],
       ['m:oMathPara', 'UNSUPPORTED_EQUATION'],
     ] as const) {
@@ -820,16 +1037,26 @@ export class DocumentNormalizer {
         ? value.map(record).filter((item): item is OrderedNode => item !== null)
         : [],
     );
+    // Section breaks inside the document (`w:pPr/w:sectPr`) are written as
+    // page breaks; the whole text is laid out on the paper of the last
+    // section (the body's own `w:sectPr`), as the analysis prices it.
     const sectionProperties = findAll(body, 'w:sectPr');
-    if (sectionProperties.length !== 1) {
-      throw new CompilationError('UNSUPPORTED_MULTIPLE_SECTIONS');
-    }
-    const paper = parsePaper(sectionProperties.at(-1) ?? null);
+    const finalSection =
+      bodyChildren.find((child) => 'w:sectPr' in child) ??
+      sectionProperties.at(-1) ??
+      null;
+    const paper = parsePaper(finalSection);
     const stylesXml = docx.parts.get('word/styles.xml');
+    const numberingXml = docx.parts.get('word/numbering.xml');
     const styleSheet = new DocumentStyleSheet(
       stylesXml === undefined
         ? null
         : (this.parser.parse(stylesXml.toString('utf8')) as unknown),
+      new DocumentNumbering(
+        numberingXml === undefined
+          ? null
+          : (this.parser.parse(numberingXml.toString('utf8')) as unknown),
+      ),
     );
     const blocks: NormalizedBlock[] = [];
     const warnings: CompilationWarning[] = [];
@@ -854,10 +1081,34 @@ export class DocumentNormalizer {
         parameters: { count: skippedObjects.count },
       });
     }
+    if (fields.fields > 0) {
+      warnings.push({
+        code: 'FIELDS_WRITTEN_AS_TEXT',
+        severity: 'WARNING',
+        parameters: { count: fields.fields },
+      });
+    }
+    if (sectionProperties.length > 1) {
+      warnings.push({
+        code: 'SECTIONS_MERGED',
+        severity: 'WARNING',
+        parameters: { count: sectionProperties.length },
+      });
+    }
     let paragraphNumber = 0;
     const relationships = this.relationships(docx);
-    const picture: PictureReader = (drawing, sourceReference, indentMm) =>
-      this.picture(docx, relationships, drawing, sourceReference, indentMm);
+    const unreadablePictures = { count: 0 };
+    const picture: PictureReader = (drawing, sourceReference, indentMm) => {
+      const block = this.picture(
+        docx,
+        relationships,
+        drawing,
+        sourceReference,
+        indentMm,
+      );
+      if (block === null) unreadablePictures.count += 1;
+      return block;
+    };
 
     let tableNumber = 0;
     for (const child of bodyChildren) {
@@ -885,6 +1136,7 @@ export class DocumentNormalizer {
         );
       } else if (
         !('w:sectPr' in child) &&
+        !BODY_MARKS.has(tagOf(child) ?? '') &&
         !(
           typeof child['#text'] === 'string' &&
           child['#text'].trim().length === 0
@@ -892,6 +1144,13 @@ export class DocumentNormalizer {
       ) {
         throw new CompilationError('UNSUPPORTED_BLOCK_ELEMENT');
       }
+    }
+    if (unreadablePictures.count > 0) {
+      warnings.push({
+        code: 'UNREADABLE_PICTURES_SKIPPED',
+        severity: 'WARNING',
+        parameters: { count: unreadablePictures.count },
+      });
     }
 
     return {
@@ -1054,9 +1313,15 @@ export class DocumentNormalizer {
     const styleValue = propertyValue(propertyNodes, 'w:pStyle');
     const style = typeof styleValue === 'string' ? styleValue : '';
     const heading = /^(heading|title)/iu.test(style);
+    // a list paragraph: its number / bullet, and the indent of its level
+    // (between the style's indent and the paragraph's own, as in Word)
+    const listLabel = styleSheet.listLabel(
+      style.length > 0 ? style : null,
+      numberingFrom(propertyNodes),
+    );
     const resolvedIndent = styleSheet.resolveIndent(
       style.length > 0 ? style : null,
-      indentFrom(propertyNodes),
+      { ...(listLabel?.indent ?? {}), ...indentFrom(propertyNodes) },
     );
     const round = (value: number) => Math.round(value * 1000) / 1000;
     const indentMm = {
@@ -1075,7 +1340,11 @@ export class DocumentNormalizer {
       paragraphStyleId,
       spacingFrom(propertyNodes),
     );
-    const alignmentValue = propertyValue(propertyNodes, 'w:jc');
+    // direct `w:jc`, else the paragraph style's (a centred «Title» style)
+    const alignmentValue = styleSheet.resolveAlignment(
+      paragraphStyleId,
+      propertyValue(propertyNodes, 'w:jc'),
+    );
     // Handwriting is never stretched: justified text is written from the left.
     const alignment: ParagraphAlignment | null =
       typeof alignmentValue !== 'string' ||
@@ -1091,6 +1360,14 @@ export class DocumentNormalizer {
                   sourceReference,
                 );
               })();
+    // a section break other than «continuous» starts a new page after it
+    const sectionBreak = firstChild(propertyNodes, 'w:sectPr');
+    const sectionBreakType =
+      sectionBreak === null
+        ? null
+        : propertyValue(childNodes(sectionBreak), 'w:type');
+    const pageBreakAfter =
+      sectionBreak !== null && sectionBreakType !== 'continuous';
     const pageBreakBefore = firstChild(propertyNodes, 'w:pageBreakBefore');
     const pageBreakValue =
       pageBreakBefore === null
@@ -1105,7 +1382,23 @@ export class DocumentNormalizer {
       blocks.push({ kind: 'explicitPageBreak', sourceReference });
     }
     const runNodes = findAll(paragraph, 'w:r');
-    let currentRuns: NormalizedTextRun[] = [];
+    let currentRuns: NormalizedTextRun[] =
+      listLabel === null || listLabel.text.length === 0
+        ? []
+        : [
+            {
+              text: listLabel.text,
+              category: categoryFor(heading, false, false, false, null),
+              bold: false,
+              italic: false,
+              underline: false,
+              color: null,
+              sourceReference: `${sourceReference}:list`,
+              ...(paragraphMarkSize === null
+                ? {}
+                : { fontSizePt: paragraphMarkSize }),
+            },
+          ];
     let runNumber = 0;
     const flush = () => {
       blocks.push({
@@ -1143,6 +1436,9 @@ export class DocumentNormalizer {
                     .filter((item): item is OrderedNode => item !== null)
                 : [],
             );
+      // hidden text is not printed by Word either
+      const hidden = firstChild(runPropertyNodes, 'w:vanish');
+      if (hidden !== null && isOn(attributes(hidden)['w:val'])) continue;
       const bold = hasProperty(runPropertyNodes, 'w:b');
       const italic = hasProperty(runPropertyNodes, 'w:i');
       const underline = hasProperty(runPropertyNodes, 'w:u');
@@ -1154,6 +1450,13 @@ export class DocumentNormalizer {
         fontSizeFrom(runPropertyNodes),
       );
       const runSize = fontSizePt === null ? {} : { fontSizePt };
+      // «Все прописные» (`w:caps`) shows the text in capitals: so is it written
+      const caps = styleSheet.resolveCaps(
+        paragraphStyleId,
+        typeof runStyle === 'string' ? runStyle : null,
+        capsFrom(runPropertyNodes),
+      );
+      const shown = (value: string) => (caps ? value.toUpperCase() : value);
       // powers and indices: Word's superscript and subscript
       const vertAlign = propertyValue(runPropertyNodes, 'w:vertAlign');
       const verticalAlign: ScriptAlign | null =
@@ -1192,14 +1495,21 @@ export class DocumentNormalizer {
         if ('w:drawing' in child) {
           // A picture stands on its own lines: the text before it ends a
           // paragraph part, the text after it starts a new one.
+          const drawn = picture(
+            child,
+            runReference,
+            hasIndent ? indentMm : undefined,
+          );
+          // a picture the pen cannot read is left out (with a warning)
+          if (drawn === null) continue;
           pushText();
           if (currentRuns.length > 0) flush();
-          blocks.push(
-            picture(child, runReference, hasIndent ? indentMm : undefined),
-          );
+          blocks.push(drawn);
           continue;
         }
-        if ('w:t' in child) text += textOf(children(child, 'w:t'));
+        if ('w:t' in child) text += shown(textOf(children(child, 'w:t')));
+        // non-breaking hyphen («во‑первых»): the handwriting's hyphen
+        if ('w:noBreakHyphen' in child) text += '‑';
         if ('w:tab' in child) text += '    ';
         if ('w:cr' in child) text += '\n';
         if ('w:br' in child) {
@@ -1252,6 +1562,9 @@ export class DocumentNormalizer {
       }
     }
     if (currentRuns.length > 0 || runNodes.length === 0) flush();
+    if (pageBreakAfter) {
+      blocks.push({ kind: 'explicitPageBreak', sourceReference });
+    }
   }
 
   /** `rId` → part name of `word/_rels/document.xml.rels` (internal targets). */
@@ -1279,7 +1592,7 @@ export class DocumentNormalizer {
     drawing: OrderedNode,
     sourceReference: string,
     indentMm: ParagraphIndentMm | undefined,
-  ): NormalizedBlock {
+  ): NormalizedBlock | null {
     const blips = findAll(drawing, 'a:blip');
     const extents = findAll(drawing, 'wp:extent');
     // charts, shapes, SmartArt: no picture to draw
@@ -1289,6 +1602,10 @@ export class DocumentNormalizer {
     const embed = attributes(blips[0]!)['r:embed'];
     const part =
       typeof embed === 'string' ? relationships.get(embed) : undefined;
+    // Only PNG / JPEG media are kept by the DOCX validator: a picture Word
+    // stored as EMF, WMF, GIF, TIFF, BMP… has no bytes here and is left out
+    // with a warning instead of failing a paid order.
+    if (part !== undefined && !/\.(png|jpe?g)$/iu.test(part)) return null;
     const bytes = part === undefined ? undefined : docx.parts.get(part);
     if (bytes === undefined) {
       throw new CompilationError('IMAGE_PART_MISSING', sourceReference);
@@ -1304,12 +1621,25 @@ export class DocumentNormalizer {
     ) {
       throw new CompilationError('INVALID_DOCX_MEASUREMENT', sourceReference);
     }
+    let lines: ReturnType<typeof vectorizePicture>;
+    try {
+      lines = vectorizePicture(bytes, widthMm, heightMm, sourceReference);
+    } catch (error) {
+      // a «.png» that is really another format: left out like an EMF
+      if (
+        error instanceof CompilationError &&
+        error.code === 'UNSUPPORTED_IMAGE_FORMAT'
+      ) {
+        return null;
+      }
+      throw error;
+    }
     return {
       kind: 'picture',
       sourceReference,
       widthMm: Math.round(widthMm * 1000) / 1000,
       heightMm: Math.round(heightMm * 1000) / 1000,
-      lines: vectorizePicture(bytes, widthMm, heightMm, sourceReference),
+      lines,
       ...(indentMm === undefined ? {} : { indentMm }),
     };
   }

@@ -98,6 +98,22 @@ export function previewNotes(warnings: CompilationWarning[]): string[] {
       `⚠️ Фигуры и диаграммы Word (${shapes} шт.: линии, рамки, стрелки) плоттер не рисует — они будут пропущены. Картинки рисуются.`,
     );
   }
+  const pictures = warningCount(warnings, 'UNREADABLE_PICTURES_SKIPPED');
+  if (pictures > 0) {
+    notes.push(
+      `⚠️ Картинки в формате, который плоттер не читает (${pictures} шт.: EMF, WMF, GIF и т. п.), будут пропущены. Вставьте их в Word как PNG или JPEG.`,
+    );
+  }
+  if (warningCount(warnings, 'FIELDS_WRITTEN_AS_TEXT') > 0) {
+    notes.push(
+      '🔢 Поля Word (номера страниц, даты, оглавление) будут написаны так, как их показывает Word; номера страниц в оглавлении могут не совпасть с рукописными.',
+    );
+  }
+  if (warningCount(warnings, 'SECTIONS_MERGED') > 0) {
+    notes.push(
+      '📄 Разделы документа будут написаны на одном формате листа; разрыв раздела — с новой страницы.',
+    );
+  }
   const missing = warnings.find(
     (warning) => warning.code === 'MISSING_GLYPHS_REPLACED',
   );
