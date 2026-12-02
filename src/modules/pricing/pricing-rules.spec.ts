@@ -36,7 +36,11 @@ describe('validatePricingRules urgency by schema version', () => {
     'rejects schema v4 without a valid Express (%j)',
     (urgencyCoefficients) => {
       expect(() =>
-        validatePricingRules({ ...base, schemaVersion: 4, urgencyCoefficients }),
+        validatePricingRules({
+          ...base,
+          schemaVersion: 4,
+          urgencyCoefficients,
+        }),
       ).toThrow(BadRequestException);
     },
   );

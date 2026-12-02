@@ -454,11 +454,7 @@ export class PageLayoutEngine {
         };
       }
       const scale = metrics.emMm / asset.unitsPerEm;
-      const written = writtenForm(
-        variant,
-        asset.unitsPerEm,
-        letterBody(asset),
-      );
+      const written = writtenForm(variant, asset.unitsPerEm, letterBody(asset));
       const extent = writtenExtent(written);
       const joinPrevious = joinsPrevious && written.entry !== undefined;
       // A tail ending above the baseline flows into the next upstroke: the

@@ -519,9 +519,7 @@ export function letterBody(asset: HandwritingAsset): LetterBody | undefined {
   const median = (values: number[]) =>
     [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
   const body =
-    tops.length === 0
-      ? null
-      : { top: median(tops), baseline: median(bottoms) };
+    tops.length === 0 ? null : { top: median(tops), baseline: median(bottoms) };
   bodyCache.set(asset, body);
   return body ?? undefined;
 }
