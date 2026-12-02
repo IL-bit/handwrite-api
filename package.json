@@ -47,7 +47,7 @@
     "class-transformer": "^0.5.1",
     "class-validator": "^0.15.1",
     "dotenv": "^18.0.9",
-    "fast-xml-parser": "^5.12.0",
+    "fast-xml-parser": "^5.12.1",
     "jpeg-js": "^0.4.4",
     "nestjs-pino": "^5.3.1",
     "pdf-lib": "^1.17.1",
@@ -115,5 +115,8 @@
     "ts-jest": "^29.4.15",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.72.1"
+  },
+  "overrides": {
+    "effect": "^3.22.6"
   }
 }
