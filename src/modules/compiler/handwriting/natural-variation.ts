@@ -62,6 +62,68 @@ export const CUT_JOIN_GAP_EM = 0.06;
  * corners a pen never makes. Corner cutting (Chaikin) rounds them; the ends
  * stay where they are, so pieces that meet keep meeting.
  */
+/**
+ * A traced stroke as a pen draws it: the scan gives few points joined by
+ * straight pieces, with small zigzags of the tracer between them, which a
+ * plotter writes as a shaking hand. The line is drawn as a smooth curve
+ * through the points (centripetal Catmull–Rom, which never loops between
+ * close points), and the zigzags are evened out by a light running
+ * average. The ends stay where they are, so joins and crossings meet.
+ */
+export function smoothTrace(points: readonly Point[]): Point[] {
+  if (points.length < 3) return [...points];
+  const curve: Point[] = [points[0]!];
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const p0 = points[Math.max(0, index - 1)]!;
+    const p1 = points[index]!;
+    const p2 = points[index + 1]!;
+    const p3 = points[Math.min(points.length - 1, index + 2)]!;
+    const knot = (a: Point, b: Point) =>
+      Math.max(Math.sqrt(Math.hypot(b.xMm - a.xMm, b.yMm - a.yMm)), 1e-6);
+    const t1 = knot(p0, p1);
+    const t2 = t1 + knot(p1, p2);
+    const t3 = t2 + knot(p2, p3);
+    const lerp = (a: Point, b: Point, ta: number, tb: number, t: number) => {
+      const span = tb - ta;
+      if (span < 1e-9) return a;
+      const u = (t - ta) / span;
+      return {
+        xMm: a.xMm + (b.xMm - a.xMm) * u,
+        yMm: a.yMm + (b.yMm - a.yMm) * u,
+      };
+    };
+    for (let step = 1; step <= TRACE_STEPS; step += 1) {
+      const t = t1 + ((t2 - t1) * step) / TRACE_STEPS;
+      const a1 = lerp(p0, p1, 0, t1, t);
+      const a2 = lerp(p1, p2, t1, t2, t);
+      const a3 = lerp(p2, p3, t2, t3, t);
+      const b1 = lerp(a1, a2, 0, t2, t);
+      const b2 = lerp(a2, a3, t1, t3, t);
+      curve.push(lerp(b1, b2, t1, t2, t));
+    }
+  }
+  let current = curve;
+  for (let round = 0; round < TRACE_AVERAGE_ROUNDS; round += 1) {
+    const next: Point[] = [current[0]!];
+    for (let index = 1; index < current.length - 1; index += 1) {
+      const a = current[index - 1]!;
+      const b = current[index]!;
+      const c = current[index + 1]!;
+      next.push({
+        xMm: (a.xMm + 2 * b.xMm + c.xMm) / 4,
+        yMm: (a.yMm + 2 * b.yMm + c.yMm) / 4,
+      });
+    }
+    next.push(current[current.length - 1]!);
+    current = next;
+  }
+  return current;
+}
+/** Points of the curve between two traced points. */
+const TRACE_STEPS = 4;
+/** Rounds of the running average that even out the tracer's zigzags. */
+const TRACE_AVERAGE_ROUNDS = 3;
+
 export function smoothStroke(points: readonly Point[], rounds = 2): Point[] {
   let current = [...points];
   for (let round = 0; round < rounds && current.length >= 3; round += 1) {
