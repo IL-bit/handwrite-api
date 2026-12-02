@@ -62,20 +62,29 @@ function writtenVariants(
   return print.length > 0 ? print : glyph.variants;
 }
 
+/** How a hand sits in its em box, in font units (y grows down). */
+export interface HandMeasure {
+  units: number;
+  /** Bottom of the lowercase letters. */
+  baseline: number;
+  /** Height of a lowercase letter. */
+  xHeight: number;
+  /** Highest ink above the baseline among the characters written. */
+  ascent: number;
+  /** Lowest ink below the baseline among the characters written. */
+  descent: number;
+}
+
 /**
- * Notebook writing (A5 sheets and notebooks): every line is
- * `grid.lineHeightMm` tall and its handwriting baseline lies on the bottom
- * of the line; a lowercase letter is `grid.xHeightMm` tall. The size is
- * reduced when the tallest character of the document would rise more than
- * `grid.maxAscentMm` above the baseline — the first line starts at the top
- * edge of the writing area and nothing may go above it.
+ * Measures the hand by its ink, not by its em box: a traced template hand
+ * uses a small part of its em (lowercase about 0.15 em, a font about 0.45),
+ * so sizing it by the em writes it far smaller than the document asks.
  */
-export function notebookMetrics(
+export function measureHand(
   asset: HandwritingAsset,
-  grid: NotebookGrid,
   cursive: boolean,
   characters: Iterable<string>,
-): NotebookMetrics {
+): HandMeasure {
   const glyphs = new Map(
     asset.glyphs.map((glyph) => [glyph.unicodeSequence, glyph]),
   );
@@ -104,15 +113,73 @@ export function notebookMetrics(
       descent = Math.max(descent, extent.bottom - baseline);
     }
   }
+  return { units, baseline, xHeight, ascent, descent };
+}
 
+/**
+ * Sizes for a hand whose lowercase letters are `xHeightMm` tall, capped so
+ * nothing rises more than `maxAscentMm` above the baseline, with the
+ * baseline `baselineMm` below the line top.
+ */
+function fitHand(
+  hand: HandMeasure,
+  xHeightMm: number,
+  maxAscentMm: number,
+  baselineMm: number,
+): NotebookMetrics {
+  const { units } = hand;
   const emMm = Math.min(
-    (grid.xHeightMm * units) / Math.max(xHeight, 1),
-    (grid.maxAscentMm * units) / Math.max(ascent, 1),
+    (xHeightMm * units) / Math.max(hand.xHeight, 1),
+    (maxAscentMm * units) / Math.max(hand.ascent, 1),
   );
   return {
     emMm,
-    xHeightMm: (xHeight / units) * emMm,
-    emBottomOffsetMm: grid.lineHeightMm + ((units - baseline) / units) * emMm,
-    inkBottomOffsetMm: grid.lineHeightMm + (descent / units) * emMm,
+    xHeightMm: (hand.xHeight / units) * emMm,
+    emBottomOffsetMm: baselineMm + ((units - hand.baseline) / units) * emMm,
+    inkBottomOffsetMm: baselineMm + (hand.descent / units) * emMm,
   };
+}
+
+/**
+ * Notebook writing (A5 sheets and notebooks): every line is
+ * `grid.lineHeightMm` tall and its handwriting baseline lies on the bottom
+ * of the line; a lowercase letter is `grid.xHeightMm` tall. The size is
+ * reduced when the tallest character of the document would rise more than
+ * `grid.maxAscentMm` above the baseline — the first line starts at the top
+ * edge of the writing area and nothing may go above it.
+ */
+export function notebookMetrics(
+  asset: HandwritingAsset,
+  grid: NotebookGrid,
+  cursive: boolean,
+  characters: Iterable<string>,
+): NotebookMetrics {
+  return fitHand(
+    measureHand(asset, cursive, characters),
+    grid.xHeightMm,
+    grid.maxAscentMm,
+    grid.lineHeightMm,
+  );
+}
+
+/**
+ * A Word line, `lineHeightMm` tall, as Word sets it: the baseline at
+ * `WORD_BASELINE_SHARE` of the line, lowercase letters
+ * `WORD_X_HEIGHT_SHARE` of it (Times New Roman: x-height 0.448 em, ascent
+ * 0.891 em, single line 1.15 em). Nothing rises above the line top.
+ */
+export const WORD_X_HEIGHT_SHARE = 0.39;
+export const WORD_BASELINE_SHARE = 0.775;
+
+export function wordLineMetrics(
+  hand: HandMeasure,
+  lineHeightMm: number,
+): NotebookMetrics {
+  const baselineMm = WORD_BASELINE_SHARE * lineHeightMm;
+  return fitHand(
+    hand,
+    WORD_X_HEIGHT_SHARE * lineHeightMm,
+    baselineMm,
+    baselineMm,
+  );
 }

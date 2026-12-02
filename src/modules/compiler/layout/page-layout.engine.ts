@@ -39,7 +39,11 @@ import type {
 } from '../compilation.types.js';
 import { describeCharacter, withGlyphFallbacks } from './glyph-fallbacks.js';
 import { hyphenationPoints } from './hyphenation.js';
-import { notebookMetrics } from './notebook-grid.js';
+import {
+  measureHand,
+  notebookMetrics,
+  wordLineMetrics,
+} from './notebook-grid.js';
 
 /** Exit of the last joined-writing letter, for the next letter to attach. */
 interface JoinPoint {
@@ -137,6 +141,8 @@ const TABLE_CELL_PADDING_Y_MM = 1;
 /** A single line in Word is about 1.15 of the font size (Times, Calibri). */
 const WORD_SINGLE_LINE_EM = 1.15;
 const MM_PER_PT = 25.4 / 72;
+/** A gap between words, in lowercase letter heights (about one «о»). */
+export const WORD_GAP_X_HEIGHTS = 1;
 
 interface Point {
   xMm: number;
@@ -236,6 +242,13 @@ export class PageLayoutEngine {
     const missingCharacters = new Set<string>();
     const typography = configuration.typography;
     const metricsCache = new Map<number, TextMetrics>();
+    let handMeasure: ReturnType<typeof measureHand> | undefined;
+    // Every character the document writes (with fallbacks for missing ones)
+    const writtenCharacters = section.blocks.flatMap((block) =>
+      blockRuns(block).flatMap((run) => [
+        ...withGlyphFallbacks(run.text, (character) => glyphs.has(character)),
+      ]),
+    );
     // A5 / notebooks: one fixed size on a 5 mm grid, Word sizes are ignored.
     const grid = geometry?.grid;
     const gridMetrics: TextMetrics | null =
@@ -246,13 +259,7 @@ export class PageLayoutEngine {
               asset,
               grid,
               input.writingStyle === 'CURSIVE',
-              section.blocks.flatMap((block) =>
-                blockRuns(block).flatMap((run) => [
-                  ...withGlyphFallbacks(run.text, (character) =>
-                    glyphs.has(character),
-                  ),
-                ]),
-              ),
+              writtenCharacters,
             );
             return {
               emMm: notebook.emMm,
@@ -300,11 +307,20 @@ export class PageLayoutEngine {
       if (cached !== undefined) return cached;
       const lineHeightMm = lineHeightForFontSizeMm(size, typography);
       const k = lineHeightMm / typography.referenceLineHeightMm;
+      // the hand is sized by its ink, as Word sets a font on its line
+      handMeasure ??= measureHand(
+        asset,
+        input.writingStyle === 'CURSIVE',
+        writtenCharacters,
+      );
+      const fit = wordLineMetrics(handMeasure, lineHeightMm);
       const metrics: TextMetrics = {
-        emMm: typography.referenceGlyphEmMm * k,
+        emMm: fit.emMm,
         lineHeightMm,
         letterSpacingMm: input.density.letterSpacingMm * k,
-        wordSpacingMm: configuration.layout.wordSpacingMm * k,
+        wordSpacingMm: WORD_GAP_X_HEIGHTS * fit.xHeightMm,
+        emBottomOffsetMm: fit.emBottomOffsetMm,
+        inkBottomOffsetMm: fit.inkBottomOffsetMm,
         paragraphSpacingMm: configuration.layout.paragraphSpacingMm * k,
         headingSpacingMm: configuration.layout.headingSpacingMm * k,
       };
