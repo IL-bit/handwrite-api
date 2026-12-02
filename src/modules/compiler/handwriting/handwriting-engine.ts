@@ -27,7 +27,7 @@ import {
   lineDriftMm,
   lineShiftMm,
   penLifted,
-  smoothStroke,
+  smoothTrace,
   spread,
 } from './natural-variation.js';
 import {
@@ -41,6 +41,8 @@ import {
   varyLoops,
 } from './letter-variety.js';
 import { GLYPH_SIMPLIFY_MM, simplifyPoints } from './simplify-points.js';
+import { printBody, punctuationShift } from './punctuation.js';
+import { chainStrokes } from './stroke-chain.js';
 
 type Bounds = { minX: number; minY: number; maxX: number; maxY: number };
 
@@ -335,9 +337,17 @@ export class HandwritingEngine {
             : `${seed}:${wordStart}`,
         );
         const scale = placement.heightMm / asset.unitsPerEm;
+        // a traced comma or full stop goes where a hand puts it on the line
+        const lift =
+          tracedHand && !joined
+            ? punctuationShift(placement.character, variant, printBody(asset))
+            : 0;
         const plainSheet = (point: { x: number; y: number }): Point => ({
           xMm: placement.xMm + point.x * scale,
-          yMm: placement.baselineYMm - placement.heightMm + point.y * scale,
+          yMm:
+            placement.baselineYMm -
+            placement.heightMm +
+            (point.y + lift) * scale,
         });
         const key = `${page.pageNumber}:${placement.dependencyKey}:${placement.toolId}`;
         const group = groupMap.get(key) ?? {
@@ -357,13 +367,20 @@ export class HandwritingEngine {
                 letterBody(asset),
               )
             : null;
+        // a traced letter is written in whole movements, not in the pieces
+        // the tracer broke it into
+        const letterStrokes = written?.strokes ?? variant.strokes;
+        const traced = written !== null || tracedHand;
+        const wholeStrokes = traced
+          ? chainStrokes(letterStrokes, asset.unitsPerEm)
+          : letterStrokes;
         const sourceStrokes = varies
           ? varyLoops(
-              written?.strokes ?? variant.strokes,
+              wholeStrokes,
               `${seed}:letter:${placement.id}`,
               context.amount,
             )
-          : (written?.strokes ?? variant.strokes);
+          : wholeStrokes;
         let toSheet = plainSheet;
         if (varies) {
           // the letter varies around the bottom of its ink; the line drifts
@@ -538,9 +555,19 @@ export class HandwritingEngine {
             : anchorDirection(sheetStrokes, previousExit, 'exit', reachMm);
         for (const [strokeIndex, stroke] of sourceStrokes.entries()) {
           const sheet = sheetStrokes[strokeIndex]!;
+          // a traced line is drawn as a pen's smooth curve, kept on the sheet
           const points = simplifyPoints(
-            naturalVariation && written !== null && !stroke.closed
-              ? smoothStroke(sheet)
+            traced && !stroke.closed
+              ? smoothTrace(sheet).map((point) => ({
+                  xMm: Math.min(
+                    page.printableBounds.maxX,
+                    Math.max(page.printableBounds.minX, point.xMm),
+                  ),
+                  yMm: Math.min(
+                    page.printableBounds.maxY,
+                    Math.max(page.printableBounds.minY, point.yMm),
+                  ),
+                }))
               : sheet,
             GLYPH_SIMPLIFY_MM,
           );
