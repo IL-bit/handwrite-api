@@ -100,19 +100,27 @@ function lines(text: string): string[] {
 
 describe('line breaking', () => {
   it('hyphenates a Russian word that does not fit at the end of a line', () => {
-    const result = lines(
-      Array.from({ length: 30 }, () => 'оптимизация').join(' '),
-    );
-    const hyphenated = result.filter((line) => line.endsWith('-'));
-    expect(hyphenated.length).toBeGreaterThan(0);
-    // every break is a syllable break of the word
-    const parts = new Set(['оп-', 'опти-', 'оптими-', 'оптимиза-']);
-    for (const line of hyphenated) {
-      const tail = line.slice(line.lastIndexOf('оп'));
-      expect(parts.has(tail)).toBe(true);
+    // first words of different length: whatever the size of the letters,
+    // some line ends with room for a syllable of the next word
+    let hyphenatedTotal = 0;
+    for (const first of ['я', 'мы', 'опт', 'оптим', 'оптимиз']) {
+      const result = lines(
+        [first, ...Array.from({ length: 30 }, () => 'оптимизация')].join(' '),
+      );
+      const hyphenated = result.filter((line) => line.endsWith('-'));
+      hyphenatedTotal += hyphenated.length;
+      // every break is a syllable break of the word
+      const parts = new Set(['оп-', 'опти-', 'оптими-', 'оптимиза-']);
+      for (const line of hyphenated) {
+        const tail = line.slice(line.lastIndexOf('оп'));
+        expect(parts.has(tail)).toBe(true);
+      }
+      // nothing is lost: the text reads the same without the breaks
+      expect(result.join('').replaceAll('-', '')).toBe(
+        `${first}${'оптимизация'.repeat(30)}`,
+      );
     }
-    // nothing is lost: the text reads the same without the breaks
-    expect(result.join('').replaceAll('-', '')).toBe('оптимизация'.repeat(30));
+    expect(hyphenatedTotal).toBeGreaterThan(0);
   });
 
   it('moves English words and code to the next line whole', () => {

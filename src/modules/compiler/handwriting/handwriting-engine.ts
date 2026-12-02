@@ -60,6 +60,14 @@ function inside(points: readonly Point[], bounds: Bounds): boolean {
 export const LETTER_GAP_EM = 0.015;
 /** Push of the line taken back at each space between words (em). */
 export const PUSH_ABSORB_EM = 0.15;
+/**
+ * Least gap between words, in lowercase letter heights: taking the push
+ * back must not close the space, and a leaning word must not run into the
+ * next one.
+ */
+export const WORD_MIN_GAP_X_HEIGHTS = 0.7;
+/** Lowercase height when the hand has too few letters to measure (em). */
+const FALLBACK_X_HEIGHT_EM = 0.3;
 
 const MAX_ASSET_GLYPHS = 512;
 const MAX_VARIANTS_PER_GLYPH = 8;
@@ -444,13 +452,24 @@ export class HandwritingEngine {
         {
           const base = toSheet;
           let push = pushMm;
-          if (placement.joinPrevious === true && previousRight !== null) {
+          const wordStart = placement.word?.index === 0;
+          if (
+            (placement.joinPrevious === true || wordStart) &&
+            previousRight !== null
+          ) {
             let minInk = Number.POSITIVE_INFINITY;
             for (const stroke of sourceStrokes)
               for (const point of stroke.points)
                 minInk = Math.min(minInk, base(point).xMm + push);
-            const need =
-              previousRight + LETTER_GAP_EM * placement.heightMm - minInk;
+            const body = printBody(asset);
+            const xHeightEm =
+              body === undefined
+                ? FALLBACK_X_HEIGHT_EM
+                : (body.baseline - body.top) / asset.unitsPerEm;
+            const gapMm =
+              (wordStart ? WORD_MIN_GAP_X_HEIGHTS * xHeightEm : LETTER_GAP_EM) *
+              placement.heightMm;
+            const need = previousRight + gapMm - minInk;
             if (need > 0) push += need;
           }
           const pushed =

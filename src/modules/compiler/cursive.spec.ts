@@ -24,7 +24,9 @@ import { CUT_JOIN_GAP_EM } from './handwriting/natural-variation.js';
 import {
   HandwritingEngine,
   parseHandwritingAsset,
+  WORD_MIN_GAP_X_HEIGHTS,
 } from './handwriting/handwriting-engine.js';
+import { printBody } from './handwriting/punctuation.js';
 import { createPrototypeHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
 import { PageLayoutEngine } from './layout/page-layout.engine.js';
 
@@ -359,6 +361,77 @@ describe('cursive («пропись») compilation', () => {
         extent.get(glyphs[index - 1]!.id)!.max,
       );
     }
+  });
+
+  it('keeps a space between words when varied letters grow', () => {
+    const base = templateCursiveAsset();
+    // every sample a much wider one: words grow into the spaces
+    const asset: HandwritingAsset = {
+      ...base,
+      glyphs: base.glyphs.map((glyph) => ({
+        ...glyph,
+        variants: glyph.variants.map((variant) => {
+          const widen = (point: { x: number; y: number }) => ({
+            x: 300 + (point.x - 300) * 1.8,
+            y: point.y,
+          });
+          return {
+            ...variant,
+            strokes: variant.strokes.map((stroke) => ({
+              ...stroke,
+              points: stroke.points.map(widen),
+            })),
+            ...(variant.cursive === undefined
+              ? {}
+              : {
+                  cursive: {
+                    ...variant.cursive,
+                    ...(variant.cursive.entry === undefined
+                      ? {}
+                      : { entry: widen(variant.cursive.entry) }),
+                    ...(variant.cursive.exit === undefined
+                      ? {}
+                      : { exit: widen(variant.cursive.exit) }),
+                  },
+                }),
+          };
+        }),
+      })),
+    };
+    const { glyphs, strokes } = compile(
+      'мама мыла раму мама мыла раму',
+      'CURSIVE',
+      asset,
+      true,
+    );
+    const extent = new Map<string, { min: number; max: number }>();
+    for (const stroke of strokes) {
+      if (stroke.sourceId.endsWith(':connector')) continue;
+      const id = stroke.sourceId.split(':stroke:')[0]!;
+      const e = extent.get(id) ?? { min: Infinity, max: -Infinity };
+      for (const point of stroke.points) {
+        e.min = Math.min(e.min, point.xMm);
+        e.max = Math.max(e.max, point.xMm);
+      }
+      extent.set(id, e);
+    }
+    const body = printBody(asset);
+    const xHeightEm =
+      body === undefined ? 0.3 : (body.baseline - body.top) / asset.unitsPerEm;
+    let checked = 0;
+    for (let index = 1; index < glyphs.length; index += 1) {
+      const glyph = glyphs[index]!;
+      const before = glyphs[index - 1]!;
+      if (glyph.word?.index !== 0 || glyph.baselineYMm !== before.baselineYMm)
+        continue;
+      checked += 1;
+      expect(
+        extent.get(glyph.id)!.min - extent.get(before.id)!.max,
+      ).toBeGreaterThanOrEqual(
+        WORD_MIN_GAP_X_HEIGHTS * xHeightEm * glyph.heightMm - 1e-6,
+      );
+    }
+    expect(checked).toBeGreaterThan(0);
   });
 
   it('draws a smooth connector when the exit is off the entry height', () => {

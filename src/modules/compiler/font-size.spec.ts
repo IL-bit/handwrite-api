@@ -14,7 +14,15 @@ import {
 } from './compiler-configuration.js';
 import { DocumentNormalizer } from './document/document-normalizer.js';
 import { createPrototypeHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
-import { PageLayoutEngine } from './layout/page-layout.engine.js';
+import {
+  measureHand,
+  wordLineMetrics,
+  WORD_X_HEIGHT_SHARE,
+} from './layout/notebook-grid.js';
+import {
+  PageLayoutEngine,
+  WORD_GAP_X_HEIGHTS,
+} from './layout/page-layout.engine.js';
 
 function docx(documentXml: string, stylesXml?: string): ValidatedDocx {
   const parts = new Map([['word/document.xml', Buffer.from(documentXml)]]);
@@ -106,6 +114,14 @@ function layout(
   );
 }
 
+/** Sizes of the prototype hand writing `text` on a line `lineMm` tall. */
+function fit(text: string, lineMm: number) {
+  return wordLineMetrics(
+    measureHand(createPrototypeHandwritingAsset(), false, [...text]),
+    lineMm,
+  );
+}
+
 function baselines(glyphs: LayoutGlyph[]): number[] {
   return [...new Set(glyphs.map((glyph) => glyph.baselineYMm))].sort(
     (a, b) => a - b,
@@ -170,13 +186,29 @@ describe('text size from DOCX (w:sz)', () => {
 });
 
 describe('layout by text size', () => {
+  it('leaves about one lowercase letter between words', () => {
+    const second = (text: string) =>
+      layout(document(`<w:p>${sized(28, text)}</w:p>`)).pages[0]!.glyphs.filter(
+        (glyph) => glyph.character === 'а',
+      )[1]!.xMm;
+    const gapMm = second('а а') - second('аа');
+    expect(gapMm).toBeCloseTo(WORD_GAP_X_HEIGHTS * fit('а', 10).xHeightMm, 6);
+  });
+  it('sizes the hand by its ink: lowercase letters in Word proportion to the line', () => {
+    const glyphs = layout(document(`<w:p>${sized(28, 'аа')}</w:p>`)).pages[0]!
+      .glyphs;
+    const hand = measureHand(createPrototypeHandwritingAsset(), false, ['а']);
+    const xHeightMm = (hand.xHeight / hand.units) * glyphs[0]!.heightMm;
+    expect(xHeightMm).toBeCloseTo(WORD_X_HEIGHT_SHARE * 10, 6);
+  });
+
   it('writes 14 pt text with a 10 mm line (two notebook cells)', () => {
     const xml = document(
       `<w:p>${sized(28, 'А')}</w:p><w:p>${sized(28, 'А')}</w:p>`,
     );
     const glyphs = layout(xml).pages[0]!.glyphs;
     const [first, second] = baselines(glyphs);
-    expect(glyphs[0]?.heightMm).toBeCloseTo(7, 6);
+    expect(glyphs[0]?.heightMm).toBeCloseTo(fit('А', 10).emMm, 6);
     // line 10 mm + paragraph spacing 3 mm
     expect(second! - first!).toBeCloseTo(13, 6);
   });
@@ -189,18 +221,30 @@ describe('layout by text size', () => {
     const [first, second] = baselines(glyphs);
     const small = glyphs.find((glyph) => glyph.character === 'А');
     const large = glyphs.find((glyph) => glyph.character === 'Б');
-    expect(small?.heightMm).toBeCloseTo(7, 6);
-    expect(large?.heightMm).toBeCloseTo(11, 6);
+    const small14 = fit('А Б', 10);
+    const large22 = fit('А Б', 110 / 7);
+    expect(small?.heightMm).toBeCloseTo(small14.emMm, 6);
+    expect(large?.heightMm).toBeCloseTo(large22.emMm, 6);
+    expect(large!.heightMm / small!.heightMm).toBeCloseTo(22 / 14, 6);
     // both sit on one baseline, placed under the 22 pt ascent
     expect(small?.baselineYMm).toBe(large?.baselineYMm);
-    expect(first).toBeCloseTo(1134 / 56.6929133858 + 11, 6);
+    expect(first).toBeCloseTo(
+      1134 / 56.6929133858 + large22.emBottomOffsetMm,
+      6,
+    );
     // 22 pt line (110/7 mm) + 14 pt paragraph spacing (3 mm)
-    expect(second! - first!).toBeCloseTo(110 / 7 + 3 + 7 - 11, 6);
+    expect(second! - first!).toBeCloseTo(
+      110 / 7 + 3 + small14.emBottomOffsetMm - large22.emBottomOffsetMm,
+      6,
+    );
   });
 
   it('writes text smaller than 8 pt as 8 pt and warns', () => {
     const result = layout(document(`<w:p>${sized(12, 'А')}</w:p>`));
-    expect(result.pages[0]?.glyphs[0]?.heightMm).toBeCloseTo(3.5, 6);
+    expect(result.pages[0]?.glyphs[0]?.heightMm).toBeCloseTo(
+      fit('А', 5).emMm,
+      6,
+    );
     expect(result.warnings).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
