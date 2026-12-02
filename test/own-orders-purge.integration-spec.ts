@@ -67,6 +67,7 @@ describe('administrator wipes own orders (integration)', () => {
         where: { invoiceId: { in: invoices.map(({ id }) => id) } },
       });
       await prisma.invoice.deleteMany({ where: byOrder });
+      await prisma.pricingAdjustment.deleteMany({ where: byOrder });
       await prisma.orderEvent.deleteMany({ where: byOrder });
       await prisma.orderFile.deleteMany({ where: byOrder });
       await prisma.order.deleteMany({ where: { userId: user.id } });
@@ -137,13 +138,32 @@ describe('administrator wipes own orders (integration)', () => {
         metadata: {},
       },
     });
-    const invoice = await prisma.invoice.create({
+    const adjustment = await prisma.pricingAdjustment.create({
       data: {
         orderId: created.id,
         obligationKey: `test:${created.id}`,
-        status: 'ISSUED',
+        status: 'ACCEPTED',
         amountKgs: '100',
+        breakdown: {},
+        reason: 'TEST',
+        approvedByUserId: owner.id,
+        acceptedAt: new Date(),
+      },
+    });
+    const issuedAt = new Date();
+    const invoice = await prisma.invoice.create({
+      data: {
+        orderId: created.id,
+        pricingAdjustmentId: adjustment.id,
+        kind: 'SURCHARGE',
+        obligationKey: adjustment.obligationKey,
+        status: 'ISSUED',
+        paymentMethod: 'BANK_CARD',
+        amountKgs: '100',
+        paymentDetailsSnapshot: {},
         priceSnapshot: {},
+        issuedAt,
+        expiresAt: new Date(issuedAt.getTime() + 600_000),
       },
     });
     await prisma.paymentAttempt.create({
