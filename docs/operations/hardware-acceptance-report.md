@@ -27,19 +27,19 @@
 
 При верификации профиля из бота («🖨 Профиль плоттера», см. `docs/operations/plotter-profile.md`) заполните таблицу фактическими значениями из загруженного JSON:
 
-| Параметр | Значение |
-| --- | --- |
-| `plotterCode` / версия профиля | _заполнить_ |
-| Прошивка (`firmwareName` `firmwareVersion`) | _заполнить_ |
-| `axisDirections` | _ожидается `{ x: 1, y: -1, z: 1 }`_ |
-| `workspace` X / Y / Z, мм | _заполнить (Y ≤ 0)_ |
-| `originDescription` | _заполнить_ |
-| `penControl` up / down / feed | _заполнить_ |
-| `feeds` draw / rapid | _заполнить_ |
-| Placements (код, origin, поворот, поля) | _заполнить_ |
-| `calibration.measuredAt` | _заполнить_ |
-| Checksum профиля | _заполнить_ |
-| Тестовый лист: текст не зеркальный и не перевёрнут | _да / нет_ |
+| Параметр                                           | Значение                            |
+| -------------------------------------------------- | ----------------------------------- |
+| `plotterCode` / версия профиля                     | _заполнить_                         |
+| Прошивка (`firmwareName` `firmwareVersion`)        | _заполнить_                         |
+| `axisDirections`                                   | _ожидается `{ x: 1, y: -1, z: 1 }`_ |
+| `workspace` X / Y / Z, мм                          | _заполнить (Y ≤ 0)_                 |
+| `originDescription`                                | _заполнить_                         |
+| `penControl` up / down / feed                      | _заполнить_                         |
+| `feeds` draw / rapid                               | _заполнить_                         |
+| Placements (код, origin, поворот, поля)            | _заполнить_                         |
+| `calibration.measuredAt`                           | _заполнить_                         |
+| Checksum профиля                                   | _заполнить_                         |
+| Тестовый лист: текст не зеркальный и не перевёрнут | _да / нет_                          |
 
 ## Acceptance runs
 

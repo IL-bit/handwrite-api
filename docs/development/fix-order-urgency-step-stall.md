@@ -122,15 +122,15 @@ if (session?.state !== BotSessionState.AWAITING_URGENCY || session.orderId === n
 
 Перевести `ConflictException` из `pricing-application.service.ts` и `capacity.service.ts` в машинные коды (по аналогии с catalog-кодами) и показать клиенту текст и действие:
 
-| Причина в коде | Экран клиенту | Действие |
-|---|---|---|
-| `Order deadline and urgency are required` | Не выбран срок/срочность | `📅 Указать срок` |
-| `Capacity reservation is missing or expired` | Срок нужно перепроверить | `🔄 Проверить срок` (повторный reserve) |
-| `Published pricing is unavailable` | Расчёт временно недоступен (сообщили владельцу) | `📞 Поддержка` |
-| `Express pricing is not published` | Express недоступен | `Продолжить с обычным сроком` |
-| `Drawing assessment is incomplete` | Ждём оценку рисунков | `🔄 Проверить оценку` |
-| `Tariff/Media/Handwriting … unavailable` | Параметр больше недоступен | кнопка выбора этого параметра |
-| `Order was changed` | Заказ изменился | `📦 Открыть заказ` (через resolver) |
+| Причина в коде                               | Экран клиенту                                   | Действие                                |
+| -------------------------------------------- | ----------------------------------------------- | --------------------------------------- |
+| `Order deadline and urgency are required`    | Не выбран срок/срочность                        | `📅 Указать срок`                       |
+| `Capacity reservation is missing or expired` | Срок нужно перепроверить                        | `🔄 Проверить срок` (повторный reserve) |
+| `Published pricing is unavailable`           | Расчёт временно недоступен (сообщили владельцу) | `📞 Поддержка`                          |
+| `Express pricing is not published`           | Express недоступен                              | `Продолжить с обычным сроком`           |
+| `Drawing assessment is incomplete`           | Ждём оценку рисунков                            | `🔄 Проверить оценку`                   |
+| `Tariff/Media/Handwriting … unavailable`     | Параметр больше недоступен                      | кнопка выбора этого параметра           |
+| `Order was changed`                          | Заказ изменился                                 | `📦 Открыть заказ` (через resolver)     |
 
 ### 4.6. Карточка заказа (D5)
 

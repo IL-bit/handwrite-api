@@ -9,8 +9,7 @@ export const PRICING_EXPRESS_SCHEMA_VERSION = 4 as const;
 export function isTariffPricingSchema(
   schemaVersion: unknown,
 ): schemaVersion is
-  | typeof PRICING_SCHEMA_VERSION
-  | typeof PRICING_EXPRESS_SCHEMA_VERSION {
+  typeof PRICING_SCHEMA_VERSION | typeof PRICING_EXPRESS_SCHEMA_VERSION {
   return (
     schemaVersion === PRICING_SCHEMA_VERSION ||
     schemaVersion === PRICING_EXPRESS_SCHEMA_VERSION

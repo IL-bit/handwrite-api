@@ -176,18 +176,17 @@ export class PricingService {
     let running = initial;
     for (const drawing of billable) {
       const key = `${drawing.type}:${drawing.complexity}`;
-      const unit =
-        isTariffPricingSchema(rules.schemaVersion)
-          ? requiredRule(
-              rules.drawingPricePerExtraByTariffVersion ?? {},
-              input.tariffVersionId,
-              'drawing tariff price',
-            )
-          : requiredRule(
-              rules.drawingPricesByTypeAndComplexity ?? {},
-              key,
-              'drawing price',
-            );
+      const unit = isTariffPricingSchema(rules.schemaVersion)
+        ? requiredRule(
+            rules.drawingPricePerExtraByTariffVersion ?? {},
+            input.tariffVersionId,
+            'drawing tariff price',
+          )
+        : requiredRule(
+            rules.drawingPricesByTypeAndComplexity ?? {},
+            key,
+            'drawing price',
+          );
       running = running.plus(unit);
       lineItems.push(
         this.line(
