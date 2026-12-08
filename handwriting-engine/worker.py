@@ -1496,6 +1496,8 @@ CORE_ROW_SHARE = 0.35
 CORE_BINS = 60
 # A gap wider than this share of the core height parts two words.
 WORD_SPLIT_CORE = 0.55
+# A group of strokes narrower than this share of the widest line is not a line of its own.
+NARROW_LINE_SHARE = 0.25
 MAX_WORD_SAMPLES = 120
 
 
@@ -1531,7 +1533,23 @@ def _written_lines(strokes: list[Any], np: Any) -> list[list[Any]]:
                 break
         else:
             lines.append([stroke])
-    return lines
+    # the top of a tall capital («Б», «Д») or a mark stands above its line:
+    # a «line» far narrower than the written ones belongs to the nearest one
+    def span(line: list[Any]) -> float:
+        return max(float(item[:, 0].max()) for item in line) - min(float(item[:, 0].min()) for item in line)
+
+    def centre(line: list[Any]) -> float:
+        return float(np.median([item[:, 1].mean() for item in line]))
+
+    while len(lines) > 1:
+        widest = max(span(line) for line in lines)
+        narrow = [line for line in lines if span(line) < widest * NARROW_LINE_SHARE]
+        if not narrow:
+            break
+        stray = min(narrow, key=span)
+        lines.remove(stray)
+        min(lines, key=lambda line: abs(centre(line) - centre(stray))).extend(stray)
+    return [sorted(line, key=lambda item: float(item[:, 0].min())) for line in sorted(lines, key=centre)]
 
 
 def _word_samples(

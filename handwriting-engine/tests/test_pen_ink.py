@@ -119,6 +119,19 @@ class PenInkTest(unittest.TestCase):
         # core of the line (≈5 mm) ↔ 500 font units
         self.assertAlmostEqual(samples[0]["widthEm"] * UNITS_PER_EM / 500 * 5, 30, delta=4)
 
+    def test_the_top_of_a_tall_capital_stays_in_its_line(self) -> None:
+        # «Б»: its top stroke is written well above the lowercase letters
+        def word(left: float, width: float) -> list:
+            xs = np.linspace(left, left + width, 80)
+            return [np.column_stack([xs, 50 + 2.5 * np.sin(xs * 3) + 2.5])]
+
+        capital_top = np.column_stack([np.linspace(10, 13, 12), np.full(12, 43.0)])
+        strokes = [capital_top] + word(10, 30) + word(46, 30) + word(82, 20)
+
+        samples = _word_samples(strokes, ["Бишкек", "Москва", "дом"], 500.0, np)
+
+        self.assertEqual([sample["text"] for sample in samples], ["Бишкек", "Москва", "дом"])
+
     def test_words_that_do_not_match_the_text_give_no_samples(self) -> None:
         xs = np.linspace(10, 40, 50)
         strokes = [np.column_stack([xs, 50 + np.sin(xs)])]
