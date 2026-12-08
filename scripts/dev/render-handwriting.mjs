@@ -5,6 +5,8 @@
 //   node scripts/dev/render-handwriting.mjs --sff font.sff.json --out page.png \
 //     [--style cursive|print] [--text "..."] [--size-pt 14] [--grid]
 //
+// --grid writes on the notebook (A5, 5 mm cells) page the production uses.
+//
 // Nothing is stored: no database, no storage, no order.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -18,6 +20,7 @@ import { PageLayoutEngine } from '../../dist/modules/compiler/layout/page-layout
 import { renderPagePng } from '../../dist/modules/compiler/preview/png-page.renderer.js';
 import { DEFAULT_COMPILER_CONFIGURATION } from '../../dist/modules/compiler/compiler-configuration.js';
 import { PathOptimizer } from '../../dist/modules/compiler/toolpath/path-optimizer.js';
+import { MEDIA_PAGE_GEOMETRY } from '../../dist/modules/document-processing/paper-size.js';
 import { ToolpathGenerator } from '../../dist/modules/compiler/toolpath/toolpath-generator.js';
 
 const DEFAULT_TEXT = [
@@ -71,7 +74,6 @@ const asset = parseHandwritingAsset(
   JSON.parse(readFileSync(values.sff, 'utf8')),
 );
 const cursive = values.style === 'cursive' && assetSupportsCursive(asset);
-const grid = values.grid ? { grid: { cellMm: 5 } } : {};
 const input = {
   schemaVersion: 1,
   compilationId: 'bench',
@@ -103,9 +105,7 @@ const input = {
   },
   density: { glyphHeightMm: 5, letterSpacingMm: 0.6 },
   compilerConfiguration: { id: 'bench', version: 1, checksum: 'c'.repeat(64) },
-  ...(values.grid
-    ? { pageGeometry: { widthMm: 210, heightMm: 297, ...grid } }
-    : {}),
+  ...(values.grid ? { pageGeometry: MEDIA_PAGE_GEOMETRY.A5 } : {}),
   ...(cursive ? { writingStyle: 'CURSIVE' } : {}),
   createdAt: new Date(0).toISOString(),
 };
