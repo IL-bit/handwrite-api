@@ -679,4 +679,17 @@ describe('cursive asset', () => {
     expect(points[0]).toEqual({ xMm: 10, yMm: 20 });
     expect(points.at(-1)).toEqual({ xMm: 12, yMm: 21 });
   });
+
+  it('comes level onto the top of a loop it joins', () => {
+    const to = { xMm: 14, yMm: 18 };
+    const points = connectorPoints({ xMm: 10, yMm: 22 }, to, 8, {
+      arriveLevel: true,
+    });
+    const before = points.at(-2)!;
+    // the last step runs forward, nearly flat, never down into the loop
+    expect(before.xMm).toBeLessThan(to.xMm);
+    expect(Math.abs(before.yMm - to.yMm)).toBeLessThan(
+      (to.xMm - before.xMm) * 0.5,
+    );
+  });
 });

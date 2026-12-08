@@ -67,6 +67,52 @@ export const LETTER_BAND_EM = 0.05;
 export const PEN_BACKTRACK_EM = 0.1;
 /** A mark (dot, breve) is no longer than this share of the em ... */
 export const MARK_MAX_LENGTH_EM = 0.35;
+/** A line whose ends are closer than this share of its size is a loop. */
+export const LOOP_CLOSE_SHARE = 0.2;
+
+/**
+ * Where a joined loop («о») is entered. The client starts an «о» written
+ * alone at its top right; a join from the tail before it would run
+ * straight through the loop, which then reads as «а». A hand takes the
+ * join up to the top of the loop and writes it on from there: the loop
+ * starts at its top, in the same direction, the same shape.
+ * Other lines are returned as they are, `loop: false`.
+ */
+export function enterLoop(
+  points: readonly Point[],
+  pen: Point,
+): { points: Point[]; loop: boolean } {
+  const unchanged = { points: [...points], loop: false };
+  if (points.length < 4) return unchanged;
+  const first = points[0]!;
+  const last = points[points.length - 1]!;
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const point of points) {
+    minX = Math.min(minX, point.xMm);
+    maxX = Math.max(maxX, point.xMm);
+    minY = Math.min(minY, point.yMm);
+    maxY = Math.max(maxY, point.yMm);
+  }
+  const size = Math.max(maxX - minX, maxY - minY);
+  if (
+    size === 0 ||
+    Math.hypot(first.xMm - last.xMm, first.yMm - last.yMm) >
+      LOOP_CLOSE_SHARE * size
+  )
+    return unchanged;
+  // the pen comes from the left: the loop stays where it was entered
+  if (pen.xMm >= minX) return unchanged;
+  // the closing point repeats the first one: the cycle is the rest
+  const cycle = points.slice(0, -1);
+  let best = 0;
+  for (const [index, point] of cycle.entries())
+    if (point.yMm < cycle[best]!.yMm) best = index;
+  const rotated = [...cycle.slice(best), ...cycle.slice(0, best)];
+  return { points: [...rotated, rotated[0]!], loop: true };
+}
 
 /** Unit direction a line leaves its start (backwards) or end (forwards) in. */
 export function lineDirection(
@@ -773,6 +819,16 @@ export class HandwritingEngine {
           );
           const marks = markStrokes(sourceStrokes, asset, joined);
           const body = lines.filter((_, index) => !marks.has(index));
+          let enteredLoop = false;
+          if (
+            placement.joinPrevious === true &&
+            previousPenEnd !== null &&
+            body[0] !== undefined
+          ) {
+            const entered = enterLoop(body[0].points, previousPenEnd);
+            enteredLoop = entered.loop;
+            body[0] = { ...body[0], points: entered.points };
+          }
           const start = body[0]?.points[0];
           if (
             placement.joinPrevious === true &&
@@ -793,6 +849,7 @@ export class HandwritingEngine {
                 ? {}
                 : { exit: previousPenDirection }),
               entry: lineDirection(body[0]!.points, 'start'),
+              arriveLevel: enteredLoop,
             });
             if (!inside(points, page.printableBounds))
               points = connectorPoints(previousPenEnd, start);
