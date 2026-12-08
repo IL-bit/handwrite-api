@@ -11,6 +11,7 @@ import { DEFAULT_COMPILER_CONFIGURATION } from './compiler-configuration.js';
 import { DocumentNormalizer } from './document/document-normalizer.js';
 import { CURSIVE_LETTERS } from './handwriting/cursive.js';
 import {
+  handMinWordGapEm,
   HandwritingEngine,
   inkOverlapMm,
   isPenHand,
@@ -31,7 +32,9 @@ const TOP = 450;
  * the baseline at the left, over a hump, to a tail at the right; «й» has
  * its breve as a second stroke above the letter.
  */
-function penAsset(words?: { text: string; widthEm: number }[]) {
+function penAsset(
+  words?: { text: string; widthEm: number; gapAfterEm?: number }[],
+) {
   const asset = createPrototypeHandwritingAsset();
   const result: HandwritingAsset = {
     ...asset,
@@ -253,6 +256,20 @@ describe('pen hands: a blank filled in on a tablet', () => {
       expect(inkOverlapMm(letters[index - 1]!, letters[index]!, 0.25, 0)).toBe(
         0,
       );
+  });
+});
+
+describe('least gap between words of a hand', () => {
+  it('is the narrow end of the measured gaps, or none for few samples', () => {
+    const word = (gapAfterEm: number) => ({
+      text: 'дом',
+      widthEm: 1,
+      gapAfterEm,
+    });
+    const gaps = [0.2, 0.12, 0.3, 0.15, 0.18, 0.25, 0.14, 0.16, 0.22, 0.19];
+    expect(handMinWordGapEm(penAsset(gaps.map(word)))).toBe(0.14);
+    expect(handMinWordGapEm(penAsset(gaps.slice(0, 5).map(word)))).toBeNull();
+    expect(handMinWordGapEm(createPrototypeHandwritingAsset())).toBeNull();
   });
 });
 

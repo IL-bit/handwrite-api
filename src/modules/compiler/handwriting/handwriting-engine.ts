@@ -172,12 +172,39 @@ export function inkOverlapMm(
 }
 /** Push of the line taken back at each space between words (em). */
 export const PUSH_ABSORB_EM = 0.15;
+/** The same for a hand whose word gaps are measured (em). */
+export const HAND_PUSH_ABSORB_EM = 0.03;
 /**
  * Least gap between words, in lowercase letter heights: taking the push
  * back must not close the space, and a leaning word must not run into the
  * next one.
  */
 export const WORD_MIN_GAP_X_HEIGHTS = 0.7;
+/**
+ * A hand with measured words (`hand.words`) keeps its own least gap: the
+ * gap only this share of its word gaps is narrower than.
+ */
+export const HAND_MIN_GAP_SHARE = 0.1;
+/** Fewer gaps than this say too little about the hand's least gap. */
+const HAND_MIN_GAP_SAMPLES = 8;
+
+const handMinGaps = new WeakMap<HandwritingAsset, number | null>();
+
+/** Least gap between words of the client's own hand (em), when measured. */
+export function handMinWordGapEm(asset: HandwritingAsset): number | null {
+  const known = handMinGaps.get(asset);
+  if (known !== undefined) return known;
+  const gaps = (asset.hand?.words ?? [])
+    .map((word) => word.gapAfterEm)
+    .filter((gap): gap is number => gap !== undefined)
+    .sort((a, b) => a - b);
+  const gap =
+    gaps.length < HAND_MIN_GAP_SAMPLES
+      ? null
+      : gaps[Math.floor(gaps.length * HAND_MIN_GAP_SHARE)]!;
+  handMinGaps.set(asset, gap);
+  return gap;
+}
 /** Lowercase height when the hand has too few letters to measure (em). */
 const FALLBACK_X_HEIGHT_EM = 0.3;
 
@@ -628,8 +655,17 @@ export class HandwritingEngine {
           previousRight = null;
           previousInk = null;
         }
+        // A hand with measured gaps keeps them: the shift is taken back only
+        // as far as its own narrow gaps allow.
         if (placement.word?.index === 0)
-          pushMm = Math.max(0, pushMm - PUSH_ABSORB_EM * placement.heightMm);
+          pushMm = Math.max(
+            0,
+            pushMm -
+              (handMinWordGapEm(asset) === null
+                ? PUSH_ABSORB_EM
+                : HAND_PUSH_ABSORB_EM) *
+                placement.heightMm,
+          );
         {
           const wordStart = placement.word?.index === 0;
           const body = printBody(asset);
@@ -658,12 +694,12 @@ export class HandwritingEngine {
               for (const points of ink)
                 for (const point of points)
                   minInk = Math.min(minInk, point.xMm);
-              return Math.max(
-                0,
-                previousRight +
-                  WORD_MIN_GAP_X_HEIGHTS * xHeightEm * placement.heightMm -
-                  minInk,
-              );
+              const handGap = handMinWordGapEm(asset);
+              const minGapMm =
+                handGap === null
+                  ? WORD_MIN_GAP_X_HEIGHTS * xHeightEm * placement.heightMm
+                  : handGap * placement.heightMm;
+              return Math.max(0, previousRight + minGapMm - minInk);
             }
             return inkOverlapMm(
               previousInk,
