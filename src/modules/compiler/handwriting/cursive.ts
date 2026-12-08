@@ -85,7 +85,7 @@ export function connectorPoints(
   from: Point,
   to: Point,
   steps = 8,
-  directions?: { exit?: Point; entry?: Point },
+  directions?: { exit?: Point; entry?: Point; arriveLevel?: boolean },
 ): Point[] {
   // One movement of the hand, not a wave: the pen leaves the tail forward
   // along the line (or along the tail when it runs forward and not down),
@@ -106,12 +106,17 @@ export function connectorPoints(
           yMm: from.yMm + forward.yMm * chord * 0.35,
         }
       : { xMm: from.xMm + dx * 0.4, yMm: from.yMm };
-  const c2 = { xMm: to.xMm - dx * 0.3, yMm: to.yMm - dy * 0.3 };
+  // to the top of a loop («о») the pen comes level from the left, over the
+  // loop's shoulder, and turns back into it
+  const level = directions?.arriveLevel === true;
+  const c2 = level
+    ? { xMm: to.xMm - dx * 0.5, yMm: to.yMm }
+    : { xMm: to.xMm - dx * 0.3, yMm: to.yMm - dy * 0.3 };
   const low = Math.max(from.yMm, to.yMm);
   const high = Math.min(from.yMm, to.yMm);
   // a level join is not ruled: it sags a little, as a pen's does
   const sag = CONNECTOR_SAG * dx * (1 - Math.abs(dy) / chord);
-  for (const control of [c1, c2])
+  for (const control of level ? [c1] : [c1, c2])
     control.yMm = Math.min(low, Math.max(high, control.yMm)) + sag;
   const points: Point[] = [];
   for (let index = 0; index <= steps; index += 1) {

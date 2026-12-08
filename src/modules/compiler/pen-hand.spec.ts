@@ -11,6 +11,7 @@ import { DEFAULT_COMPILER_CONFIGURATION } from './compiler-configuration.js';
 import { DocumentNormalizer } from './document/document-normalizer.js';
 import { CURSIVE_LETTERS } from './handwriting/cursive.js';
 import {
+  enterLoop,
   handMinWordGapEm,
   HandwritingEngine,
   inkOverlapMm,
@@ -429,5 +430,46 @@ describe('writing order of the plotter', () => {
     expect(commands.filter(({ kind }) => kind === 'PEN_DOWN')).toHaveLength(2);
     expect(statistics.penDownCount).toBe(2);
     expect(statistics.drawDistanceMm).toBeCloseTo(3, 6);
+  });
+
+  it('enters a joined loop at its top, in the same direction', () => {
+    // an «о» written from its top right, counter-clockwise
+    const loop: Point[] = [
+      { xMm: 3, yMm: 1 },
+      { xMm: 2, yMm: 0 },
+      { xMm: 1, yMm: 1 },
+      { xMm: 0, yMm: 2 },
+      { xMm: 1, yMm: 3 },
+      { xMm: 2, yMm: 4 },
+      { xMm: 3, yMm: 3 },
+      { xMm: 3, yMm: 1 },
+    ];
+    const entered = enterLoop(loop, { xMm: -2, yMm: 4 });
+    expect(entered.loop).toBe(true);
+    expect(entered.points[0]).toEqual({ xMm: 2, yMm: 0 });
+    expect(entered.points.at(-1)).toEqual({ xMm: 2, yMm: 0 });
+    expect(entered.points.slice(0, 3)).toEqual(loop.slice(1, 4));
+    expect(entered.points).toHaveLength(loop.length);
+  });
+
+  it('leaves open lines and loops met from the right as they are', () => {
+    const stem: Point[] = [
+      { xMm: 0, yMm: 0 },
+      { xMm: 0, yMm: 1 },
+      { xMm: 0, yMm: 2 },
+      { xMm: 0, yMm: 3 },
+    ];
+    expect(enterLoop(stem, { xMm: -2, yMm: 3 })).toEqual({
+      points: stem,
+      loop: false,
+    });
+    const loop: Point[] = [
+      { xMm: 1, yMm: 1 },
+      { xMm: 0, yMm: 0 },
+      { xMm: -1, yMm: 1 },
+      { xMm: 0, yMm: 2 },
+      { xMm: 1, yMm: 1 },
+    ];
+    expect(enterLoop(loop, { xMm: 5, yMm: 0 }).loop).toBe(false);
   });
 });
