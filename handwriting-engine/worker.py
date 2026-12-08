@@ -288,10 +288,12 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
         instructions += (f"{number}. Ниже на этой странице перепишите два контрольных предложения.",)
     if words_page_number(version) is not None:
         number = int(instructions[-1].strip().split(".")[0]) + 1
-        instructions += (
-            f"{number}. На последней странице напишите слова так, как пишете в тетради:",
-            "   своим обычным размером по клеткам, не стараясь писать красивее обычного.",
-        )
+        # one line: the «пропись» instructions already reach the control sentences
+        instructions += (f"{number}. На последней странице — слова: пишите по клеткам, как в тетради.",)
+    if control_on_first_page:
+        last_line_mm = 45 + 5.5 * (len(instructions) - 1)
+        if last_line_mm > control_tops_mm(version)[0] - 6:
+            raise RuntimeError("Instructions run into the control sentences")
     y = PAGE_HEIGHT_MM - 45
     for line in instructions:
         document.drawString(18 * mm, y * mm, line)
