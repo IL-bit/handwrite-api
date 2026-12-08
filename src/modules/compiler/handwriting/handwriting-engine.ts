@@ -5,6 +5,7 @@ import type {
   CursiveAnchors,
   HandwritingAsset,
   HandwritingGlyph,
+  HandwritingStroke,
   PageLayout,
   Point,
   Polyline,
@@ -58,6 +59,117 @@ function inside(points: readonly Point[], bounds: Bounds): boolean {
 
 /** Least gap between the ink of two joined letters (em). */
 export const LETTER_GAP_EM = 0.015;
+/** Least gap between the ink of two print letters of a word (em). */
+export const PRINT_LETTER_GAP_EM = 0.035;
+/** Height of a band in which two neighbouring letters are kept apart (em). */
+export const LETTER_BAND_EM = 0.05;
+/** A join never runs further back (left) than this (em): the pen is lifted. */
+export const PEN_BACKTRACK_EM = 0.1;
+/** A mark (dot, breve) is no longer than this share of the em ... */
+export const MARK_MAX_LENGTH_EM = 0.35;
+
+/** Unit direction a line leaves its start (backwards) or end (forwards) in. */
+export function lineDirection(
+  points: readonly Point[],
+  at: 'start' | 'end',
+): Point | undefined {
+  if (points.length < 2) return undefined;
+  const ordered = at === 'end' ? points : [...points].reverse();
+  const tip = ordered[ordered.length - 1]!;
+  const inner = ordered[Math.max(0, ordered.length - 4)]!;
+  const dx = at === 'end' ? tip.xMm - inner.xMm : inner.xMm - tip.xMm;
+  const dy = at === 'end' ? tip.yMm - inner.yMm : inner.yMm - tip.yMm;
+  const length = Math.hypot(dx, dy);
+  return length === 0 ? undefined : { xMm: dx / length, yMm: dy / length };
+}
+
+/**
+ * Strokes of a pen letter that are marks put on after it — the dots of
+ * «ё», the breve of «й», a dot of «i»: short, not the first stroke, and
+ * wholly above the lowercase letters.
+ */
+export function markStrokes(
+  strokes: readonly HandwritingStroke[],
+  asset: HandwritingAsset,
+  cursive = false,
+): Set<number> {
+  const marks = new Set<number>();
+  const body = (cursive ? letterBody(asset) : undefined) ?? printBody(asset);
+  if (body === undefined) return marks;
+  const top = body.top + 0.05 * asset.unitsPerEm;
+  for (const [index, stroke] of strokes.entries()) {
+    if (index === 0) continue;
+    let length = 0;
+    let lowest = Number.NEGATIVE_INFINITY;
+    for (const [pointIndex, point] of stroke.points.entries()) {
+      lowest = Math.max(lowest, point.y);
+      const before = stroke.points[pointIndex - 1];
+      if (before !== undefined)
+        length += Math.hypot(point.x - before.x, point.y - before.y);
+    }
+    if (lowest < top && length < MARK_MAX_LENGTH_EM * asset.unitsPerEm)
+      marks.add(index);
+  }
+  return marks;
+}
+
+/**
+ * How far (mm) the `current` letter must move right so that, in every band
+ * of height `bandMm` (and the bands next to it), its ink stays `gapMm` to
+ * the right of the `previous` letter's ink. Lines are sampled along their
+ * length, so a long straight piece counts in every band it crosses.
+ */
+export function inkOverlapMm(
+  previous: readonly (readonly Point[])[],
+  current: readonly (readonly Point[])[],
+  bandMm: number,
+  gapMm: number,
+): number {
+  if (!(bandMm > 0)) return 0;
+  const step = bandMm / 2;
+  const bands = (
+    strokes: readonly (readonly Point[])[],
+    pick: (left: number, right: number) => number,
+  ) => {
+    const result = new Map<number, number>();
+    const add = (point: Point) => {
+      const band = Math.floor(point.yMm / bandMm);
+      const known = result.get(band);
+      result.set(
+        band,
+        known === undefined ? point.xMm : pick(known, point.xMm),
+      );
+    };
+    for (const points of strokes) {
+      if (points.length === 1) add(points[0]!);
+      for (let index = 1; index < points.length; index += 1) {
+        const from = points[index - 1]!;
+        const to = points[index]!;
+        const pieces = Math.max(
+          1,
+          Math.ceil(Math.hypot(to.xMm - from.xMm, to.yMm - from.yMm) / step),
+        );
+        for (let piece = 0; piece <= pieces; piece += 1) {
+          const share = piece / pieces;
+          add({
+            xMm: from.xMm + (to.xMm - from.xMm) * share,
+            yMm: from.yMm + (to.yMm - from.yMm) * share,
+          });
+        }
+      }
+    }
+    return result;
+  };
+  const right = bands(previous, Math.max);
+  const left = bands(current, Math.min);
+  let need = 0;
+  for (const [band, minX] of left)
+    for (const near of [band - 1, band, band + 1]) {
+      const maxX = right.get(near);
+      if (maxX !== undefined) need = Math.max(need, maxX + gapMm - minX);
+    }
+  return need;
+}
 /** Push of the line taken back at each space between words (em). */
 export const PUSH_ABSORB_EM = 0.15;
 /**
@@ -91,15 +203,17 @@ export function parseHandwritingAsset(value: unknown): HandwritingAsset {
     throw new CompilationError('INVALID_HANDWRITING_ASSET');
   }
   const asset = value as Partial<HandwritingAsset>;
+  const keys = [
+    'schemaVersion',
+    'unitsPerEm',
+    'ascent',
+    'descent',
+    'defaultAdvance',
+    'glyphs',
+  ];
   if (
-    !exactKeys(value, [
-      'schemaVersion',
-      'unitsPerEm',
-      'ascent',
-      'descent',
-      'defaultAdvance',
-      'glyphs',
-    ]) ||
+    !exactKeys(value, asset.hand === undefined ? keys : [...keys, 'hand']) ||
+    (asset.hand !== undefined && !validHandProfile(asset.hand)) ||
     asset.schemaVersion !== 1 ||
     !finite(asset.unitsPerEm ?? Number.NaN) ||
     (asset.unitsPerEm ?? 0) <= 0 ||
@@ -199,6 +313,52 @@ export function parseHandwritingAsset(value: unknown): HandwritingAsset {
   return asset as HandwritingAsset;
 }
 
+const MAX_HAND_WORDS = 200;
+const MAX_HAND_WORD_LENGTH = 40;
+
+function validHandWord(word: unknown): boolean {
+  if (typeof word !== 'object' || word === null) return false;
+  const { text, widthEm, gapAfterEm } = word as Record<string, unknown>;
+  return (
+    exactKeys(
+      word,
+      gapAfterEm === undefined
+        ? ['text', 'widthEm']
+        : ['text', 'widthEm', 'gapAfterEm'],
+    ) &&
+    typeof text === 'string' &&
+    text.length > 0 &&
+    text.length <= MAX_HAND_WORD_LENGTH &&
+    typeof widthEm === 'number' &&
+    finite(widthEm) &&
+    widthEm > 0 &&
+    widthEm < 100 &&
+    (gapAfterEm === undefined ||
+      (typeof gapAfterEm === 'number' &&
+        finite(gapAfterEm) &&
+        gapAfterEm >= 0 &&
+        gapAfterEm < 100))
+  );
+}
+
+function validHandProfile(hand: unknown): boolean {
+  if (typeof hand !== 'object' || hand === null) return false;
+  const { source, words } = hand as Record<string, unknown>;
+  return (
+    exactKeys(hand, words === undefined ? ['source'] : ['source', 'words']) &&
+    (source === 'pen' || source === 'scan') &&
+    (words === undefined ||
+      (Array.isArray(words) &&
+        words.length <= MAX_HAND_WORDS &&
+        words.every(validHandWord)))
+  );
+}
+
+/** Every stroke of the hand is the path of a pen, in writing order. */
+export function isPenHand(asset: HandwritingAsset): boolean {
+  return asset.hand?.source === 'pen';
+}
+
 function assertCursiveAnchors(anchors: unknown): void {
   const point = (value: unknown) =>
     typeof value === 'object' &&
@@ -264,6 +424,8 @@ export class HandwritingEngine {
   ): StrokeGroup[] {
     const naturalVariation = options.naturalVariation ?? true;
     const tracedHand = isTracedHand(asset.glyphs);
+    // pen strokes are whole and in writing order: written as they are
+    const penHand = isPenHand(asset);
     const glyphs = new Map(
       asset.glyphs.map((glyph) => [glyph.unicodeSequence, glyph]),
     );
@@ -282,7 +444,23 @@ export class HandwritingEngine {
       let pushMm = 0;
       let pushLine: number | null = null;
       let previousRight: number | null = null;
+      // the ink of that letter on the sheet
+      let previousInk: Point[][] | null = null;
+      // pen hand: where the pen stopped, the way it was going, and the dots
+      // and breves of the word, written once the word is
+      let previousPenEnd: Point | null = null;
+      let previousPenDirection: Point | undefined;
+      const wordMarks: { group: StrokeGroup; line: Polyline }[] = [];
+      const flushMarks = () => {
+        for (const { group, line } of wordMarks) group.strokes.push(line);
+        wordMarks.length = 0;
+      };
       for (const placement of page.glyphs) {
+        if (placement.word?.index === 0 || placement.baselineYMm !== pushLine) {
+          flushMarks();
+          previousPenEnd = null;
+          previousPenDirection = undefined;
+        }
         const glyph = glyphs.get(placement.character);
         if (glyph === undefined) {
           throw new CompilationError(
@@ -373,15 +551,17 @@ export class HandwritingEngine {
                 },
                 asset.unitsPerEm,
                 letterBody(asset),
+                !penHand,
               )
             : null;
         // a traced letter is written in whole movements, not in the pieces
         // the tracer broke it into
         const letterStrokes = written?.strokes ?? variant.strokes;
         const traced = written !== null || tracedHand;
-        const wholeStrokes = traced
-          ? chainStrokes(letterStrokes, asset.unitsPerEm)
-          : letterStrokes;
+        const wholeStrokes =
+          traced && !penHand
+            ? chainStrokes(letterStrokes, asset.unitsPerEm)
+            : letterStrokes;
         const sourceStrokes = varies
           ? varyLoops(
               wholeStrokes,
@@ -446,47 +626,84 @@ export class HandwritingEngine {
           pushLine = placement.baselineYMm;
           pushMm = 0;
           previousRight = null;
+          previousInk = null;
         }
         if (placement.word?.index === 0)
           pushMm = Math.max(0, pushMm - PUSH_ABSORB_EM * placement.heightMm);
         {
-          const base = toSheet;
-          let push = pushMm;
           const wordStart = placement.word?.index === 0;
-          if (
-            (placement.joinPrevious === true || wordStart) &&
-            previousRight !== null
-          ) {
-            let minInk = Number.POSITIVE_INFINITY;
-            for (const stroke of sourceStrokes)
-              for (const point of stroke.points)
-                minInk = Math.min(minInk, base(point).xMm + push);
-            const body = printBody(asset);
-            const xHeightEm =
-              body === undefined
-                ? FALLBACK_X_HEIGHT_EM
-                : (body.baseline - body.top) / asset.unitsPerEm;
-            const gapMm =
-              (wordStart ? WORD_MIN_GAP_X_HEIGHTS * xHeightEm : LETTER_GAP_EM) *
-              placement.heightMm;
-            const need = previousRight + gapMm - minInk;
-            if (need > 0) push += need;
+          const body = printBody(asset);
+          const xHeightEm =
+            body === undefined
+              ? FALLBACK_X_HEIGHT_EM
+              : (body.baseline - body.top) / asset.unitsPerEm;
+          // How far `shape` must move right to keep clear of the letter
+          // before it. Between words: the whole letters, a word gap apart.
+          // Inside a word: band by band of height, so a leaning letter may
+          // reach over the foot of the next one, as in a hand, but no line
+          // of one letter ever runs into the other.
+          const needFor = (
+            shape: (point: { x: number; y: number }) => Point,
+            push: number,
+          ): number => {
+            if (previousRight === null || previousInk === null) return 0;
+            const ink = sourceStrokes.map((stroke) =>
+              stroke.points.map((point) => {
+                const sheet = shape(point);
+                return { xMm: sheet.xMm + push, yMm: sheet.yMm };
+              }),
+            );
+            if (wordStart) {
+              let minInk = Number.POSITIVE_INFINITY;
+              for (const points of ink)
+                for (const point of points)
+                  minInk = Math.min(minInk, point.xMm);
+              return Math.max(
+                0,
+                previousRight +
+                  WORD_MIN_GAP_X_HEIGHTS * xHeightEm * placement.heightMm -
+                  minInk,
+              );
+            }
+            return inkOverlapMm(
+              previousInk,
+              ink,
+              LETTER_BAND_EM * placement.heightMm,
+              (placement.joinPrevious === true
+                ? LETTER_GAP_EM
+                : PRINT_LETTER_GAP_EM) * placement.heightMm,
+            );
+          };
+          const fitsSheet = (
+            shape: (point: { x: number; y: number }) => Point,
+            push: number,
+          ) =>
+            sourceStrokes.every((stroke) =>
+              inside(
+                stroke.points.map((point) => {
+                  const sheet = shape(point);
+                  return { xMm: sheet.xMm + push, yMm: sheet.yMm };
+                }),
+                page.printableBounds,
+              ),
+            );
+          let shape = toSheet;
+          let push = pushMm + needFor(shape, pushMm);
+          // at the edge of the sheet the letter is written as laid out
+          // (unvaried) before it is allowed to touch its neighbour
+          if (push > 0 && !fitsSheet(shape, push) && shape !== plainSheet) {
+            shape = plainSheet;
+            push = pushMm + needFor(shape, pushMm);
           }
-          const pushed =
-            (shift: number) => (point: { x: number; y: number }) => {
-              const sheet = base(point);
-              return { xMm: sheet.xMm + shift, yMm: sheet.yMm };
-            };
-          // a push that leaves the printable area is not made
-          if (
-            push > 0 &&
-            !sourceStrokes.every((stroke) =>
-              inside(stroke.points.map(pushed(push)), page.printableBounds),
-            )
-          )
-            push = 0;
+          if (push > 0 && !fitsSheet(shape, push)) push = 0;
           pushMm = push;
-          if (push > 0) toSheet = pushed(push);
+          toSheet =
+            push > 0
+              ? (point) => {
+                  const sheet = shape(point);
+                  return { xMm: sheet.xMm + push, yMm: sheet.yMm };
+                }
+              : shape;
         }
         const sheetStrokes = sourceStrokes.map((stroke) =>
           stroke.points.map(toSheet),
@@ -500,7 +717,74 @@ export class HandwritingEngine {
                 ? point.xMm
                 : Math.max(letterRight, point.xMm);
         previousRight = letterRight;
+        previousInk = sheetStrokes;
         const reachMm = placement.heightMm * ANCHOR_REACH_EM;
+        if (penHand) {
+          // The pen goes on from where it is: the join runs from the end of
+          // the last line of the letter before to where this letter's pen
+          // starts, both as the client wrote them. Dots and the breve
+          // («ё», «й», «i») are put on after the word, as a hand does.
+          const lines = sourceStrokes.map((stroke, strokeIndex) =>
+            this.letterLine(
+              placement,
+              page,
+              sheetStrokes[strokeIndex]!,
+              `${placement.id}:stroke:${strokeIndex + 1}`,
+              stroke.closed,
+              traced,
+              false,
+            ),
+          );
+          const marks = markStrokes(sourceStrokes, asset, joined);
+          const body = lines.filter((_, index) => !marks.has(index));
+          const start = body[0]?.points[0];
+          if (
+            placement.joinPrevious === true &&
+            previousPenEnd !== null &&
+            start !== undefined &&
+            // (no random lifts: where this hand lifts the pen shows in its
+            // own letters) a hand lifts the pen rather than going back over
+            // the letter
+            start.xMm >=
+              previousPenEnd.xMm - PEN_BACKTRACK_EM * placement.heightMm &&
+            Math.hypot(
+              start.xMm - previousPenEnd.xMm,
+              start.yMm - previousPenEnd.yMm,
+            ) > CONNECTOR_MIN_GAP_MM
+          ) {
+            let points = connectorPoints(previousPenEnd, start, 8, {
+              ...(previousPenDirection === undefined
+                ? {}
+                : { exit: previousPenDirection }),
+              entry: lineDirection(body[0]!.points, 'start'),
+            });
+            if (!inside(points, page.printableBounds))
+              points = connectorPoints(previousPenEnd, start);
+            const connector: Polyline = {
+              sourceId: `${placement.id}:connector`,
+              sourceReference: placement.sourceReference,
+              category: placement.category,
+              pageNumber: page.pageNumber,
+              dependencyKey: placement.dependencyKey,
+              toolId: placement.toolId,
+              points,
+              reversible: false,
+              closed: false,
+              written: true,
+            };
+            this.assertInsideBounds(connector, page.printableBounds);
+            group.strokes.push(connector);
+          }
+          group.strokes.push(...body);
+          for (const [index, line] of lines.entries())
+            if (marks.has(index)) wordMarks.push({ group, line });
+          const last = body.at(-1)?.points;
+          previousPenEnd = last?.at(-1) ?? null;
+          previousPenDirection =
+            last === undefined ? undefined : lineDirection(last, 'end');
+          groupMap.set(key, group);
+          continue;
+        }
         if (placement.joinPrevious === true && previousExit !== null) {
           const lifted =
             naturalVariation &&
@@ -558,8 +842,9 @@ export class HandwritingEngine {
               dependencyKey: placement.dependencyKey,
               toolId: placement.toolId,
               points,
-              reversible: true,
+              reversible: !penHand,
               closed: false,
+              written: true,
             };
             this.assertInsideBounds(connector, page.printableBounds);
             group.strokes.push(connector);
@@ -572,40 +857,21 @@ export class HandwritingEngine {
           previousExit === null || !naturalVariation
             ? undefined
             : anchorDirection(sheetStrokes, previousExit, 'exit', reachMm);
-        for (const [strokeIndex, stroke] of sourceStrokes.entries()) {
-          const sheet = sheetStrokes[strokeIndex]!;
-          // a traced line is drawn as a pen's smooth curve, kept on the sheet
-          const points = simplifyPoints(
-            traced && !stroke.closed
-              ? smoothTrace(sheet).map((point) => ({
-                  xMm: Math.min(
-                    page.printableBounds.maxX,
-                    Math.max(page.printableBounds.minX, point.xMm),
-                  ),
-                  yMm: Math.min(
-                    page.printableBounds.maxY,
-                    Math.max(page.printableBounds.minY, point.yMm),
-                  ),
-                }))
-              : sheet,
-            GLYPH_SIMPLIFY_MM,
+        for (const [strokeIndex, stroke] of sourceStrokes.entries())
+          group.strokes.push(
+            this.letterLine(
+              placement,
+              page,
+              sheetStrokes[strokeIndex]!,
+              `${placement.id}:stroke:${strokeIndex + 1}`,
+              stroke.closed,
+              traced,
+              !stroke.closed,
+            ),
           );
-          const polyline: Polyline = {
-            sourceId: `${placement.id}:stroke:${strokeIndex + 1}`,
-            sourceReference: placement.sourceReference,
-            category: placement.category,
-            pageNumber: page.pageNumber,
-            dependencyKey: placement.dependencyKey,
-            toolId: placement.toolId,
-            points,
-            reversible: !stroke.closed,
-            closed: stroke.closed,
-          };
-          this.assertInsideBounds(polyline, page.printableBounds);
-          group.strokes.push(polyline);
-        }
         groupMap.set(key, group);
       }
+      flushMarks();
       for (const picture of page.pictures ?? []) {
         const key = `${page.pageNumber}:${picture.dependencyKey}:${picture.toolId}`;
         const group = groupMap.get(key) ?? {
@@ -639,6 +905,42 @@ export class HandwritingEngine {
         left.dependencyKey.localeCompare(right.dependencyKey) ||
         left.toolId.localeCompare(right.toolId),
     );
+  }
+
+  /** One line of a letter on the sheet: a traced line as a pen's smooth curve. */
+  private letterLine(
+    placement: PageLayout['pages'][number]['glyphs'][number],
+    page: PageLayout['pages'][number],
+    sheet: Point[],
+    sourceId: string,
+    closed: boolean,
+    traced: boolean,
+    reversible: boolean,
+  ): Polyline {
+    const bounds = page.printableBounds;
+    const points = simplifyPoints(
+      traced && !closed
+        ? smoothTrace(sheet).map((point) => ({
+            xMm: Math.min(bounds.maxX, Math.max(bounds.minX, point.xMm)),
+            yMm: Math.min(bounds.maxY, Math.max(bounds.minY, point.yMm)),
+          }))
+        : sheet,
+      GLYPH_SIMPLIFY_MM,
+    );
+    const polyline: Polyline = {
+      sourceId,
+      sourceReference: placement.sourceReference,
+      category: placement.category,
+      pageNumber: page.pageNumber,
+      dependencyKey: placement.dependencyKey,
+      toolId: placement.toolId,
+      points,
+      reversible,
+      closed,
+      written: true,
+    };
+    this.assertInsideBounds(polyline, bounds);
+    return polyline;
   }
 
   private assertInsideBounds(

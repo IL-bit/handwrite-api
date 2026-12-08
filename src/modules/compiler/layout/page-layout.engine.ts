@@ -70,6 +70,20 @@ interface Placement {
 /** How far a joined letter may reach under the previous one (em). */
 const LETTER_OVERLAP_EM = 0.01;
 
+/** Extra room between letters and the space between words of a hand (mm). */
+interface HandFit {
+  letterMm: number;
+  wordMm: number;
+}
+/** Limits of the fitted room between letters (em): a bad sample stays sane. */
+export const HAND_FIT_MAX_LETTER_EM = 0.25;
+export const HAND_FIT_MAX_TIGHTEN_EM = 0.05;
+export const HAND_FIT_MAX_PRINT_LETTER_EM = 0.1;
+/** The gap between words is at least this many gaps between letters. */
+export const WORD_TO_LETTER_GAP = 2.5;
+/** The fitted space between words is never narrower than this (em). */
+export const HAND_FIT_MIN_WORD_EM = 0.05;
+
 const writtenExtentCache = new WeakMap<
   WrittenForm,
   { minX: number; maxX: number }
@@ -400,7 +414,7 @@ export class PageLayoutEngine {
       x = lineStartX;
     };
     const advanceFor = (character: string, metrics: TextMetrics): number => {
-      if (character === ' ') return metrics.wordSpacingMm;
+      if (character === ' ') return handFit(metrics).wordMm;
       const glyph = glyphs.get(character);
       if (glyph === undefined) throw new CompilationError('MISSING_GLYPH');
       return (
@@ -409,6 +423,88 @@ export class PageLayoutEngine {
       );
     };
     const cursive = input.writingStyle === 'CURSIVE';
+    /**
+     * Room the client's own hand leaves between letters and between words
+     * (mm, for one text size). A personal hand carries words the client
+     * wrote with a pen (`hand.words`): each sample word is laid out here
+     * as the client's letters, and the extra room between its letters is
+     * whatever makes it as wide as the written one (the median over the
+     * words). The space between words is the client's median gap.
+     */
+    const handFits = new Map<TextMetrics, HandFit>();
+    let fitting = false;
+    const handFit = (metrics: TextMetrics): HandFit => {
+      const plain: HandFit = { letterMm: 0, wordMm: metrics.wordSpacingMm };
+      const samples = asset.hand?.words;
+      if (fitting || samples === undefined || samples.length === 0)
+        return plain;
+      const known = handFits.get(metrics);
+      if (known !== undefined) return known;
+      fitting = true;
+      try {
+        const letterShares: number[] = [];
+        const wordGaps: number[] = [];
+        for (const sample of samples) {
+          const characters = [...sample.text];
+          if (sample.gapAfterEm !== undefined)
+            wordGaps.push(sample.gapAfterEm * metrics.emMm);
+          if (
+            characters.length < 2 ||
+            characters.some((character) => !glyphs.has(character))
+          )
+            continue;
+          let cursor = 0;
+          let right = 0;
+          let previous: JoinPoint | null = null;
+          for (const [index, character] of characters.entries()) {
+            const next = characters[index + 1];
+            const placed = place(
+              character,
+              cursor,
+              previous,
+              cursive && next !== undefined && connects(character, next),
+              metrics,
+            );
+            right = Math.max(right, placed.right);
+            cursor = placed.nextCursor;
+            previous = placed.join;
+          }
+          letterShares.push(
+            (sample.widthEm * metrics.emMm - right) / (characters.length - 1),
+          );
+        }
+        const median = (values: number[]) =>
+          [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
+        // Letters set apart (print) stand closer than the same letters
+        // joined: a joining line takes room a gap does not.
+        const letterMm = Math.min(
+          (cursive ? HAND_FIT_MAX_LETTER_EM : HAND_FIT_MAX_PRINT_LETTER_EM) *
+            metrics.emMm,
+          Math.max(
+            -HAND_FIT_MAX_TIGHTEN_EM * metrics.emMm,
+            median(letterShares) ?? 0,
+          ),
+        );
+        const gapMm = median(wordGaps);
+        // room after a letter before the space is added to it
+        const letterGapMm = metrics.letterSpacingMm + letterMm;
+        const fit: HandFit = {
+          letterMm,
+          wordMm: Math.max(
+            HAND_FIT_MIN_WORD_EM * metrics.emMm,
+            // words must read as words: their gap well over a letter gap
+            Math.max(
+              gapMm ?? metrics.wordSpacingMm + letterGapMm,
+              WORD_TO_LETTER_GAP * letterGapMm,
+            ) - letterGapMm,
+          ),
+        };
+        handFits.set(metrics, fit);
+        return fit;
+      } finally {
+        fitting = false;
+      }
+    };
     /**
      * Where a character goes when the pen is at `cursor`. In «пропись» a
      * Russian/Kyrgyz letter is positioned by its anchors: its entry lands on
@@ -447,7 +543,8 @@ export class PageLayoutEngine {
         return {
           originX: cursor - glyph.boundingBox.minX * scale,
           right,
-          nextCursor: right + metrics.letterSpacingMm,
+          nextCursor:
+            right + metrics.letterSpacingMm + handFit(metrics).letterMm,
           join: null,
           joinPrevious: false,
         };
@@ -470,7 +567,12 @@ export class PageLayoutEngine {
         };
       }
       const scale = metrics.emMm / asset.unitsPerEm;
-      const written = writtenForm(variant, asset.unitsPerEm, letterBody(asset));
+      const written = writtenForm(
+        variant,
+        asset.unitsPerEm,
+        letterBody(asset),
+        asset.hand?.source !== 'pen',
+      );
       const extent = writtenExtent(written);
       const joinPrevious = joinsPrevious && written.entry !== undefined;
       // A tail ending above the baseline flows into the next upstroke: the
@@ -512,6 +614,7 @@ export class PageLayoutEngine {
           : previous.exitX + joinGap - anchor!.x * scale;
       // a joined letter never runs into the one before it (the first leg of
       // «т» leans left of where its pen starts)
+      // ... and stands as far from it as the client's joins are long
       const originX = !joinPrevious
         ? joinedX
         : Math.max(
@@ -519,12 +622,12 @@ export class PageLayoutEngine {
             previous.right -
               LETTER_OVERLAP_EM * metrics.emMm -
               extent.minX * scale,
-          );
+          ) + handFit(metrics).letterMm;
       const right = originX + extent.maxX * scale;
       return {
         originX,
         right,
-        nextCursor: right + metrics.letterSpacingMm,
+        nextCursor: right + metrics.letterSpacingMm + handFit(metrics).letterMm,
         join:
           written.exit === undefined
             ? null

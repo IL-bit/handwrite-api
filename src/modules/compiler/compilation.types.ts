@@ -267,6 +267,30 @@ export interface HandwritingGlyph {
   variants: HandwritingGlyphVariant[];
 }
 
+/**
+ * Where the strokes of a personal hand come from. `pen`: the client filled
+ * the blank on a tablet or phone and every stroke is the path of the pen,
+ * in the order and direction it was written; `scan`: traced from a picture.
+ */
+export type HandSource = 'pen' | 'scan';
+
+/**
+ * A word the client wrote by hand (the control sentences, the word page),
+ * measured in the font's em: its ink width and the space after it.
+ */
+export interface HandWordSample {
+  text: string;
+  widthEm: number;
+  /** Absent on the last word of a written line. */
+  gapAfterEm?: number;
+}
+
+export interface HandProfile {
+  source: HandSource;
+  /** Words of the client's own writing the spacing is fitted to. */
+  words?: HandWordSample[];
+}
+
 export interface HandwritingAsset {
   schemaVersion: 1;
   unitsPerEm: number;
@@ -274,6 +298,8 @@ export interface HandwritingAsset {
   descent: number;
   defaultAdvance: number;
   glyphs: HandwritingGlyph[];
+  /** Personal hands made since pen strokes are read (absent before). */
+  hand?: HandProfile;
 }
 
 export interface CompilerConfiguration {
@@ -381,6 +407,12 @@ export interface Polyline {
   points: Point[];
   reversible: boolean;
   closed: boolean;
+  /**
+   * Handwriting: the strokes are written in the order a hand writes them
+   * (letter by letter, word by word) and the path optimizer keeps it.
+   * Absent on pictures, which are drawn in the shortest order.
+   */
+  written?: true;
 }
 
 export interface StrokeGroup {

@@ -520,7 +520,8 @@ def _find_markers(gray: Any, cv2: Any, np: Any) -> list[tuple[float, float]]:
     return selected
 
 
-def _align_page(gray: Any, cv2: Any, np: Any) -> Any:
+def _align_transform(gray: Any, cv2: Any, np: Any) -> tuple[Any, tuple[int, int]]:
+    """Perspective transform from the rendered page to the aligned page, and the aligned size."""
     markers = _find_markers(gray, cv2, np)
     target_width = int(PAGE_WIDTH_MM / 25.4 * RENDER_DPI)
     target_height = int(PAGE_HEIGHT_MM / 25.4 * RENDER_DPI)
@@ -528,8 +529,130 @@ def _align_page(gray: Any, cv2: Any, np: Any) -> Any:
     margin_y = int((MARKER_MARGIN_MM + MARKER_SIZE_MM / 2) / PAGE_HEIGHT_MM * target_height)
     source = np.float32(markers)
     target = np.float32(((margin_x, margin_y), (target_width - margin_x, margin_y), (margin_x, target_height - margin_y), (target_width - margin_x, target_height - margin_y)))
-    transform = cv2.getPerspectiveTransform(source, target)
-    return cv2.warpPerspective(gray, transform, (target_width, target_height), borderValue=255)
+    return cv2.getPerspectiveTransform(source, target), (target_width, target_height)
+
+
+def _align_page(gray: Any, cv2: Any, np: Any) -> Any:
+    transform, size = _align_transform(gray, cv2, np)
+    return cv2.warpPerspective(gray, transform, size, borderValue=255)
+
+
+# A blank filled in on a tablet or phone keeps every pen stroke as a PDF ink
+# annotation: the exact path of the pen, in the order and direction it was
+# written. That is the hand itself; tracing the rendered picture only
+# guesses it (the tracer breaks a letter at every crossing and rounds it to
+# pixels). Points of a stroke closer than this (aligned pixels) are one.
+INK_MIN_STEP_PX = 0.6
+# A stroke shorter than this (aligned pixels) is a dot.
+INK_DOT_PX = 4.0
+PDF_ANNOT_INK = 15
+
+
+class PageInk:
+    """Pen strokes of one page in aligned-page pixels, in writing order."""
+
+    def __init__(self, strokes: list[Any]) -> None:
+        self.strokes = strokes
+
+    def in_rect(self, x1: float, y1: float, x2: float, y2: float) -> list[Any]:
+        """Strokes with most of their points inside the rectangle."""
+        chosen = []
+        for stroke in self.strokes:
+            inside = ((stroke[:, 0] >= x1) & (stroke[:, 0] <= x2) & (stroke[:, 1] >= y1) & (stroke[:, 1] <= y2)).sum()
+            if inside * 2 > len(stroke):
+                chosen.append(stroke)
+        return chosen
+
+
+def _page_ink(document: Any, page_number: int, transform: Any, cv2: Any, np: Any) -> PageInk | None:
+    """Ink annotations of a page mapped into the aligned page; None without any."""
+    try:
+        import pypdfium2.raw as pdfium_raw  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover - pypdfium2 is a dependency
+        return None
+    page = document[page_number - 1]
+    _, page_height = page.get_size()
+    scale = RENDER_DPI / 72.0
+    strokes: list[Any] = []
+    for index in range(pdfium_raw.FPDFPage_GetAnnotCount(page)):
+        annotation = pdfium_raw.FPDFPage_GetAnnot(page, index)
+        if not annotation:
+            continue
+        try:
+            if pdfium_raw.FPDFAnnot_GetSubtype(annotation) != PDF_ANNOT_INK:
+                continue
+            for path in range(pdfium_raw.FPDFAnnot_GetInkListCount(annotation)):
+                count = pdfium_raw.FPDFAnnot_GetInkListPath(annotation, path, None, 0)
+                if count <= 0:
+                    continue
+                buffer = (pdfium_raw.FS_POINTF * count)()
+                pdfium_raw.FPDFAnnot_GetInkListPath(annotation, path, buffer, count)
+                rendered = np.float32([[[point.x * scale, (page_height - point.y) * scale]] for point in buffer])
+                aligned = cv2.perspectiveTransform(rendered, transform).reshape(-1, 2)
+                kept = [aligned[0]]
+                for point in aligned[1:]:
+                    if float(np.hypot(*(point - kept[-1]))) >= INK_MIN_STEP_PX:
+                        kept.append(point)
+                strokes.append(np.float64(kept))
+        finally:
+            pdfium_raw.FPDFPage_CloseAnnot(annotation)
+    return PageInk(strokes) if strokes else None
+
+
+def _ink_cell_strokes(
+    ink: PageInk | None, aligned: Any, cell: Any
+) -> list[Any]:
+    """Pen strokes written in a cell, in aligned-page pixels."""
+    if ink is None:
+        return []
+    pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
+    pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
+    return ink.in_rect(
+        cell.x_mm * pixels_per_mm_x,
+        (cell.y_mm + LABEL_BOTTOM_MM * 0.5) * pixels_per_mm_y,
+        (cell.x_mm + cell.width_mm) * pixels_per_mm_x,
+        (cell.y_mm + cell.height_mm) * pixels_per_mm_y,
+    )
+
+
+def _ink_to_crop(strokes: list[Any], aligned: Any, cell: Any, y_offset: int) -> list[Any]:
+    """Pen strokes in the pixels of the cell crop (the frame `_trace_skeleton` maps)."""
+    pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
+    pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
+    left = int((cell.x_mm + 2.2) * pixels_per_mm_x)
+    top = int((cell.y_mm + STANDARD_TOP_INSET_MM) * pixels_per_mm_y) - y_offset
+    return [stroke - (left, top) for stroke in strokes]
+
+
+def _ink_units(crop_strokes: list[Any], frame: tuple[int, int, int], cv2: Any, np: Any) -> list[dict[str, Any]]:
+    """Pen strokes (crop pixels) in font units, written as the hand wrote them."""
+    y_offset, height, width = frame
+    result: list[dict[str, Any]] = []
+    for stroke in crop_strokes:
+        length = float(np.hypot(*np.diff(stroke, axis=0).T).sum()) if len(stroke) > 1 else 0.0
+        if length < INK_DOT_PX:
+            # a tap of the pen: a short dash where it landed
+            centre_x, centre_y = stroke.mean(axis=0)
+            half = max(1.0, INK_DOT_PX / 4)
+            points = [(centre_x - half, centre_y), (centre_x + half, centre_y)]
+        else:
+            simplified = cv2.approxPolyDP(np.float32(stroke).reshape(-1, 1, 2), 0.35, False).reshape(-1, 2)
+            points = [tuple(point) for point in simplified]
+            if len(points) < 2:
+                points = [tuple(stroke[0]), tuple(stroke[-1])]
+        result.append(
+            {
+                "points": [
+                    {
+                        "x": round(float(x) / max(width - 1, 1) * UNITS_PER_EM, 3),
+                        "y": round(float(y - y_offset) / max(height - 1, 1) * UNITS_PER_EM, 3),
+                    }
+                    for x, y in points
+                ],
+                "closed": False,
+            }
+        )
+    return result
 
 
 def _decode_template_qr(gray: Any, detector: Any, cv2: Any) -> str:
@@ -666,7 +789,9 @@ def _read_cell(
     return clean, kept_components, y_offset, standard_height, standard_width
 
 
-def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any) -> tuple[dict[str, Any] | None, str | None]:
+def _extract_glyph(
+    aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any, ink: PageInk | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
     small = cell.character in SMALL_MARK_CHARACTERS
     read = _read_cell(aligned, cell, cv2, np, small)
     if read is None:
@@ -692,7 +817,13 @@ def _extract_glyph(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any)
         return None, "GLYPH_TOO_SMALL"
     if width_ratio > 0.98 or height_ratio > 1.2 or xs.min() == 0 or ys.min() == 0:
         return None, "GLYPH_TOUCHES_BORDER"
-    strokes = _trace_skeleton(clean, cv2, np, skeletonize, frame, allow_dots=small)
+    pen = _ink_cell_strokes(ink, aligned, cell)
+    if pen:
+        strokes = _ink_units(
+            _ink_to_crop(pen, aligned, cell, y_offset), frame or (0, standard_height, standard_width), cv2, np
+        )
+    else:
+        strokes = _trace_skeleton(clean, cv2, np, skeletonize, frame, allow_dots=small)
     if not strokes:
         return None, "VECTORIZATION_FAILED"
     min_x = min(point["x"] for stroke in strokes for point in stroke["points"])
@@ -774,7 +905,9 @@ def _skeleton_endpoints(mask: Any, np: Any, skeletonize: Any) -> list[tuple[int,
     return sorted(endpoints)
 
 
-def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any) -> tuple[dict[str, Any] | None, str | None]:
+def _extract_cursive(
+    aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: Any, ink: PageInk | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
     """Joined («пропись») form of a letter with its entry and exit anchors."""
     read = _read_cell(aligned, cell, cv2, np, False, CURSIVE_BOTTOM_INSET_MM)
     if read is None:
@@ -798,7 +931,9 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
     # instead of 7 mm): they are scaled to the size of earlier templates.
     frame = _print_frame(aligned, cell, y_offset, x_height_mm / CURSIVE_X_HEIGHT_MM)
     frame_offset, frame_height, print_width = frame
-    strokes = _trace_skeleton(clean, cv2, np, skeletonize, frame)
+    pen = _ink_cell_strokes(ink, aligned, cell)
+    pen_crop = _ink_to_crop(pen, aligned, cell, y_offset) if pen else []
+    strokes = _ink_units(pen_crop, frame, cv2, np) if pen_crop else _trace_skeleton(clean, cv2, np, skeletonize, frame)
     if not strokes:
         return None, "VECTORIZATION_FAILED"
     pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
@@ -813,9 +948,13 @@ def _extract_cursive(aligned: Any, cell: Any, cv2: Any, np: Any, skeletonize: An
     band = CURSIVE_ANCHOR_BAND_MM * (x_height_mm / CURSIVE_X_HEIGHT_MM)
     band_top = baseline_y - (x_height_mm + band) * pixels_per_mm_y
     band_bottom = baseline_y + band * pixels_per_mm_y
-    endpoints = [
-        point for point in _skeleton_endpoints(clean, np, skeletonize) if band_top <= point[0] <= band_bottom
-    ]
+    # where the pen landed and lifted: (y, x) like the ends of the skeleton
+    ends = (
+        [(int(round(y)), int(round(x))) for stroke in pen_crop for x, y in (stroke[0], stroke[-1])]
+        if pen_crop
+        else _skeleton_endpoints(clean, np, skeletonize)
+    )
+    endpoints = [point for point in ends if band_top <= point[0] <= band_bottom]
     form = cell.form
     entry = None
     exit_point = None
@@ -1298,6 +1437,131 @@ def _control_text_problems(control_page: Any, version: str, page_number: int, cv
     return problems
 
 
+# Words written by the pen (the control sentences, the word page): how wide
+# a word comes out and how far apart words stand in the client's own
+# writing. The compiler fits the room of its joins and spaces to them.
+WORD_RESAMPLE_MM = 0.15
+# Points of a line (arc-length resampled) in the busiest rows: the band of
+# the lowercase letters. A row with this share of the busiest one is in it.
+CORE_ROW_SHARE = 0.35
+CORE_BINS = 60
+# A gap wider than this share of the core height parts two words.
+WORD_SPLIT_CORE = 0.55
+MAX_WORD_SAMPLES = 120
+
+
+def _resample(points: Any, step: float, np: Any) -> Any:
+    """Points every `step` along a polyline: density by length, not by time."""
+    if len(points) < 2:
+        return points
+    segments = np.hypot(*np.diff(points, axis=0).T)
+    along = np.concatenate([[0.0], np.cumsum(segments)])
+    if along[-1] <= 0:
+        return points[:1]
+    stations = np.arange(0.0, along[-1] + 1e-9, step)
+    return np.column_stack([np.interp(stations, along, points[:, 0]), np.interp(stations, along, points[:, 1])])
+
+
+def _core_height(points: Any, np: Any) -> float:
+    """Height of the busiest band of a line's ink (the lowercase body)."""
+    histogram, edges = np.histogram(points[:, 1], bins=CORE_BINS)
+    rows = edges[:-1][histogram >= histogram.max() * CORE_ROW_SHARE]
+    return float(rows.max() - rows.min() + (edges[1] - edges[0])) if rows.size else 0.0
+
+
+def _written_lines(strokes: list[Any], np: Any) -> list[list[Any]]:
+    """Pen strokes of a box grouped into written lines, top to bottom."""
+    lines: list[list[Any]] = []
+    heights = [float(np.ptp(stroke[:, 1])) for stroke in strokes]
+    tolerance = max(1.0, float(np.median(heights)) * 0.8) if heights else 1.0
+    for stroke in sorted(strokes, key=lambda item: float(item[:, 1].mean())):
+        centre = float(stroke[:, 1].mean())
+        for line in lines:
+            if abs(float(np.median([item[:, 1].mean() for item in line])) - centre) < tolerance:
+                line.append(stroke)
+                break
+        else:
+            lines.append([stroke])
+    return lines
+
+
+def _word_samples(
+    strokes_mm: list[Any], texts: list[str], glyph_core_units: float, np: Any
+) -> list[dict[str, Any]]:
+    """Pen words of one box paired with their text, in font em units.
+
+    `glyph_core_units` is the core height of the hand's own lowercase letters
+    in font units: the same measure taken on the words gives the scale from
+    the box (mm) to the font, whatever size the client wrote the words in.
+    Nothing is returned when the words cannot be paired with the text.
+    """
+    measured: list[tuple[float, float | None, float]] = []
+    for line in _written_lines(strokes_mm, np):
+        resampled = np.vstack([_resample(stroke, WORD_RESAMPLE_MM, np) for stroke in line])
+        core = _core_height(resampled, np)
+        if core <= 0:
+            return []
+        spans = sorted((float(stroke[:, 0].min()), float(stroke[:, 0].max())) for stroke in line)
+        words = [list(spans[0])]
+        for left, right in spans[1:]:
+            if left - words[-1][1] > WORD_SPLIT_CORE * core:
+                words.append([left, right])
+            else:
+                words[-1][1] = max(words[-1][1], right)
+        for index, (left, right) in enumerate(words):
+            gap = words[index + 1][0] - right if index + 1 < len(words) else None
+            measured.append((right - left, gap, core))
+    if len(measured) != len(texts):
+        return []
+    samples = []
+    for text, (width, gap, core) in zip(texts, measured):
+        scale = glyph_core_units / core / UNITS_PER_EM
+        sample: dict[str, Any] = {"text": text, "widthEm": round(width * scale, 4)}
+        if gap is not None:
+            sample["gapAfterEm"] = round(gap * scale, 4)
+        samples.append(sample)
+    return samples
+
+
+def _glyph_core_units(glyphs: list[dict[str, Any]], cursive: bool, np: Any) -> float:
+    """Core height (font units) of the hand's lowercase letters, as `_core_height` measures a line."""
+    letters = CURSIVE_X_HEIGHT_LETTERS if cursive else PRINT_X_HEIGHT_LETTERS + CURSIVE_X_HEIGHT_LETTERS
+    points = []
+    for glyph in glyphs:
+        if glyph["unicodeSequence"] not in letters:
+            continue
+        variants = [variant for variant in glyph["variants"] if ("cursive" in variant) == cursive]
+        for variant in variants[:1]:
+            for stroke in variant["strokes"]:
+                line = np.array([(point["x"], point["y"]) for point in stroke["points"]], dtype=float)
+                points.append(_resample(line, WORD_RESAMPLE_MM * UNITS_PER_EM / 25.0, np))
+    return _core_height(np.vstack(points), np) if points else 0.0
+
+
+def _hand_words(
+    ink: PageInk | None, aligned: Any, version: str, glyphs: list[dict[str, Any]], cursive: bool, np: Any
+) -> list[dict[str, Any]]:
+    """Word samples from the control sentences written by the pen."""
+    if ink is None:
+        return []
+    core_units = _glyph_core_units(glyphs, cursive, np)
+    if core_units <= 0:
+        return []
+    pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
+    pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
+    samples: list[dict[str, Any]] = []
+    for sentence, top in zip(CONTROL_SENTENCES, control_tops_mm(version)):
+        box_top = top + CONTROL_BOX_TOP_OFFSET_MM
+        strokes = [
+            stroke / (pixels_per_mm_x, pixels_per_mm_y)
+            for stroke in ink.in_rect(0, box_top * pixels_per_mm_y, aligned.shape[1], (box_top + CONTROL_BOX_HEIGHT_MM) * pixels_per_mm_y)
+            if len(stroke) > 1
+        ]
+        if strokes:
+            samples.extend(_word_samples(strokes, sentence.split(), core_units, np))
+    return samples[:MAX_WORD_SAMPLES]
+
+
 def precheck_pdf(input_pdf: Path, reference: str, output_report: Path, check_empty_cells: bool = True) -> dict[str, Any]:
     """Fast pre-payment check: QR reference, page markers, page count/order.
 
@@ -1395,11 +1659,14 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
             problems.append({"page": page_number, "character": None, "code": qr_problem})
             return None
         try:
-            return _align_page(gray, cv2, np)
+            transform, size = _align_transform(gray, cv2, np)
         except ProcessingError as error:
             problems.append({"page": page_number, "character": None, "code": error.code})
             return None
+        page_ink[page_number] = _page_ink(document, page_number, transform, cv2, np)
+        return cv2.warpPerspective(gray, transform, size, borderValue=255)
 
+    page_ink: dict[int, PageInk | None] = {}
     cursive_forms: list[dict[str, Any]] = []
     cursive_problems: list[dict[str, Any]] = []
     cursive_cells = 0
@@ -1413,14 +1680,14 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
         for cell in specification.cells:
             if is_cursive_cell(specification, cell):
                 cursive_cells += 1
-                form, problem = _extract_cursive(aligned, cell, cv2, np, skeletonize)
+                form, problem = _extract_cursive(aligned, cell, cv2, np, skeletonize, page_ink.get(page_index + 1))
                 if form is None:
                     cursive_empty += problem == "EMPTY_CELL"
                     cursive_problems.append({"page": page_index + 1, "character": cell.character, "code": problem})
                 else:
                     cursive_forms.append(form)
                 continue
-            glyph, problem = _extract_glyph(aligned, cell, cv2, np, skeletonize)
+            glyph, problem = _extract_glyph(aligned, cell, cv2, np, skeletonize, page_ink.get(page_index + 1))
             if glyph is None:
                 problems.append({"page": page_index + 1, "character": cell.character, "code": problem})
             else:
@@ -1466,6 +1733,22 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
         "defaultAdvance": 650,
         "glyphs": glyphs,
     }
+    cell_pages = [page_index + 1 for page_index, specification in enumerate(specifications, start=1) if specification.cells]
+    if cell_pages and all(page_ink.get(page) is not None for page in cell_pages):
+        # every letter is the path of the pen, in writing order
+        hand: dict[str, Any] = {"source": "pen"}
+        if control_page is not None:
+            words = _hand_words(
+                page_ink.get(control_number),
+                control_page,
+                template_version,
+                glyphs,
+                cursive_requested,
+                np,
+            )
+            if words:
+                hand["words"] = words
+        asset["hand"] = hand
     output_sff.parent.mkdir(parents=True, exist_ok=True)
     output_sff.write_text(json.dumps(asset, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     _preview(asset, output_preview, pil)
