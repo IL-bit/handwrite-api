@@ -16,9 +16,12 @@ import {
   HandwritingEngine,
   inkOverlapMm,
   isPenHand,
+  leaveLoop,
   lineDirection,
+  loopClearMm,
   markStrokes,
   parseHandwritingAsset,
+  trimUnderLoop,
 } from './handwriting/handwriting-engine.js';
 import { createPrototypeHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
 import { PageLayoutEngine } from './layout/page-layout.engine.js';
@@ -471,5 +474,59 @@ describe('writing order of the plotter', () => {
       { xMm: 1, yMm: 1 },
     ];
     expect(enterLoop(loop, { xMm: 5, yMm: 0 }).loop).toBe(false);
+  });
+
+  // an «о» entered at its top, written counter-clockwise: down the left,
+  // along the bottom, up the right side, back to the top
+  const roundO: Point[] = [
+    { xMm: 2, yMm: 0 },
+    { xMm: 0.6, yMm: 0.6 },
+    { xMm: 0, yMm: 2 },
+    { xMm: 0.6, yMm: 3.4 },
+    { xMm: 2, yMm: 4 },
+    { xMm: 3.4, yMm: 3.4 },
+    { xMm: 4, yMm: 2 },
+    { xMm: 3.4, yMm: 0.6 },
+    { xMm: 2, yMm: 0 },
+  ];
+
+  it('leaves a loop down its right side for a letter that starts low', () => {
+    const back = leaveLoop(roundO, { xMm: 6, yMm: 4 });
+    expect(back[0]).toEqual({ xMm: 2, yMm: 0 });
+    expect(back.at(-1)).toEqual({ xMm: 2, yMm: 4 });
+    expect(back.slice(1, -1).every((point) => point.xMm > 2)).toBe(true);
+  });
+
+  it('leaves a loop from its top for a letter that starts high', () => {
+    expect(leaveLoop(roundO, { xMm: 6, yMm: 0.5 })).toEqual([]);
+    const stem: Point[] = [
+      { xMm: 0, yMm: 0 },
+      { xMm: 0, yMm: 4 },
+      { xMm: 0, yMm: 0 },
+      { xMm: 1, yMm: 4 },
+    ];
+    expect(leaveLoop(stem, { xMm: 6, yMm: 4 })).toEqual([]);
+  });
+
+  it('keeps the next letter clear of a loop at its height', () => {
+    const next = [
+      [
+        { xMm: 3, yMm: 5 },
+        { xMm: 4.2, yMm: 1 },
+      ],
+    ];
+    expect(loopClearMm(roundO, next, 1)).toBeCloseTo(0.8, 6);
+    expect(loopClearMm(roundO, [[{ xMm: 6, yMm: 2 }]], 1)).toBe(0);
+  });
+
+  it('does not start a lead-in underneath the loop before it', () => {
+    const leadIn: Point[] = [
+      { xMm: 3, yMm: 4 },
+      { xMm: 4.5, yMm: 4 },
+      { xMm: 6, yMm: 4 },
+      { xMm: 7, yMm: 1 },
+    ];
+    expect(trimUnderLoop(roundO, leadIn, 1)).toEqual(leadIn.slice(2));
+    expect(trimUnderLoop(roundO, leadIn.slice(2), 1)).toEqual(leadIn.slice(2));
   });
 });
