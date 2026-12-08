@@ -78,33 +78,49 @@ export const LOOP_CLOSE_SHARE = 0.2;
  * starts at its top, in the same direction, the same shape.
  * Other lines are returned as they are, `loop: false`.
  */
-export function enterLoop(
-  points: readonly Point[],
-  pen: Point,
-): { points: Point[]; loop: boolean } {
-  const unchanged = { points: [...points], loop: false };
-  if (points.length < 4) return unchanged;
+interface Box {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+/** The box of a line whose ends meet (a loop, «о»), else null. */
+function loopBox(points: readonly Point[]): Box | null {
+  if (points.length < 4) return null;
   const first = points[0]!;
   const last = points[points.length - 1]!;
-  let minX = Number.POSITIVE_INFINITY;
-  let maxX = Number.NEGATIVE_INFINITY;
-  let minY = Number.POSITIVE_INFINITY;
-  let maxY = Number.NEGATIVE_INFINITY;
+  const box: Box = {
+    minX: Number.POSITIVE_INFINITY,
+    maxX: Number.NEGATIVE_INFINITY,
+    minY: Number.POSITIVE_INFINITY,
+    maxY: Number.NEGATIVE_INFINITY,
+  };
   for (const point of points) {
-    minX = Math.min(minX, point.xMm);
-    maxX = Math.max(maxX, point.xMm);
-    minY = Math.min(minY, point.yMm);
-    maxY = Math.max(maxY, point.yMm);
+    box.minX = Math.min(box.minX, point.xMm);
+    box.maxX = Math.max(box.maxX, point.xMm);
+    box.minY = Math.min(box.minY, point.yMm);
+    box.maxY = Math.max(box.maxY, point.yMm);
   }
-  const size = Math.max(maxX - minX, maxY - minY);
+  const size = Math.max(box.maxX - box.minX, box.maxY - box.minY);
   if (
     size === 0 ||
     Math.hypot(first.xMm - last.xMm, first.yMm - last.yMm) >
       LOOP_CLOSE_SHARE * size
   )
-    return unchanged;
+    return null;
+  return box;
+}
+
+export function enterLoop(
+  points: readonly Point[],
+  pen: Point,
+): { points: Point[]; loop: boolean } {
+  const unchanged = { points: [...points], loop: false };
+  const box = loopBox(points);
+  if (box === null) return unchanged;
   // the pen comes from the left: the loop stays where it was entered
-  if (pen.xMm >= minX) return unchanged;
+  if (pen.xMm >= box.minX) return unchanged;
   // the closing point repeats the first one: the cycle is the rest
   const cycle = points.slice(0, -1);
   let best = 0;
@@ -112,6 +128,89 @@ export function enterLoop(
     if (point.yMm < cycle[best]!.yMm) best = index;
   const rotated = [...cycle.slice(best), ...cycle.slice(0, best)];
   return { points: [...rotated, rotated[0]!], loop: true };
+}
+
+/**
+ * Least gap (x-heights) between a closed loop («о») and the ink of the
+ * letter after it at the loop's height: closer, the next letter's first
+ * line reads as the stem of an «а».
+ */
+export const LOOP_GAP_X_HEIGHTS = 0.25;
+
+/**
+ * How far (mm) `current` must move right so that its ink at the height of
+ * the `loop` before it stays `gapMm` right of the loop.
+ */
+export function loopClearMm(
+  loop: readonly Point[],
+  current: readonly (readonly Point[])[],
+  gapMm: number,
+): number {
+  const box = loopBox(loop);
+  if (box === null) return 0;
+  let minX = Number.POSITIVE_INFINITY;
+  for (const points of current)
+    for (const point of points)
+      if (point.yMm >= box.minY && point.yMm <= box.maxY)
+        minX = Math.min(minX, point.xMm);
+  return minX === Number.POSITIVE_INFINITY
+    ? 0
+    : Math.max(0, box.maxX + gapMm - minX);
+}
+
+/**
+ * The lead-in of a letter after a closed loop starts no further left than
+ * `gapMm` right of the loop: a hand does not begin it underneath the loop
+ * (from there the join drops straight down the loop's side, an «а» stem).
+ * Returns `points` without their start under the loop; at least two points
+ * stay.
+ */
+export function trimUnderLoop(
+  loop: readonly Point[],
+  points: readonly Point[],
+  gapMm: number,
+): Point[] {
+  const box = loopBox(loop);
+  if (box === null) return [...points];
+  let skip = 0;
+  while (
+    skip < points.length - 2 &&
+    points[skip]!.xMm < box.maxX + gapMm &&
+    points[skip]!.yMm > box.minY + (box.maxY - box.minY) / 2
+  )
+    skip += 1;
+  return points.slice(skip);
+}
+
+/** How low on a loop the pen comes back down before it leaves. */
+export const LOOP_LEAVE_SHARE = 0.9;
+
+/**
+ * Leaving a closed loop («о») for a letter that starts low («м», «л»):
+ * the client takes the pen back down the right side of the loop and
+ * joins along the line, instead of cutting a stem from the top of the
+ * loop down to the next letter (which reads «ом» as «ам»).
+ * Returns the way back over the loop, from its end down to its lower
+ * right, or [] when the line is no loop, the next start is not low,
+ * or the way back would not run down the right side.
+ */
+export function leaveLoop(points: readonly Point[], next: Point): Point[] {
+  const box = loopBox(points);
+  if (box === null) return [];
+  const height = box.maxY - box.minY;
+  if (next.yMm <= box.minY + height / 2 || next.xMm <= box.maxX - height / 2)
+    return [];
+  const low = box.minY + LOOP_LEAVE_SHARE * height;
+  const middle = (box.minX + box.maxX) / 2;
+  const back: Point[] = [];
+  for (let index = points.length - 1; index >= 0; index -= 1) {
+    const point = points[index]!;
+    // a loop written the other way would take the pen down its left side
+    if (index < points.length - 1 && point.xMm < middle) return [];
+    back.push(point);
+    if (point.yMm >= low) break;
+  }
+  return back.length < 2 || back.at(-1)!.yMm < low ? [] : back;
 }
 
 /** Unit direction a line leaves its start (backwards) or end (forwards) in. */
@@ -523,6 +622,7 @@ export class HandwritingEngine {
       // and breves of the word, written once the word is
       let previousPenEnd: Point | null = null;
       let previousPenDirection: Point | undefined;
+      let previousPenLine: readonly Point[] | null = null;
       const wordMarks: { group: StrokeGroup; line: Polyline }[] = [];
       const flushMarks = () => {
         for (const { group, line } of wordMarks) group.strokes.push(line);
@@ -532,6 +632,7 @@ export class HandwritingEngine {
         if (placement.word?.index === 0 || placement.baselineYMm !== pushLine) {
           flushMarks();
           previousPenEnd = null;
+          previousPenLine = null;
           previousPenDirection = undefined;
         }
         const glyph = glyphs.get(placement.character);
@@ -712,13 +813,13 @@ export class HandwritingEngine {
                 : HAND_PUSH_ABSORB_EM) *
                 placement.heightMm,
           );
+        const printed = printBody(asset);
+        const xHeightEm =
+          printed === undefined
+            ? FALLBACK_X_HEIGHT_EM
+            : (printed.baseline - printed.top) / asset.unitsPerEm;
         {
           const wordStart = placement.word?.index === 0;
-          const body = printBody(asset);
-          const xHeightEm =
-            body === undefined
-              ? FALLBACK_X_HEIGHT_EM
-              : (body.baseline - body.top) / asset.unitsPerEm;
           // How far `shape` must move right to keep clear of the letter
           // before it. Between words: the whole letters, a word gap apart.
           // Inside a word: band by band of height, so a leaning letter may
@@ -747,7 +848,7 @@ export class HandwritingEngine {
                   : handGap * placement.heightMm;
               return Math.max(0, previousRight + minGapMm - minInk);
             }
-            return inkOverlapMm(
+            const overlap = inkOverlapMm(
               previousInk,
               ink,
               LETTER_BAND_EM * placement.heightMm,
@@ -755,6 +856,16 @@ export class HandwritingEngine {
                 ? LETTER_GAP_EM
                 : PRINT_LETTER_GAP_EM) * placement.heightMm,
             );
+            return placement.joinPrevious === true && previousPenLine !== null
+              ? Math.max(
+                  overlap,
+                  loopClearMm(
+                    previousPenLine,
+                    ink,
+                    LOOP_GAP_X_HEIGHTS * xHeightEm * placement.heightMm,
+                  ),
+                )
+              : overlap;
           };
           const fitsSheet = (
             shape: (point: { x: number; y: number }) => Point,
@@ -829,7 +940,32 @@ export class HandwritingEngine {
             enteredLoop = entered.loop;
             body[0] = { ...body[0], points: entered.points };
           }
+          if (
+            placement.joinPrevious === true &&
+            previousPenLine !== null &&
+            body[0] !== undefined &&
+            !enteredLoop
+          )
+            body[0] = {
+              ...body[0],
+              points: trimUnderLoop(
+                previousPenLine,
+                body[0].points,
+                LOOP_GAP_X_HEIGHTS * xHeightEm * placement.heightMm,
+              ),
+            };
           const start = body[0]?.points[0];
+          const back =
+            placement.joinPrevious === true &&
+            previousPenLine !== null &&
+            start !== undefined
+              ? leaveLoop(previousPenLine, start)
+              : [];
+          if (back.length > 0) {
+            previousPenEnd = back.at(-1)!;
+            // on along the line, not on down
+            previousPenDirection = undefined;
+          }
           if (
             placement.joinPrevious === true &&
             previousPenEnd !== null &&
@@ -853,6 +989,7 @@ export class HandwritingEngine {
             });
             if (!inside(points, page.printableBounds))
               points = connectorPoints(previousPenEnd, start);
+            if (back.length > 0) points = [...back.slice(0, -1), ...points];
             const connector: Polyline = {
               sourceId: `${placement.id}:connector`,
               sourceReference: placement.sourceReference,
@@ -873,6 +1010,7 @@ export class HandwritingEngine {
             if (marks.has(index)) wordMarks.push({ group, line });
           const last = body.at(-1)?.points;
           previousPenEnd = last?.at(-1) ?? null;
+          previousPenLine = last ?? null;
           previousPenDirection =
             last === undefined ? undefined : lineDirection(last, 'end');
           groupMap.set(key, group);
