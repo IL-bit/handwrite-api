@@ -9,8 +9,15 @@ from dataclasses import dataclass
 #  - HW-SFF-7.0-C («пропись»): every Russian/Kyrgyz letter in joined writing
 #    (lowercase twice, no forms, no join marks) and the other characters in
 #    print. Small cells of one size: about half the pages of HW-SFF-6.0.
-TEMPLATE_VERSION = "HW-SFF-7.0"
-SCRIPT_TEMPLATE_VERSION = "HW-SFF-7.0-C"
+#
+# HW-SFF-7.1 / 7.1-C: the HW-SFF-7.0 / 7.0-C cells plus a last page of
+# words (`WORD_LINES`), written by the pen as in a notebook. How the same
+# letters come out in different words tells the compiler how the hand
+# varies; the cells only show one sample of each.
+TEMPLATE_VERSION = "HW-SFF-7.1"
+SCRIPT_TEMPLATE_VERSION = "HW-SFF-7.1-C"
+SEVEN_ZERO_VERSION = "HW-SFF-7.0"
+SEVEN_ZERO_SCRIPT_VERSION = "HW-SFF-7.0-C"
 # Templates already sent to clients keep their exact grid:
 #  - HW-SFF-6.0: print pages, «пропись» in three forms with join marks;
 #  - HW-SFF-5.0: the same print pages, one «пропись» cell per letter;
@@ -23,16 +30,23 @@ FLOW_TEMPLATE_VERSION = "HW-SFF-5.0"
 TEMPLATE_VERSIONS = (
     TEMPLATE_VERSION,
     SCRIPT_TEMPLATE_VERSION,
+    SEVEN_ZERO_VERSION,
+    SEVEN_ZERO_SCRIPT_VERSION,
     FORM_TEMPLATE_VERSION,
     FLOW_TEMPLATE_VERSION,
     CURSIVE_TEMPLATE_VERSION,
     LEGACY_TEMPLATE_VERSION,
 )
-SEVEN_VERSIONS = (TEMPLATE_VERSION, SCRIPT_TEMPLATE_VERSION)
+SEVEN_VERSIONS = (TEMPLATE_VERSION, SCRIPT_TEMPLATE_VERSION, SEVEN_ZERO_VERSION, SEVEN_ZERO_SCRIPT_VERSION)
+# The seven grids: print («печатный») and joined («пропись»).
+SEVEN_PRINT_VERSIONS = (TEMPLATE_VERSION, SEVEN_ZERO_VERSION)
+SEVEN_SCRIPT_VERSIONS = (SCRIPT_TEMPLATE_VERSION, SEVEN_ZERO_SCRIPT_VERSION)
+# Versions that end with the page of words.
+WORD_VERSIONS = (TEMPLATE_VERSION, SCRIPT_TEMPLATE_VERSION)
 # Template styles a client picks from → the version generated for it.
 STYLE_VERSIONS = {"print": TEMPLATE_VERSION, "cursive": SCRIPT_TEMPLATE_VERSION}
 # Versions with all print characters in one flow and the control boxes on page 1.
-FLOW_VERSIONS = (TEMPLATE_VERSION, SCRIPT_TEMPLATE_VERSION, FORM_TEMPLATE_VERSION, FLOW_TEMPLATE_VERSION)
+FLOW_VERSIONS = SEVEN_VERSIONS + (FORM_TEMPLATE_VERSION, FLOW_TEMPLATE_VERSION)
 PAGE_WIDTH_MM = 210.0
 PAGE_HEIGHT_MM = 297.0
 MARKER_SIZE_MM = 6.0
@@ -158,6 +172,30 @@ LEGACY_CONTROL_TOPS_MM = (48.0, 136.0)
 CONTROL_BOX_TOP_OFFSET_MM = 14.0
 CONTROL_BOX_HEIGHT_MM = 48.0
 
+# HW-SFF-7.1 page of words: not a text, only words, so the client writes
+# each as it comes, at notebook size. Every lowercase letter appears in
+# several words, at the start, inside and at the end; the words have no
+# punctuation, so the gaps between them are only spaces.
+WORD_LINES = (
+    "дом шкаф ёжик бумага письмо",
+    "юла щука вьюга зеркало мёд",
+    "холм цирк объём тетрадь луч",
+    "сосна кофе жираф пыль эхо",
+    "гриб чайник сеть улица хлеб",
+    "подъезд фея мышь звезда юбка",
+    "үй көл жаңы өмүр түн",
+    "Бишкек Москва дорога ключ 2026",
+)
+# Rows of the page (mm from the page top): the printed words, then a box of
+# the 5 mm notebook grid under them, `WORD_BOX_*` from the row top.
+WORDS_TOP_MM = 40.0
+WORD_ROW_PITCH_MM = 30.0
+WORD_BOX_TOP_OFFSET_MM = 7.0
+WORD_BOX_HEIGHT_MM = 20.0
+WORD_BOX_LEFT_MM = 18.0
+WORD_BOX_WIDTH_MM = 175.0
+WORD_GRID_MM = 5.0
+
 
 @dataclass(frozen=True)
 class Cell:
@@ -189,9 +227,9 @@ def _check_version(version: str) -> None:
 
 def character_groups(version: str = TEMPLATE_VERSION) -> tuple[tuple[str, tuple[str, ...]], ...]:
     _check_version(version)
-    if version == SCRIPT_TEMPLATE_VERSION:
+    if version in SEVEN_SCRIPT_VERSIONS:
         return tuple(group for group in CHARACTER_GROUPS + MATH_GROUPS if group[0] not in SCRIPT_SKIPPED_GROUPS)
-    if version == TEMPLATE_VERSION:
+    if version in SEVEN_PRINT_VERSIONS:
         return CHARACTER_GROUPS + MATH_GROUPS
     if version in FLOW_VERSIONS:
         return CHARACTER_GROUPS
@@ -204,12 +242,12 @@ def all_characters(version: str = TEMPLATE_VERSION) -> tuple[str, ...]:
 
 def has_cursive(version: str = TEMPLATE_VERSION) -> bool:
     _check_version(version)
-    return version not in (LEGACY_TEMPLATE_VERSION, TEMPLATE_VERSION)
+    return version != LEGACY_TEMPLATE_VERSION and version not in SEVEN_PRINT_VERSIONS
 
 
 def cursive_required(version: str) -> bool:
-    """HW-SFF-7.0-C is a «пропись» blank: its letters are not optional."""
-    return version == SCRIPT_TEMPLATE_VERSION
+    """HW-SFF-7.0-C / 7.1-C are «пропись» blanks: their letters are not optional."""
+    return version in SEVEN_SCRIPT_VERSIONS
 
 
 def control_tops_mm(version: str = TEMPLATE_VERSION) -> tuple[float, ...]:
@@ -349,7 +387,7 @@ def _seven_pages(version: str) -> list[TemplatePage]:
     cells), then print rows (seven cells), eight rows a page; a page may
     hold both kinds."""
     rows: list[tuple[str, tuple[tuple[str, bool], ...]]] = []
-    if version == SCRIPT_TEMPLATE_VERSION:
+    if version in SEVEN_SCRIPT_VERSIONS:
         lowercase_title, lowercase = CURSIVE_GROUPS[0]
         capitals_title, capitals = CURSIVE_GROUPS[1]
         # the samples of a letter stand side by side
@@ -447,8 +485,18 @@ def pages(version: str = TEMPLATE_VERSION) -> tuple[TemplatePage, ...]:
 
 def template_page_count(version: str = TEMPLATE_VERSION) -> int:
     """HW-SFF-5.0/6.0: instructions with the control boxes + cell pages.
-    Older versions: instruction page + cell pages + control page."""
-    return len(pages(version)) + (1 if version in FLOW_VERSIONS else 2)
+    Older versions: instruction page + cell pages + control page.
+    HW-SFF-7.1 ends with the page of words."""
+    return len(pages(version)) + (1 if version in FLOW_VERSIONS else 2) + (1 if version in WORD_VERSIONS else 0)
+
+
+def words_page_number(version: str = TEMPLATE_VERSION) -> int | None:
+    """The last page of an HW-SFF-7.1 blank; older blanks have none."""
+    return template_page_count(version) if version in WORD_VERSIONS else None
+
+
+def word_row_tops_mm() -> tuple[float, ...]:
+    return tuple(WORDS_TOP_MM + index * WORD_ROW_PITCH_MM for index in range(len(WORD_LINES)))
 
 
 def control_page_number(version: str = TEMPLATE_VERSION) -> int:
@@ -484,6 +532,10 @@ def assert_spec() -> None:
     for top in CONTROL_TOPS_MM:
         if top + CONTROL_BOX_TOP_OFFSET_MM + CONTROL_BOX_HEIGHT_MM > marker_top:
             raise RuntimeError("Control box overlaps the page markers")
+    if word_row_tops_mm()[-1] + WORD_BOX_TOP_OFFSET_MM + WORD_BOX_HEIGHT_MM > marker_top:
+        raise RuntimeError("Word box overlaps the page markers")
+    if WORD_BOX_LEFT_MM + WORD_BOX_WIDTH_MM > PAGE_WIDTH_MM - MARKER_MARGIN_MM:
+        raise RuntimeError("Word box exceeds the page width")
     for version in TEMPLATE_VERSIONS:
         for page in pages(version):
             for cell in page.cells:

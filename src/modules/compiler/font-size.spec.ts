@@ -1,3 +1,4 @@
+import { BOT_MESSAGES } from '../bot/bot.constants.js';
 import type { ValidatedDocx } from '../document-processing/docx-validator.service.js';
 import type {
   CompilationInput,
@@ -144,6 +145,24 @@ describe('text size scale', () => {
     [100, (10 * 72) / 14],
   ])('%s pt → line %s mm', (pt, mm) => {
     expect(lineHeightForFontSizeMm(pt, DEFAULT_TYPOGRAPHY)).toBeCloseTo(mm, 6);
+  });
+
+  it('is the scale the bot tells the client in notebook cells', () => {
+    const line = BOT_MESSAGES.WORD_GUIDE.split('\n').find((text) =>
+      text.includes('Размер шрифта на листе'),
+    );
+    const pairs = [
+      ...(line ?? '').matchAll(/(\d+) pt — (\d+(?:,\d+)?) клет/gu),
+    ].map(([, pt, cells]) => [Number(pt), Number(cells?.replace(',', '.'))]);
+
+    expect(pairs.length).toBeGreaterThanOrEqual(5);
+    for (const [pt, cells] of pairs) {
+      // a notebook cell is 5 mm
+      expect(lineHeightForFontSizeMm(pt!, DEFAULT_TYPOGRAPHY) / 5).toBeCloseTo(
+        cells!,
+        6,
+      );
+    }
   });
 
   it('matches the checksum of migration compiler-config-v2', () => {

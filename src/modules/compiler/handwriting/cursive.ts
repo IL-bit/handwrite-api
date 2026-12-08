@@ -291,10 +291,28 @@ export function writtenForm(
   variant: CursiveVariant,
   unitsPerEm: number,
   body?: LetterBody,
+  /**
+   * false: a pen hand. The client wrote the letter as in a word, with the
+   * lead-in and tail of their own hand: nothing is squeezed (the room
+   * between letters is fitted to their written words instead).
+   */
+  squeeze = true,
 ): WrittenForm {
   const cached = writtenCache.get(variant);
   if (cached !== undefined) return cached;
   const { entry, exit } = variant.cursive;
+  if (!squeeze) {
+    const form = withInkAnchors(
+      {
+        strokes: variant.strokes,
+        ...(entry === undefined ? {} : { entry }),
+        ...(exit === undefined ? {} : { exit }),
+      },
+      body,
+    );
+    writtenCache.set(variant, form);
+    return form;
+  }
   let minX = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
   for (const stroke of variant.strokes)

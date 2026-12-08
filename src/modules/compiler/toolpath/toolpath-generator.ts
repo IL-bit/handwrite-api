@@ -10,6 +10,9 @@ import type {
 } from '../compilation.types.js';
 import { distance, strokeLength } from './path-optimizer.js';
 
+/** Largest gap (mm) between two handwriting strokes written without a lift. */
+export const PEN_BRIDGE_MM = 0.3;
+
 @Injectable()
 export class ToolpathGenerator {
   generate(
@@ -45,23 +48,48 @@ export class ToolpathGenerator {
         activeTool = group.toolId;
         commands.push({ kind: 'PAUSE_FOR_TOOL_CHANGE', toolId: activeTool });
       }
+      let previousWritten = false;
       for (const stroke of group.strokes) {
         const start = stroke.points[0];
         if (start === undefined || stroke.points.length < 2) {
           throw new CompilationError('INVALID_GEOMETRY');
         }
-        if (current !== null) idleDistanceAfterMm += distance(current, start);
-        commands.push({
-          kind: 'MOVE_RAPID',
-          point: start,
-          pageNumber: activePage,
-          toolId: activeTool,
-        });
-        commands.push({
-          kind: 'PEN_DOWN',
-          pageNumber: activePage,
-          toolId: activeTool,
-        });
+        // A hand does not lift the pen where one stroke of a word goes on
+        // from the end of the last (a letter into its join, the join into
+        // the next letter): the pen stays down over the tiny gap.
+        const bridged =
+          previousWritten &&
+          stroke.written === true &&
+          current !== null &&
+          distance(current, start) <= PEN_BRIDGE_MM;
+        if (bridged) {
+          commands.pop(); // the previous PEN_UP
+          strokeCount -= 1;
+          if (distance(current!, start) > 0) {
+            commands.push({
+              kind: 'MOVE_DRAW',
+              point: start,
+              pageNumber: activePage,
+              toolId: activeTool,
+              sourceId: stroke.sourceId,
+            });
+            drawDistanceMm += distance(current!, start);
+          }
+        } else {
+          if (current !== null) idleDistanceAfterMm += distance(current, start);
+          commands.push({
+            kind: 'MOVE_RAPID',
+            point: start,
+            pageNumber: activePage,
+            toolId: activeTool,
+          });
+          commands.push({
+            kind: 'PEN_DOWN',
+            pageNumber: activePage,
+            toolId: activeTool,
+          });
+        }
+        previousWritten = stroke.written === true;
         for (const point of stroke.points.slice(1)) {
           commands.push({
             kind: 'MOVE_DRAW',
