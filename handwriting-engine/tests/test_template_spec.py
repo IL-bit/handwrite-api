@@ -14,7 +14,10 @@ from template_spec import (
     FORM_TEMPLATE_VERSION,
     MATH_GROUPS,
     SCRIPT_TEMPLATE_VERSION,
+    SEVEN_ZERO_SCRIPT_VERSION,
+    SEVEN_ZERO_VERSION,
     SEVEN_X_HEIGHT_MM,
+    WORD_LINES,
     FORM_FINAL,
     FORM_INITIAL,
     FORM_LEGACY,
@@ -31,6 +34,7 @@ from template_spec import (
     pages,
     template_page_count,
     version_for_page_count,
+    words_page_number,
 )
 
 CODE_SYMBOLS = "{}|~^$`"
@@ -118,14 +122,18 @@ class TemplateSpecTest(unittest.TestCase):
         self.assertGreaterEqual(cell.height_mm - cell.baseline_mm, 9.0)  # «д», «у» loops
 
     def test_versions_are_recognised_by_page_count(self) -> None:
-        self.assertEqual(template_page_count(TEMPLATE_VERSION), 5)
-        self.assertEqual(template_page_count(SCRIPT_TEMPLATE_VERSION), 6)
+        self.assertEqual(template_page_count(TEMPLATE_VERSION), 6)
+        self.assertEqual(template_page_count(SCRIPT_TEMPLATE_VERSION), 7)
+        self.assertEqual(template_page_count(SEVEN_ZERO_VERSION), 5)
+        self.assertEqual(template_page_count(SEVEN_ZERO_SCRIPT_VERSION), 6)
         self.assertEqual(template_page_count(FORM_TEMPLATE_VERSION), 11)
         self.assertEqual(template_page_count(FLOW_TEMPLATE_VERSION), 11)
         self.assertEqual(template_page_count(CURSIVE_TEMPLATE_VERSION), 17)
         self.assertEqual(template_page_count(LEGACY_TEMPLATE_VERSION), 13)
-        self.assertEqual(version_for_page_count(5), TEMPLATE_VERSION)
-        self.assertEqual(version_for_page_count(6), SCRIPT_TEMPLATE_VERSION)
+        self.assertEqual(version_for_page_count(5), SEVEN_ZERO_VERSION)
+        # 7.1 and 7.0-C both have 6 pages: without the page QR the newer wins
+        self.assertEqual(version_for_page_count(6), TEMPLATE_VERSION)
+        self.assertEqual(version_for_page_count(7), SCRIPT_TEMPLATE_VERSION)
         # 6.0 and 5.0 are told apart by the page QR; without it the newer wins
         self.assertEqual(version_for_page_count(11), FORM_TEMPLATE_VERSION)
         self.assertEqual(version_for_page_count(17), CURSIVE_TEMPLATE_VERSION)
@@ -195,6 +203,20 @@ class TemplateSpecTest(unittest.TestCase):
             self.assertEqual((13.0, 42.0), (print_pages[6].cells[0].x_mm, print_pages[6].cells[0].y_mm))
             self.assertEqual(template_page_count(version), control_page_number(version))
             self.assertEqual((48.0, 136.0), control_tops_mm(version))
+
+    def test_blanks_7_1_are_the_7_0_cells_and_a_last_page_of_words(self) -> None:
+        for new, old in ((TEMPLATE_VERSION, SEVEN_ZERO_VERSION), (SCRIPT_TEMPLATE_VERSION, SEVEN_ZERO_SCRIPT_VERSION)):
+            self.assertEqual(pages(old), pages(new))
+            self.assertEqual(all_characters(old), all_characters(new))
+            self.assertEqual(cursive_required(old), cursive_required(new))
+            self.assertEqual(template_page_count(new), words_page_number(new))
+            self.assertIsNone(words_page_number(old))
+        words = " ".join(WORD_LINES).split()
+        self.assertEqual(len(words), len(set(words)))
+        # every Russian lowercase letter is written in a word, most of them in several
+        written = "".join(words)
+        for letter in "абвгдеёжзийклмнопрстуфхцчшщъыьэюя":
+            self.assertIn(letter, written)
 
     def test_control_boxes_share_page_one_with_the_instructions(self) -> None:
         self.assertEqual(1, control_page_number())

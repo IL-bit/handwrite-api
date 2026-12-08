@@ -22,7 +22,13 @@ page: each letter is the exact path of the pen, in the order and direction
 it was written, and the font is marked `"hand": {"source": "pen"}`. A paper
 scan has no annotations and is traced as before.
 
-From the same pen strokes the words of the control sentences are measured
+HW-SFF-7.1 blanks (`HW-SFF-7.1` print, 6 pages; `HW-SFF-7.1-C` «пропись»,
+7 pages) are the 7.0 cells plus a last page of unconnected words
+(`WORD_LINES`), written on a 5 mm notebook grid. The page is optional: an
+empty one is no problem. HW-SFF-7.0 blanks already sent are still processed.
+
+From the same pen strokes the words of the control sentences and of the
+words page are measured
 (ink width and the gap after each word, in the font's em) and stored as
 `hand.words`. The compiler lays those words out with the client's letters
 and fits the room between letters and between words to them.

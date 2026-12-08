@@ -57,19 +57,24 @@ import {
 } from './handwriting-preparation-state.js';
 
 /**
- * HW-SFF-7.0 blanks by the style the client picks: «печатный» (5 pages) and
- * «пропись» (6 pages). Mirrors STYLE_VERSIONS of handwriting-engine/template_spec.py.
+ * HW-SFF-7.1 blanks by the style the client picks: «печатный» (6 pages) and
+ * «пропись» (7 pages), each ending with a page of words written as in a
+ * notebook. Mirrors STYLE_VERSIONS of handwriting-engine/template_spec.py.
  */
 export type HandwritingTemplateStyle = 'print' | 'cursive';
-const TEMPLATE_VERSION = 'HW-SFF-7.0';
+const TEMPLATE_VERSION = 'HW-SFF-7.1';
 const TEMPLATE_VERSIONS: Readonly<Record<HandwritingTemplateStyle, string>> = {
   print: TEMPLATE_VERSION,
-  cursive: 'HW-SFF-7.0-C',
+  cursive: 'HW-SFF-7.1-C',
 };
-/** Version of an uploaded PDF until the worker reads its page QR. */
+/**
+ * Version of an uploaded PDF until the worker reads its page QR. A 6-page
+ * HW-SFF-7.0-C blank downloaded earlier is told from 7.1 by that QR.
+ */
 const VERSIONS_BY_PAGE_COUNT: ReadonlyMap<number, string> = new Map([
-  [5, TEMPLATE_VERSION],
-  [6, TEMPLATE_VERSIONS.cursive],
+  [5, 'HW-SFF-7.0'],
+  [6, TEMPLATE_VERSION],
+  [7, TEMPLATE_VERSIONS.cursive],
   [11, 'HW-SFF-6.0'],
 ]);
 const MAX_PDF_PAGES = 20;

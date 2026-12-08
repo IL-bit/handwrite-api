@@ -33,11 +33,18 @@ from template_spec import (
     MARKER_SIZE_MM,
     PAGE_HEIGHT_MM,
     PAGE_WIDTH_MM,
+    SEVEN_PRINT_VERSIONS,
     SEVEN_VERSIONS,
     SEVEN_X_HEIGHT_MM,
     STYLE_VERSIONS,
     TEMPLATE_VERSION,
     TEMPLATE_VERSIONS,
+    WORD_BOX_HEIGHT_MM,
+    WORD_BOX_LEFT_MM,
+    WORD_BOX_TOP_OFFSET_MM,
+    WORD_BOX_WIDTH_MM,
+    WORD_GRID_MM,
+    WORD_LINES,
     all_characters,
     all_cursive_characters,
     control_page_number,
@@ -50,6 +57,8 @@ from template_spec import (
     pages,
     template_page_count,
     version_for_page_count,
+    word_row_tops_mm,
+    words_page_number,
 )
 
 # Height of the x-height guide above the baseline in a cursive cell.
@@ -171,7 +180,7 @@ def _draw_label_symbol(document: Any, character: str, x: float, y: float, size: 
 
 
 def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERSION) -> dict[str, Any]:
-    """Clients get an HW-SFF-7.0 blank of their style; older grids are kept for tests."""
+    """Clients get an HW-SFF-7.1 blank of their style; older grids are kept for tests."""
     _, _, _, _, reportlab, _ = _dependencies()
     Color, black, pdfmetrics, TTFont, canvas = reportlab
     from reportlab.graphics import renderPDF
@@ -260,7 +269,7 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
         "   Точка слева — соединение входит в букву, точка справа — выходит из неё.",
         "   Если их не заполнить, почерк будет писать только печатными буквами.",
     )
-    if version == TEMPLATE_VERSION:
+    if version in SEVEN_PRINT_VERSIONS:
         instructions = instructions[:7]
     elif version in SEVEN_VERSIONS:
         instructions = instructions[:7] + (
@@ -277,6 +286,12 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
     if control_on_first_page:
         number = int(instructions[-1].strip().split(".")[0]) + 1 if instructions[-1][0].isdigit() else 9
         instructions += (f"{number}. Ниже на этой странице перепишите два контрольных предложения.",)
+    if words_page_number(version) is not None:
+        number = int(instructions[-1].strip().split(".")[0]) + 1
+        instructions += (
+            f"{number}. На последней странице напишите слова так, как пишете в тетради:",
+            "   своим обычным размером по клеткам, не стараясь писать красивее обычного.",
+        )
     y = PAGE_HEIGHT_MM - 45
     for line in instructions:
         document.drawString(18 * mm, y * mm, line)
@@ -368,6 +383,38 @@ def generate_template(reference: str, output: Path, version: str = TEMPLATE_VERS
                     document.circle(x + inset, baseline, 0.6 * mm, fill=1, stroke=0)
                 if cell.form != FORM_LEGACY and has_exit(cell.form):
                     document.circle(x + width - inset, baseline, 0.6 * mm, fill=1, stroke=0)
+        document.showPage()
+
+    words_page = words_page_number(version)
+    if words_page is not None:
+        header(words_page, "Слова вашим почерком")
+        document.setFont(font_name, 8)
+        document.drawString(
+            14 * mm,
+            (PAGE_HEIGHT_MM - 28) * mm,
+            "Перепишите каждую строку слов в клетки под ней, как в тетради: обычным размером, одной строкой.",
+        )
+        for words, top in zip(WORD_LINES, word_row_tops_mm()):
+            document.setFillColor(black)
+            document.setFont(font_name, 10)
+            document.drawString(WORD_BOX_LEFT_MM * mm, (PAGE_HEIGHT_MM - top - 4) * mm, words)
+            box_top = top + WORD_BOX_TOP_OFFSET_MM
+            left = WORD_BOX_LEFT_MM * mm
+            right = (WORD_BOX_LEFT_MM + WORD_BOX_WIDTH_MM) * mm
+            document.setStrokeColor(light)
+            document.setLineWidth(0.25)
+            # the 5 mm grid of a school notebook
+            row = 0.0
+            while row <= WORD_BOX_HEIGHT_MM + 1e-6:
+                y = (PAGE_HEIGHT_MM - box_top - row) * mm
+                document.line(left, y, right, y)
+                row += WORD_GRID_MM
+            column = 0.0
+            while column <= WORD_BOX_WIDTH_MM + 1e-6:
+                x = (WORD_BOX_LEFT_MM + column) * mm
+                document.line(x, (PAGE_HEIGHT_MM - box_top) * mm, x, (PAGE_HEIGHT_MM - box_top - WORD_BOX_HEIGHT_MM) * mm)
+                column += WORD_GRID_MM
+            document.setLineWidth(0.35)
         document.showPage()
 
     if not control_on_first_page:
@@ -1538,27 +1585,50 @@ def _glyph_core_units(glyphs: list[dict[str, Any]], cursive: bool, np: Any) -> f
     return _core_height(np.vstack(points), np) if points else 0.0
 
 
-def _hand_words(
-    ink: PageInk | None, aligned: Any, version: str, glyphs: list[dict[str, Any]], cursive: bool, np: Any
+def _box_words(
+    ink: PageInk, aligned: Any, boxes: Iterable[tuple[str, float, float]], core_units: float, np: Any
 ) -> list[dict[str, Any]]:
-    """Word samples from the control sentences written by the pen."""
-    if ink is None:
-        return []
-    core_units = _glyph_core_units(glyphs, cursive, np)
-    if core_units <= 0:
-        return []
+    """Word samples of the boxes `(text, top mm, height mm)` of one page."""
     pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
     pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
     samples: list[dict[str, Any]] = []
-    for sentence, top in zip(CONTROL_SENTENCES, control_tops_mm(version)):
-        box_top = top + CONTROL_BOX_TOP_OFFSET_MM
+    for text, box_top, height in boxes:
         strokes = [
             stroke / (pixels_per_mm_x, pixels_per_mm_y)
-            for stroke in ink.in_rect(0, box_top * pixels_per_mm_y, aligned.shape[1], (box_top + CONTROL_BOX_HEIGHT_MM) * pixels_per_mm_y)
+            for stroke in ink.in_rect(0, box_top * pixels_per_mm_y, aligned.shape[1], (box_top + height) * pixels_per_mm_y)
             if len(stroke) > 1
         ]
         if strokes:
-            samples.extend(_word_samples(strokes, sentence.split(), core_units, np))
+            samples.extend(_word_samples(strokes, text.split(), core_units, np))
+    return samples
+
+
+def _hand_words(
+    ink: PageInk | None,
+    aligned: Any,
+    version: str,
+    glyphs: list[dict[str, Any]],
+    cursive: bool,
+    np: Any,
+    words_ink: PageInk | None = None,
+    words_aligned: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Word samples written by the pen: the control sentences and, in
+    HW-SFF-7.1, the page of words."""
+    core_units = _glyph_core_units(glyphs, cursive, np)
+    if core_units <= 0:
+        return []
+    samples: list[dict[str, Any]] = []
+    if ink is not None:
+        boxes = [
+            (sentence, top + CONTROL_BOX_TOP_OFFSET_MM, CONTROL_BOX_HEIGHT_MM)
+            for sentence, top in zip(CONTROL_SENTENCES, control_tops_mm(version))
+        ]
+        samples.extend(_box_words(ink, aligned, boxes, core_units, np))
+    if words_ink is not None and words_aligned is not None:
+        # the printed words over a box are not ink: only the box is read
+        boxes = [(words, top + WORD_BOX_TOP_OFFSET_MM, WORD_BOX_HEIGHT_MM) for words, top in zip(WORD_LINES, word_row_tops_mm())]
+        samples.extend(_box_words(words_ink, words_aligned, boxes, core_units, np))
     return samples[:MAX_WORD_SAMPLES]
 
 
@@ -1693,6 +1763,9 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
             else:
                 glyphs.append(glyph)
     control_page = first_page if control_number == 1 else aligned_page(control_number)
+    # HW-SFF-7.1: the words are optional, an empty page is no problem
+    words_page = words_page_number(template_version)
+    words_aligned = aligned_page(words_page) if words_page is not None else None
     if control_page is not None:
         problems.extend(_control_text_problems(control_page, template_version, control_number, cv2, np))
     # «Пропись» is all-or-nothing: untouched pages mean print only; once the
@@ -1745,6 +1818,8 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
                 glyphs,
                 cursive_requested,
                 np,
+                page_ink.get(words_page) if words_page is not None else None,
+                words_aligned,
             )
             if words:
                 hand["words"] = words

@@ -41,8 +41,10 @@ const TEMPLATES_WITH_CODE_CHARACTERS: ReadonlySet<string> = new Set([
   'HW-SFF-5.0',
 ]);
 
-/** HW-SFF-7.0 blanks: «печатный» and «пропись» (`-C`). */
+/** HW-SFF-7.0 / 7.1 blanks: «печатный» and «пропись» (`-C`). */
 const TEMPLATES_WITH_MATH_CHARACTERS: ReadonlySet<string> = new Set([
+  'HW-SFF-7.1',
+  'HW-SFF-7.1-C',
   'HW-SFF-7.0',
   'HW-SFF-7.0-C',
 ]);

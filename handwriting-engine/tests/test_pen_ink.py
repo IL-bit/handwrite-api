@@ -13,11 +13,20 @@ try:
     import pypdfium2.raw as pdfium_raw
     from skimage.morphology import skeletonize
 
-    from template_spec import PAGE_HEIGHT_MM, PAGE_WIDTH_MM, Cell
+    from template_spec import (
+        PAGE_HEIGHT_MM,
+        PAGE_WIDTH_MM,
+        WORD_BOX_TOP_OFFSET_MM,
+        WORD_BOX_HEIGHT_MM,
+        WORD_LINES,
+        Cell,
+        word_row_tops_mm,
+    )
     from worker import (
         RENDER_DPI,
         UNITS_PER_EM,
         PageInk,
+        _box_words,
         _extract_glyph,
         _page_ink,
         _word_samples,
@@ -114,6 +123,30 @@ class PenInkTest(unittest.TestCase):
         xs = np.linspace(10, 40, 50)
         strokes = [np.column_stack([xs, 50 + np.sin(xs)])]
         self.assertEqual(_word_samples(strokes, ["два", "слова"], 500.0, np), [])
+
+    def test_the_words_page_is_read_box_by_box(self) -> None:
+        # the first row of the words page: five words written in its box, and
+        # a pen slip over the printed words above it that is not a word
+        texts = WORD_LINES[0].split()
+        top = word_row_tops_mm()[0] + WORD_BOX_TOP_OFFSET_MM
+        baseline = top + 14
+        strokes = []
+        left = 20.0
+        for text in texts:
+            width = 4.0 * len(text)
+            xs = np.linspace(left, left + width, 20 * len(text))
+            strokes.append(np.float64([px(x, baseline - 2 - 2 * np.sin(x * 3)) for x in xs]))
+            left += width + 6
+        slip = np.float64([px(x, top - 4) for x in np.linspace(20, 120, 50)])
+        ink = PageInk([slip, *strokes])
+        boxes = [(WORD_LINES[0], top, WORD_BOX_HEIGHT_MM)]
+
+        samples = _box_words(ink, self.blank(), boxes, 500.0, np)
+
+        self.assertEqual([sample["text"] for sample in samples], texts)
+        widths = [sample["widthEm"] for sample in samples]
+        # «бумага» (6 letters) is twice as wide as «дом» (3)
+        self.assertAlmostEqual(widths[3] / widths[0], 2.0, delta=0.15)
 
 
 if __name__ == "__main__":

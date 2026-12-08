@@ -239,7 +239,7 @@ describe('AutomatedHandwritingService', () => {
 
       expect(result).toEqual({
         pageCount: 1,
-        templateVersion: 'HW-SFF-7.0',
+        templateVersion: 'HW-SFF-7.1',
         status: HandwritingPreparationStatus.PRECHECKING,
       });
       expect(preparationUpdate).toHaveBeenCalledWith({
