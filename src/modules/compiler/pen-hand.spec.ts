@@ -28,6 +28,7 @@ import {
   risesOverBand,
   skipLowLeadIn,
   trimUnderLoop,
+  writeStemLetter,
 } from './handwriting/handwriting-engine.js';
 import { createPrototypeHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
 import { PageLayoutEngine } from './layout/page-layout.engine.js';
@@ -616,6 +617,50 @@ describe('writing order of the plotter', () => {
         4,
       ),
     ).toBe(false);
+  });
+
+  it('writes «ф» left bowl first and leaves it from its right bowl', () => {
+    // as in the template: up the stem from under the line, round the
+    // right bowl, up the stem again, round the left bowl
+    const f: Point[] = [
+      { xMm: 1.5, yMm: 13 },
+      { xMm: 1.6, yMm: 11 },
+      { xMm: 1.8, yMm: 8 },
+      { xMm: 2, yMm: 6 },
+      { xMm: 2.5, yMm: 5 },
+      { xMm: 3, yMm: 4.8 },
+      { xMm: 4, yMm: 5.5 },
+      { xMm: 4.5, yMm: 7 },
+      { xMm: 4, yMm: 8.8 },
+      { xMm: 3, yMm: 9.5 },
+      { xMm: 2.2, yMm: 9.6 },
+      { xMm: 2.1, yMm: 8 },
+      { xMm: 2, yMm: 6 },
+      { xMm: 1.9, yMm: 4.9 },
+      { xMm: 1, yMm: 5 },
+      { xMm: 0, yMm: 6.5 },
+      { xMm: 0, yMm: 8.5 },
+      { xMm: 0.8, yMm: 9.6 },
+      { xMm: 1.5, yMm: 9.4 },
+    ];
+    const written = writeStemLetter(f, 10, 4)!;
+    // in at the foot of the left bowl, out at the right of the right one
+    expect(written[0]).toEqual({ xMm: 1.5, yMm: 9.4 });
+    expect(written.at(-1)).toEqual({ xMm: 4.5, yMm: 7 });
+    // nothing of the letter is left out
+    for (const point of f) expect(written).toContainEqual(point);
+    // a letter of any other shape is left as it is
+    expect(
+      writeStemLetter(
+        [
+          { xMm: 0, yMm: 10 },
+          { xMm: 1, yMm: 6 },
+          { xMm: 2, yMm: 10 },
+        ],
+        10,
+        4,
+      ),
+    ).toBeUndefined();
   });
 
   it('enters a letter written from the foot of its stem from its body', () => {

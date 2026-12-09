@@ -340,6 +340,92 @@ export function retraceToRight(points: readonly Point[]): Point[] {
   return rightmost.xMm - end.xMm < RETRACE_MIN_SHARE * width ? [] : way;
 }
 
+/** How far (x-heights) a line must turn back before a turn counts. */
+export const TURN_X_HEIGHTS = 0.25;
+
+/**
+ * Index where `points`, from `from` on, turns: the highest point of a
+ * climb (`up`) or the lowest of a fall (`down`) before the line goes back
+ * by more than `tolerance`; undefined when it never turns back.
+ */
+function turnIndex(
+  points: readonly Point[],
+  from: number,
+  direction: 'up' | 'down',
+  tolerance: number,
+): number | undefined {
+  let best = from;
+  for (let index = from + 1; index < points.length; index += 1) {
+    const y = points[index]!.yMm;
+    const bestY = points[best]!.yMm;
+    if (direction === 'up' ? y < bestY : y > bestY) best = index;
+    else if (Math.abs(y - bestY) > tolerance) return best;
+  }
+  return undefined;
+}
+
+/**
+ * «ф» as the client writes it in a word. Their template letter goes up
+ * the stem from under the line, round the right bowl, up the stem again
+ * and round the left bowl, so it starts under the line and ends low at
+ * its left: joined either way it reads wrong. In a word the client
+ * writes the left bowl, the stem down and back up, the right bowl, and
+ * goes on from the right of the right bowl. Returns that line: the left
+ * bowl backwards, the stem down and up over itself, the right bowl and
+ * the way back over its end to its rightmost point; undefined for a line
+ * of any other shape.
+ */
+export function writeStemLetter(
+  points: readonly Point[],
+  baselineYMm: number,
+  xHeightMm: number,
+): Point[] | undefined {
+  const first = points[0];
+  if (
+    first === undefined ||
+    first.yMm <= baselineYMm + JOIN_BAND_SLACK_X_HEIGHTS * xHeightMm
+  )
+    return undefined;
+  const tolerance = TURN_X_HEIGHTS * xHeightMm;
+  const top = turnIndex(points, 0, 'up', tolerance);
+  const bottom =
+    top === undefined ? undefined : turnIndex(points, top, 'down', tolerance);
+  const again =
+    bottom === undefined
+      ? undefined
+      : turnIndex(points, bottom, 'up', tolerance);
+  if (top === undefined || bottom === undefined || again === undefined)
+    return undefined;
+  const right = points.slice(top, bottom + 1);
+  const down = points.slice(bottom, again + 1);
+  const left = points.slice(again);
+  let rightmost = 0;
+  for (const [index, point] of right.entries())
+    if (point.xMm > right[rightmost]!.xMm) rightmost = index;
+  // a bowl on each side of the stem, or it is no «ф»
+  const leftXs = left.map((point) => point.xMm);
+  if (
+    left.length < 3 ||
+    Math.max(...leftXs) - Math.min(...leftXs) < tolerance ||
+    right[rightmost]!.xMm < Math.max(...leftXs) + tolerance
+  )
+    return undefined;
+  const stem = points.slice(0, top + 1);
+  return [
+    // the left bowl, backwards, to the top of the stem
+    ...[...left].reverse(),
+    // down the stem to the foot of the right bowl
+    ...[...down].reverse().slice(1),
+    // up the right bowl to its top
+    ...[...right].reverse().slice(1),
+    // down the stem under the line and back up over itself
+    ...[...stem].reverse().slice(1),
+    ...stem.slice(1),
+    // over the right bowl again to its right side, on into the next letter
+    ...right.slice(1, rightmost + 1),
+  ];
+}
+
 /** How low on a loop the pen comes back down before it leaves. */
 export const LOOP_LEAVE_SHARE = 0.9;
 
@@ -1109,7 +1195,15 @@ export class HandwritingEngine {
           }
           // a line entered from its other end has no lead-in to trim
           let reversed = false;
-          if (
+          // «ф»: left bowl, stem, right bowl, on from the right
+          const rebuilt =
+            body[0] === undefined
+              ? undefined
+              : writeStemLetter(body[0].points, lineYMm, xHeightMm);
+          if (rebuilt !== undefined && body[0] !== undefined) {
+            body[0] = { ...body[0], points: rebuilt };
+            reversed = true;
+          } else if (
             placement.joinPrevious === true &&
             previousPenEnd !== null &&
             body[0] !== undefined
