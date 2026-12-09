@@ -45,6 +45,7 @@ import {
 import { GLYPH_SIMPLIFY_MM, simplifyPoints } from './simplify-points.js';
 import { printBody, punctuationShift } from './punctuation.js';
 import { chainStrokes } from './stroke-chain.js';
+import { evenScripts } from './script-height.js';
 
 type Bounds = { minX: number; minY: number; maxX: number; maxY: number };
 
@@ -842,10 +843,12 @@ export class HandwritingEngine {
    */
   vectorize(
     layout: PageLayout,
-    asset: HandwritingAsset,
+    sourceAsset: HandwritingAsset,
     seed: string,
     options: { naturalVariation?: boolean } = {},
   ): StrokeGroup[] {
+    // Latin capitals as tall as the Cyrillic ones
+    const asset = evenScripts(sourceAsset);
     const naturalVariation = options.naturalVariation ?? true;
     const tracedHand = isTracedHand(asset.glyphs);
     // pen strokes are whole and in writing order: written as they are
