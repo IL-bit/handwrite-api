@@ -21,6 +21,7 @@ import {
   loopClearMm,
   markStrokes,
   parseHandwritingAsset,
+  skipLowLeadIn,
   trimUnderLoop,
 } from './handwriting/handwriting-engine.js';
 import { createPrototypeHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
@@ -528,5 +529,19 @@ describe('writing order of the plotter', () => {
     ];
     expect(trimUnderLoop(roundO, leadIn, 1)).toEqual(leadIn.slice(2));
     expect(trimUnderLoop(roundO, leadIn.slice(2), 1)).toEqual(leadIn.slice(2));
+  });
+
+  it('goes from the foot of a loop straight into the next upstroke', () => {
+    const foot = { xMm: 4, yMm: 3.6 };
+    // «м»: a lead-in along the line, then up
+    const leadIn: Point[] = [
+      { xMm: 5, yMm: 4 },
+      { xMm: 6, yMm: 4 },
+      { xMm: 7, yMm: 3.5 },
+      { xMm: 7.5, yMm: 1 },
+    ];
+    expect(skipLowLeadIn(leadIn, foot, 3)).toEqual(leadIn.slice(2));
+    // a lead-in that does not come up within reach stays whole
+    expect(skipLowLeadIn(leadIn, foot, 0.5)).toEqual(leadIn);
   });
 });

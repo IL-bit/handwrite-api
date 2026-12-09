@@ -1185,6 +1185,67 @@ def _level_cursive(cursive: list[dict[str, Any]]) -> None:
                 form["cursive"][anchor] = {"x": point["x"], "y": round(point["y"] + shift, 3)}
 
 
+# Slant of writing: the direction of its steep pieces (rising more than
+# this times their run), as an angle from the vertical, positive to the right.
+SLANT_STEEPNESS = 1.5
+# The joined letters lean like the client's words only within this (degrees):
+# beyond it the words page is not read right.
+LEAN_MAX_DEGREES = 10.0
+# A smaller difference is not corrected.
+LEAN_MIN_DEGREES = 1.0
+
+
+def _slant_degrees(strokes: list[Any], step: float, np: Any) -> float | None:
+    """Median slant (degrees, positive to the right) of the steep pieces of `strokes` (y down)."""
+    angles = []
+    for stroke in strokes:
+        pieces = np.diff(_resample(np.asarray(stroke, dtype=float), step, np), axis=0)
+        pieces = pieces[np.abs(pieces[:, 1]) > SLANT_STEEPNESS * np.abs(pieces[:, 0])]
+        if len(pieces):
+            pieces = pieces * np.where(pieces[:, 1:2] > 0, -1.0, 1.0)  # all pointing up the sheet
+            angles.append(np.degrees(np.arctan2(pieces[:, 0], -pieces[:, 1])))
+    return float(np.median(np.concatenate(angles))) if angles else None
+
+
+def _lean_cursive(cursive: list[dict[str, Any]], words: list[Any], np: Any) -> None:
+    """The joined letters lean as the client's words do. A letter written
+    alone in its cell stands straighter than the same letter in the run of
+    a word; the words page shows the lean of the client's writing. The
+    letters are sheared around the line they stand on, joins included."""
+    if not words:
+        return
+    target = _slant_degrees(words, 0.3, np)
+    lowercase = [form["strokes"] for form in cursive if form["unicodeSequence"].islower() and form["strokes"]]
+    current = _slant_degrees(
+        [[(point["x"], point["y"]) for point in stroke["points"]] for strokes in lowercase for stroke in strokes],
+        0.3 * UNITS_PER_EM / 25.0,
+        np,
+    )
+    if target is None or current is None:
+        return
+    lean = target - current
+    if not LEAN_MIN_DEGREES <= abs(lean) <= LEAN_MAX_DEGREES:
+        return
+    feet = [
+        _ink_percentile(form["strokes"], 100.0 - LEVEL_PERCENTILE)
+        for form in cursive
+        if form["unicodeSequence"] in CURSIVE_X_HEIGHT_LETTERS and form["strokes"]
+    ]
+    if not feet:
+        return
+    line = sorted(feet)[len(feet) // 2]
+    shear = math.tan(math.radians(lean))
+
+    def leant(point: dict[str, float]) -> dict[str, float]:
+        return {"x": round(point["x"] + (line - point["y"]) * shear, 3), "y": point["y"]}
+
+    for form in cursive:
+        form["strokes"] = [{**stroke, "points": [leant(point) for point in stroke["points"]]} for stroke in form["strokes"]]
+        for anchor in ("entry", "exit"):
+            if anchor in form["cursive"]:
+                form["cursive"][anchor] = leant(form["cursive"][anchor])
+
+
 def _attach_cursive(glyphs: list[dict[str, Any]], cursive: list[dict[str, Any]]) -> None:
     """Adds the joined forms as extra variants of the print glyph."""
     by_character = {glyph["unicodeSequence"]: glyph for glyph in glyphs}
@@ -1627,8 +1688,11 @@ def _written_lines(strokes: list[Any], np: Any) -> list[list[Any]]:
         if not narrow:
             break
         stray = min(narrow, key=span)
-        lines.remove(stray)
-        min(lines, key=lambda line: abs(centre(line) - centre(stray))).extend(stray)
+        # by identity: `list.remove` compares the stroke arrays and fails
+        lines = [line for line in lines if line is not stray]
+        # into a written line, not into another stray mark
+        written = [line for line in lines if span(line) >= widest * NARROW_LINE_SHARE] or lines
+        min(written, key=lambda line: abs(centre(line) - centre(stray))).extend(stray)
     return [sorted(line, key=lambda item: float(item[:, 0].min())) for line in sorted(lines, key=centre)]
 
 
@@ -1693,18 +1757,34 @@ def _box_words(
     ink: PageInk, aligned: Any, boxes: Iterable[tuple[str, float, float]], core_units: float, np: Any
 ) -> list[dict[str, Any]]:
     """Word samples of the boxes `(text, top mm, height mm)` of one page."""
-    pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
-    pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
     samples: list[dict[str, Any]] = []
     for text, box_top, height in boxes:
-        strokes = [
-            stroke / (pixels_per_mm_x, pixels_per_mm_y)
-            for stroke in ink.in_rect(0, box_top * pixels_per_mm_y, aligned.shape[1], (box_top + height) * pixels_per_mm_y)
-            if len(stroke) > 1
-        ]
+        strokes = _box_strokes(ink, aligned, box_top, height)
         if strokes:
             samples.extend(_word_samples(strokes, text.split(), core_units, np))
     return samples
+
+
+def _box_strokes(ink: PageInk, aligned: Any, box_top: float, height: float) -> list[Any]:
+    """Pen strokes (mm) written in a box across the page."""
+    pixels_per_mm_x = aligned.shape[1] / PAGE_WIDTH_MM
+    pixels_per_mm_y = aligned.shape[0] / PAGE_HEIGHT_MM
+    return [
+        stroke / (pixels_per_mm_x, pixels_per_mm_y)
+        for stroke in ink.in_rect(0, box_top * pixels_per_mm_y, aligned.shape[1], (box_top + height) * pixels_per_mm_y)
+        if len(stroke) > 1
+    ]
+
+
+def _words_page_strokes(ink: PageInk | None, aligned: Any | None) -> list[Any]:
+    """Pen strokes (mm) of the word boxes of the words page."""
+    if ink is None or aligned is None:
+        return []
+    return [
+        stroke
+        for top in word_row_tops_mm()
+        for stroke in _box_strokes(ink, aligned, top + WORD_BOX_TOP_OFFSET_MM, WORD_BOX_HEIGHT_MM)
+    ]
 
 
 def _hand_words(
@@ -1900,6 +1980,7 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
         return {"status": "NEEDS_CORRECTION", **report}
     if cursive_requested:
         _level_cursive(cursive_forms)
+        _lean_cursive(cursive_forms, _words_page_strokes(page_ink.get(words_page) if words_page is not None else None, words_aligned), np)
         if template_version in SEVEN_VERSIONS:
             _match_print_to_cursive(glyphs, cursive_forms)
         _attach_cursive(glyphs, cursive_forms)
