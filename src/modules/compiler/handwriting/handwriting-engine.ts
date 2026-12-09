@@ -182,6 +182,31 @@ export function trimUnderLoop(
   return points.slice(skip);
 }
 
+/**
+ * From the foot of a loop the pen goes straight on into the next letter's
+ * upstroke: the part of its lead-in that runs lower than `foot` (along the
+ * line, within `reachMm` of its start) is not written, or the join would
+ * dip under the loop and back up (a tail: «о» reads «Q»). Returns
+ * `points` from the first one as high as the foot; at least two stay.
+ */
+export function skipLowLeadIn(
+  points: readonly Point[],
+  foot: Point,
+  reachMm: number,
+): Point[] {
+  const first = points[0];
+  if (first === undefined) return [];
+  let skip = 0;
+  while (
+    skip < points.length - 2 &&
+    points[skip]!.yMm > foot.yMm &&
+    points[skip]!.xMm - first.xMm <= reachMm
+  )
+    skip += 1;
+  // a lead-in that never comes up to the foot within reach stays whole
+  return points[skip]!.yMm > foot.yMm ? [...points] : points.slice(skip);
+}
+
 /** How low on a loop the pen comes back down before it leaves. */
 export const LOOP_LEAVE_SHARE = 0.9;
 
@@ -954,13 +979,24 @@ export class HandwritingEngine {
                 LOOP_GAP_X_HEIGHTS * xHeightEm * placement.heightMm,
               ),
             };
-          const start = body[0]?.points[0];
+          let start = body[0]?.points[0];
           const back =
             placement.joinPrevious === true &&
             previousPenLine !== null &&
             start !== undefined
               ? leaveLoop(previousPenLine, start)
               : [];
+          if (back.length > 0 && body[0] !== undefined) {
+            body[0] = {
+              ...body[0],
+              points: skipLowLeadIn(
+                body[0].points,
+                back.at(-1)!,
+                xHeightEm * placement.heightMm,
+              ),
+            };
+            start = body[0].points[0];
+          }
           if (back.length > 0) {
             previousPenEnd = back.at(-1)!;
             // on along the line, not on down

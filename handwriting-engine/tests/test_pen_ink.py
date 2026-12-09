@@ -38,6 +38,7 @@ try:
         _page_ink,
         _resample,
         _word_samples,
+        _written_lines,
     )
 
     DEPENDENCIES_AVAILABLE = True
@@ -204,6 +205,22 @@ class PenInkTest(unittest.TestCase):
         samples = _word_samples(strokes, ["Бишкек", "Москва", "дом"], 500.0, np)
 
         self.assertEqual([sample["text"] for sample in samples], ["Бишкек", "Москва", "дом"])
+
+    def test_lines_with_strokes_of_different_lengths_are_grouped(self) -> None:
+        # two narrow stray groups of different sizes: merging them must not
+        # compare the stroke arrays
+        def word(left: float, width: float, y: float) -> list:
+            xs = np.linspace(left, left + width, 80)
+            return [np.column_stack([xs, y + 2.5 * np.sin(xs * 3) + 2.5])]
+
+        dot = np.column_stack([np.linspace(30, 30.5, 13), np.full(13, 44.0)])
+        mark = np.column_stack([np.linspace(60, 61, 27), np.full(27, 36.0)])
+        strokes = word(10, 60, 50) + word(10, 60, 70) + [dot, mark]
+
+        lines = _written_lines(strokes, np)
+
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(sum(len(line) for line in lines), 4)
 
     def test_words_that_do_not_match_the_text_give_no_samples(self) -> None:
         xs = np.linspace(10, 40, 50)
