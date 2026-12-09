@@ -432,8 +432,14 @@ export class OrdersService {
           HandwritingPreparationStatus.COMPLETED;
       await this.updateSelection(transaction, order, {
         handwritingProfileId: handwriting.id,
-        // «пропись» depends on the handwriting: a new one starts as print
-        writingStyle: WritingStyle.PRINT,
+        // a handwriting with joined letters always writes «пропись»
+        writingStyle: (await this.supportsCursive(
+          user,
+          handwriting.id,
+          transaction,
+        ))
+          ? WritingStyle.CURSIVE
+          : WritingStyle.PRINT,
         productionHoldReason: pending
           ? ProductionHoldReason.HANDWRITING_NOT_READY
           : null,
@@ -486,7 +492,8 @@ export class OrdersService {
 
   /**
    * Print or «пропись». The price comes from the tariffs only, so the choice
-   * does not touch pricing.
+   * does not touch pricing. The style follows the handwriting: one with
+   * joined letters writes only «пропись», print needs a print handwriting.
    */
   async selectWritingStyle(
     user: User,
@@ -511,6 +518,18 @@ export class OrdersService {
           )))
       ) {
         throw new ConflictException('CURSIVE_NOT_AVAILABLE');
+      }
+      // print letters need a handwriting made from the print template
+      if (
+        writingStyle === WritingStyle.PRINT &&
+        order.handwritingProfileId !== null &&
+        (await this.supportsCursive(
+          user,
+          order.handwritingProfileId,
+          transaction,
+        ))
+      ) {
+        throw new ConflictException('PRINT_NOT_AVAILABLE');
       }
       const updated = await transaction.order.updateMany({
         where: { id: order.id, version: order.version },

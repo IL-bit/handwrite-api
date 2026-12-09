@@ -11861,32 +11861,7 @@ export class BotService {
         selected?.type === HandwritingProfileType.CUSTOM &&
         selected.status !== HandwritingProfileStatus.ACTIVE,
     };
-    if (await this.orders.supportsCursive(user, handwritingProfileId)) {
-      // stay on the handwriting step until print / «пропись» is chosen
-      await this.setSession(
-        user.id,
-        BotSessionState.AWAITING_HANDWRITING,
-        session.orderId,
-        undefined,
-        nextFlow,
-      );
-      return this.screen(
-        update,
-        [
-          '<b>Оформление · стиль письма</b>',
-          '',
-          '✍️ <b>Пропись</b> — русские и кыргызские слова пишутся слитно, как конспект от руки.',
-          '🔤 <b>Печатные буквы</b> — каждая буква отдельно.',
-          '',
-          'Латиница, цифры и знаки в любом случае пишутся печатными. Цена не меняется.',
-        ].join('\n'),
-        navigationKeyboard([
-          [{ text: '✍️ Пропись', callback_data: 'order:ws:c' }],
-          [{ text: '🔤 Печатные буквы', callback_data: 'order:ws:p' }],
-          [{ text: '✖️ Отменить', callback_data: BOT_CALLBACKS.ORDER_CANCEL }],
-        ]),
-      );
-    }
+    // the style follows the handwriting: joined letters always write «пропись»
     await this.setSession(
       user.id,
       BotSessionState.AWAITING_TOOL,
@@ -11914,12 +11889,9 @@ export class BotService {
     if (flow.analysisId === undefined) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
-    await this.orders.selectWritingStyle(
-      user,
-      session.orderId,
-      writingStyle,
-      `tg:${update.updateId.toString()}:writing-style`,
-    );
+    // the buttons are no longer shown: the style follows the handwriting, so a
+    // tap on an old screen only moves the order on to the tool
+    void writingStyle;
     await this.setSession(
       user.id,
       BotSessionState.AWAITING_TOOL,

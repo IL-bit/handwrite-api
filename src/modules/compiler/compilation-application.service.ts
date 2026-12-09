@@ -337,12 +337,9 @@ export class CompilationApplicationService {
             order.selectedMediaType?.code ?? order.mediaType ?? null,
             mediaFormatOf(mediaMetadata),
           );
-          if (
-            order.writingStyle === 'CURSIVE' &&
-            !assetSupportsCursive(handwritingFont.asset)
-          ) {
-            throw new ConflictException('CURSIVE_NOT_AVAILABLE');
-          }
+          // the style follows the handwriting, not the order: joined letters
+          // always write «пропись», print letters only print
+          const cursive = assetSupportsCursive(handwritingFont.asset);
           const compilationId = randomUUID();
           const createdAt = new Date();
           const input: CompilationInput = {
@@ -386,9 +383,7 @@ export class CompilationApplicationService {
                       : { grid: { ...pageGeometry.grid } }),
                   },
                 }),
-            ...(order.writingStyle === 'CURSIVE'
-              ? { writingStyle: 'CURSIVE' as const }
-              : {}),
+            ...(cursive ? { writingStyle: 'CURSIVE' as const } : {}),
             createdAt: createdAt.toISOString(),
           };
           const compilation = await transaction.compilation.create({
