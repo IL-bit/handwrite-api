@@ -68,7 +68,7 @@ export function fatigue(pageNumber: number, pageShare: number): number {
  * more or less than its neighbours (share of the em / shear): `wordKey`
  * names the word, so all its letters change together.
  */
-export const WORD_SCALE_SPREAD = 0.05;
+export const WORD_SCALE_SPREAD = 0.035;
 export const WORD_LEAN_SPREAD = 0.05;
 
 export function letterContext(
@@ -98,9 +98,9 @@ export function letterContext(
 }
 
 /** Largest change of a loop's size (share of the loop). */
-export const LOOP_SCALE_SPREAD = 0.07;
+export const LOOP_SCALE_SPREAD = 0.045;
 /** Largest change of a loop's width against its height (share). */
-export const LOOP_ASPECT_SPREAD = 0.06;
+export const LOOP_ASPECT_SPREAD = 0.04;
 
 /**
  * Closed strokes (the bowl of «а», «б», «д», «о») grow or shrink around

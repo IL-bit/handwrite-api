@@ -14,6 +14,7 @@ import type {
 import {
   CONNECTOR_MIN_GAP_MM,
   connectorPoints,
+  evenLetter,
   joinsFromAbove,
   letterBody,
   writtenForm,
@@ -448,8 +449,8 @@ export function leaveLoop(points: readonly Point[], next: Point): Point[] {
   const box = loopBox(points);
   if (box === null) return [];
   const height = box.maxY - box.minY;
-  if (next.yMm <= box.minY + height / 2 || next.xMm <= box.maxX - height / 2)
-    return [];
+  // the client leaves a loop at its lower right whatever comes next
+  if (next.xMm <= box.maxX - height / 2) return [];
   const low = box.minY + LOOP_LEAVE_SHARE * height;
   const middle = (box.minX + box.maxX) / 2;
   const back: Point[] = [];
@@ -902,6 +903,9 @@ export class HandwritingEngine {
           throw new CompilationError('MISSING_GLYPH_VARIANT');
         const joined =
           placement.variantId !== undefined && variant.cursive !== undefined;
+        // a joined letter keeps the height of the others
+        const body = joined ? letterBody(asset) : undefined;
+        if (body !== undefined) variant = evenLetter(variant, body);
         // the letter varies when it is joined writing or a traced hand
         const varies = naturalVariation && (joined || tracedHand);
         if (varies) {
