@@ -11,6 +11,7 @@ import { DEFAULT_COMPILER_CONFIGURATION } from './compiler-configuration.js';
 import { DocumentNormalizer } from './document/document-normalizer.js';
 import { CURSIVE_LETTERS } from './handwriting/cursive.js';
 import {
+  endsGoingBack,
   enterFromBody,
   enterLoop,
   handMinWordGapEm,
@@ -23,6 +24,8 @@ import {
   markStrokes,
   outsideJoinBand,
   parseHandwritingAsset,
+  retraceToRight,
+  risesOverBand,
   skipLowLeadIn,
   trimUnderLoop,
 } from './handwriting/handwriting-engine.js';
@@ -542,6 +545,77 @@ describe('writing order of the plotter', () => {
     expect(outsideJoinBand({ xMm: 0, yMm: 2 }, 10, 4)).toBe(true);
     // the foot of the stem of «ф»
     expect(outsideJoinBand({ xMm: 0, yMm: 13 }, 10, 4)).toBe(true);
+  });
+
+  it('lifts the pen from a line that ends low at its own left', () => {
+    // «ф»: the left bowl ends low on the left of a wide letter
+    const f: Point[] = [
+      { xMm: 2, yMm: 13 },
+      { xMm: 2, yMm: 5 },
+      { xMm: 4, yMm: 8 },
+      { xMm: 2, yMm: 6 },
+      { xMm: 0, yMm: 8 },
+      { xMm: 0.5, yMm: 10 },
+    ];
+    expect(endsGoingBack(f, 10, 4)).toBe(true);
+    // «а» ends low at its right, on into the next letter
+    const a: Point[] = [
+      { xMm: 2, yMm: 6 },
+      { xMm: 0, yMm: 8 },
+      { xMm: 2, yMm: 10 },
+      { xMm: 3, yMm: 10 },
+    ];
+    expect(endsGoingBack(a, 10, 4)).toBe(false);
+    // a narrow line has no room to go back under
+    expect(
+      endsGoingBack(
+        [
+          { xMm: 1, yMm: 6 },
+          { xMm: 0, yMm: 10 },
+        ],
+        10,
+        4,
+      ),
+    ).toBe(false);
+  });
+
+  it('leaves «в» from the right of its bowl, back over its own line', () => {
+    // up the stem, down, round the bowl to the right, back to the stem
+    const v: Point[] = [
+      { xMm: 0.5, yMm: 8 },
+      { xMm: 2, yMm: 2 },
+      { xMm: 0, yMm: 10 },
+      { xMm: 2, yMm: 10 },
+      { xMm: 3, yMm: 8.5 },
+      { xMm: 2, yMm: 7 },
+      { xMm: 0.6, yMm: 7.5 },
+    ];
+    expect(retraceToRight(v)).toEqual([
+      { xMm: 0.6, yMm: 7.5 },
+      { xMm: 2, yMm: 7 },
+      { xMm: 3, yMm: 8.5 },
+    ]);
+    // a line that ends on its right («а») leaves from there
+    expect(retraceToRight([...v, { xMm: 3.5, yMm: 10 }])).toEqual([]);
+  });
+
+  it('tells a tall closed letter from a loop on the line', () => {
+    // «в» climbs above the x-height; «о» stays within it
+    const v: Point[] = [
+      { xMm: 0.5, yMm: 8 },
+      { xMm: 3, yMm: 1 },
+      { xMm: 0, yMm: 10 },
+      { xMm: 2, yMm: 8 },
+      { xMm: 0.5, yMm: 8.2 },
+    ];
+    expect(risesOverBand(v, 10, 4)).toBe(true);
+    expect(
+      risesOverBand(
+        roundO.map((point) => ({ xMm: point.xMm, yMm: point.yMm + 6 })),
+        10,
+        4,
+      ),
+    ).toBe(false);
   });
 
   it('enters a letter written from the foot of its stem from its body', () => {
