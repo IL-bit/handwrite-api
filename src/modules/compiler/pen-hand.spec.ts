@@ -24,6 +24,7 @@ import {
   markStrokes,
   outsideJoinBand,
   parseHandwritingAsset,
+  restartPoint,
   retraceToRight,
   risesOverBand,
   skipLowLeadIn,
@@ -551,6 +552,33 @@ describe('writing order of the plotter', () => {
     expect(outsideJoinBand({ xMm: 0, yMm: 2 }, 10, 4)).toBe(true);
     // the foot of the stem of «ф»
     expect(outsideJoinBand({ xMm: 0, yMm: 13 }, 10, 4)).toBe(true);
+  });
+
+  it('comes down again at the lower right of a letter that ends at its flag', () => {
+    // «б» written from its bowl up to the flag; line at y 10, x-height 4
+    const b: Point[] = [
+      { xMm: 2, yMm: 7 },
+      { xMm: 1, yMm: 9 },
+      { xMm: 2, yMm: 10 },
+      { xMm: 3, yMm: 9.8 },
+      { xMm: 3.5, yMm: 8 },
+      { xMm: 2.5, yMm: 6.5 },
+      { xMm: 3, yMm: 3 },
+      { xMm: 4, yMm: 1.5 },
+    ];
+    // the join starts on the bottom of the bowl, at its right, not at the flag
+    expect(restartPoint(b, 10, 4)).toEqual({ xMm: 3, yMm: 9.8 });
+    // a line that never comes down to the line has nowhere to start from
+    expect(
+      restartPoint(
+        [
+          { xMm: 0, yMm: 3 },
+          { xMm: 2, yMm: 2 },
+        ],
+        10,
+        4,
+      ),
+    ).toBeUndefined();
   });
 
   it('lifts the pen from a line that ends low at its own left', () => {
