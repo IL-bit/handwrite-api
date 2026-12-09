@@ -370,10 +370,8 @@ function turnIndex(
  * and round the left bowl, so it starts under the line and ends low at
  * its left: joined either way it reads wrong. In a word the client
  * writes the left bowl, the stem down and back up, the right bowl, and
- * goes on from the right of the right bowl. Returns that line: the left
- * bowl backwards, the stem down and up over itself, the right bowl and
- * the way back over its end to its rightmost point; undefined for a line
- * of any other shape.
+ * goes on from the lower right of the right bowl. Returns that line;
+ * undefined for a line of any other shape.
  */
 export function writeStemLetter(
   points: readonly Point[],
@@ -410,6 +408,13 @@ export function writeStemLetter(
     right[rightmost]!.xMm < Math.max(...leftXs) + tolerance
   )
     return undefined;
+  // the client leaves the right bowl at its lower right, along the line
+  let exit = rightmost;
+  for (let index = rightmost; index < right.length; index += 1) {
+    const point = right[index]!;
+    const best = right[exit]!;
+    if (point.xMm + point.yMm > best.xMm + best.yMm) exit = index;
+  }
   const stem = points.slice(0, top + 1);
   return [
     // the left bowl, backwards, to the top of the stem
@@ -421,8 +426,9 @@ export function writeStemLetter(
     // down the stem under the line and back up over itself
     ...[...stem].reverse().slice(1),
     ...stem.slice(1),
-    // over the right bowl again to its right side, on into the next letter
-    ...right.slice(1, rightmost + 1),
+    // over the right bowl again, down its right side to its lower right,
+    // on into the next letter
+    ...right.slice(1, exit + 1),
   ];
 }
 
