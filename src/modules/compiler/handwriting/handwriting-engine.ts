@@ -253,6 +253,93 @@ export function enterFromBody(
     : [...points];
 }
 
+/** A line ending this low (x-heights over the line) ends on the line ... */
+export const LOW_END_X_HEIGHTS = 0.3;
+/** ... and in this left share of its own width, it ends going back. */
+export const BACK_EXIT_SHARE = 0.4;
+
+/**
+ * Whether a pen line ends going back: low, at the left of its own ink
+ * (the left bowl of «ф»). A join from there runs right under the rest of
+ * the letter and closes it into a new loop, so a hand lifts the pen.
+ */
+export function endsGoingBack(
+  points: readonly Point[],
+  baselineYMm: number,
+  xHeightMm: number,
+): boolean {
+  const end = points.at(-1);
+  if (end === undefined) return false;
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  for (const point of points) {
+    minX = Math.min(minX, point.xMm);
+    maxX = Math.max(maxX, point.xMm);
+  }
+  return (
+    maxX - minX > (1 - BACK_EXIT_SHARE) * xHeightMm &&
+    end.yMm > baselineYMm - LOW_END_X_HEIGHTS * xHeightMm &&
+    end.xMm < minX + BACK_EXIT_SHARE * (maxX - minX)
+  );
+}
+
+/**
+ * Whether a line rises above the x-height by more than the join slack:
+ * a closed line that tall («в») is a letter of its own, not a loop to be
+ * entered from its top like «о».
+ */
+export function risesOverBand(
+  points: readonly Point[],
+  baselineYMm: number,
+  xHeightMm: number,
+): boolean {
+  return points.some(
+    (point) =>
+      outsideJoinBand(point, baselineYMm, xHeightMm) && point.yMm < baselineYMm,
+  );
+}
+
+/**
+ * Least share of its own width a line must be retraced to the right
+ * before the pen leaves it (see `retraceToRight`).
+ */
+export const RETRACE_MIN_SHARE = 0.4;
+
+/**
+ * Leaving a letter that ends inside itself on the left («в» closes its
+ * bowl at the stem): the pen goes back over the end of its own line to
+ * the right edge of the bowl and joins on from there, as the client
+ * does («звезда»), instead of drawing a bar across the top of the bowl.
+ * Returns the way back, from the end to the rightmost point it reaches
+ * while it keeps going right; [] when the end is not on the left of the
+ * line or the way back is short.
+ */
+export function retraceToRight(points: readonly Point[]): Point[] {
+  const end = points.at(-1);
+  if (end === undefined) return [];
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  for (const point of points) {
+    minX = Math.min(minX, point.xMm);
+    maxX = Math.max(maxX, point.xMm);
+  }
+  const width = maxX - minX;
+  if (width <= 0 || end.xMm > minX + BACK_EXIT_SHARE * width) return [];
+  const back: Point[] = [end];
+  let rightmost = end;
+  for (let index = points.length - 2; index >= 0; index -= 1) {
+    const point = points[index]!;
+    // the way back ends where the line starts heading left again
+    if (point.xMm < rightmost.xMm - 0.02 * width) break;
+    back.push(point);
+    if (point.xMm > rightmost.xMm) rightmost = point;
+  }
+  // back to the rightmost point, no further
+  const tip = back.indexOf(rightmost);
+  const way = back.slice(0, tip + 1);
+  return rightmost.xMm - end.xMm < RETRACE_MIN_SHARE * width ? [] : way;
+}
+
 /** How low on a loop the pen comes back down before it leaves. */
 export const LOOP_LEAVE_SHARE = 0.9;
 
@@ -1013,25 +1100,31 @@ export class HandwritingEngine {
           // from the flag of «б» or the foot of «ф» the pen is lifted
           if (
             previousPenEnd !== null &&
-            outsideJoinBand(previousPenEnd, lineYMm, xHeightMm)
+            (outsideJoinBand(previousPenEnd, lineYMm, xHeightMm) ||
+              (previousPenLine !== null &&
+                endsGoingBack(previousPenLine, lineYMm, xHeightMm)))
           ) {
             previousPenEnd = null;
             previousPenLine = null;
           }
+          // a line entered from its other end has no lead-in to trim
+          let reversed = false;
           if (
             placement.joinPrevious === true &&
             previousPenEnd !== null &&
             body[0] !== undefined
-          )
-            body[0] = {
-              ...body[0],
-              points: enterFromBody(body[0].points, lineYMm, xHeightMm),
-            };
+          ) {
+            const entered = enterFromBody(body[0].points, lineYMm, xHeightMm);
+            reversed = entered[0] !== body[0].points[0];
+            body[0] = { ...body[0], points: entered };
+          }
           let enteredLoop = false;
           if (
             placement.joinPrevious === true &&
             previousPenEnd !== null &&
-            body[0] !== undefined
+            body[0] !== undefined &&
+            !reversed &&
+            !risesOverBand(body[0].points, lineYMm, xHeightMm)
           ) {
             const entered = enterLoop(body[0].points, previousPenEnd);
             enteredLoop = entered.loop;
@@ -1041,7 +1134,8 @@ export class HandwritingEngine {
             placement.joinPrevious === true &&
             previousPenLine !== null &&
             body[0] !== undefined &&
-            !enteredLoop
+            !enteredLoop &&
+            !reversed
           )
             body[0] = {
               ...body[0],
@@ -1052,13 +1146,23 @@ export class HandwritingEngine {
               ),
             };
           let start = body[0]?.points[0];
-          const back =
+          const left =
             placement.joinPrevious === true &&
             previousPenLine !== null &&
             start !== undefined
               ? leaveLoop(previousPenLine, start)
               : [];
-          if (back.length > 0 && body[0] !== undefined) {
+          const retraced =
+            left.length === 0 &&
+            placement.joinPrevious === true &&
+            previousPenLine !== null &&
+            previousPenEnd !== null &&
+            start !== undefined &&
+            start.xMm > previousPenEnd.xMm
+              ? retraceToRight(previousPenLine)
+              : [];
+          const back = left.length > 0 ? left : retraced;
+          if (left.length > 0 && body[0] !== undefined && !reversed) {
             body[0] = {
               ...body[0],
               points: skipLowLeadIn(
