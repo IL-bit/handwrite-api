@@ -1125,6 +1125,66 @@ def _match_print_to_cursive(glyphs: list[dict[str, Any]], cursive: list[dict[str
 FORM_ORDER = {FORM_MEDIAL: 0, FORM_INITIAL: 1, FORM_FINAL: 2}
 
 
+# Joined small letters whose body hangs from the x-height: a loop or a
+# tail below the line. They are lined up by the top of their body.
+CURSIVE_DESCENDER_LETTERS = "дзруцщңүҗҳ"
+# «ф» reaches above and below: it keeps its place.
+CURSIVE_UNLEVELED_LETTERS = "ф"
+# Ink this far into a letter from its bottom (top) is its foot (shoulder).
+LEVEL_PERCENTILE = 5.0
+# A letter is never moved further than this (font units): beyond it the
+# sample is not a letter written off the line.
+LEVEL_MAX_SHIFT_UNITS = 150.0
+
+
+def _ink_percentile(strokes: list[dict[str, Any]], share: float) -> float:
+    values = sorted(point["y"] for stroke in strokes for point in stroke["points"])
+    index = min(len(values) - 1, max(0, int(round(share / 100.0 * (len(values) - 1)))))
+    return values[index]
+
+
+def _level_cursive(cursive: list[dict[str, Any]]) -> None:
+    """Lines up the joined small letters. Each sample stands where the
+    client put it in its cell, a little above or below the guide line; in
+    a word the letters then hop up and down far more than in the client's
+    own writing (the words page). Letters standing on the line are moved so
+    their feet share one line, letters hanging from the x-height so their
+    shoulders share one: the medians of the x-height letters. The joins
+    move with their letter."""
+    feet = [
+        _ink_percentile(form["strokes"], 100.0 - LEVEL_PERCENTILE)
+        for form in cursive
+        if form["unicodeSequence"] in CURSIVE_X_HEIGHT_LETTERS and form["strokes"]
+    ]
+    shoulders = [
+        _ink_percentile(form["strokes"], LEVEL_PERCENTILE)
+        for form in cursive
+        if form["unicodeSequence"] in CURSIVE_X_HEIGHT_LETTERS and form["strokes"]
+    ]
+    if not feet:
+        return
+    foot = sorted(feet)[len(feet) // 2]
+    shoulder = sorted(shoulders)[len(shoulders) // 2]
+    for form in cursive:
+        character = form["unicodeSequence"]
+        if not form["strokes"] or not character.islower() or character in CURSIVE_UNLEVELED_LETTERS:
+            continue
+        if character in CURSIVE_DESCENDER_LETTERS:
+            shift = shoulder - _ink_percentile(form["strokes"], LEVEL_PERCENTILE)
+        else:
+            shift = foot - _ink_percentile(form["strokes"], 100.0 - LEVEL_PERCENTILE)
+        if abs(shift) > LEVEL_MAX_SHIFT_UNITS or shift == 0:
+            continue
+        form["strokes"] = [
+            {**stroke, "points": [{"x": point["x"], "y": round(point["y"] + shift, 3)} for point in stroke["points"]]}
+            for stroke in form["strokes"]
+        ]
+        for anchor in ("entry", "exit"):
+            if anchor in form["cursive"]:
+                point = form["cursive"][anchor]
+                form["cursive"][anchor] = {"x": point["x"], "y": round(point["y"] + shift, 3)}
+
+
 def _attach_cursive(glyphs: list[dict[str, Any]], cursive: list[dict[str, Any]]) -> None:
     """Adds the joined forms as extra variants of the print glyph."""
     by_character = {glyph["unicodeSequence"]: glyph for glyph in glyphs}
@@ -1520,6 +1580,26 @@ def _core_height(points: Any, np: Any) -> float:
     return float(rows.max() - rows.min() + (edges[1] - edges[0])) if rows.size else 0.0
 
 
+# The body of the letters, measured where they stand: in windows about one
+# letter wide, the height between these percentiles of the ink (the feet
+# and shoulders of the letters, not the loops and tails). Unlike the core
+# of a whole line it does not grow when the line drifts or its letters hop.
+BODY_LOW_PERCENTILE = 20.0
+BODY_HIGH_PERCENTILE = 80.0
+BODY_WINDOW_MIN_POINTS = 15
+
+
+def _body_height(points: Any, window: float, np: Any) -> float:
+    """Median height of the letters' bodies along a line, in windows `window` wide."""
+    heights = []
+    for left in np.arange(float(points[:, 0].min()), float(points[:, 0].max()), window):
+        inside = points[(points[:, 0] >= left) & (points[:, 0] < left + window)]
+        if len(inside) >= BODY_WINDOW_MIN_POINTS:
+            low, high = np.percentile(inside[:, 1], [BODY_LOW_PERCENTILE, BODY_HIGH_PERCENTILE])
+            heights.append(float(high - low))
+    return float(np.median(heights)) if heights else 0.0
+
+
 def _written_lines(strokes: list[Any], np: Any) -> list[list[Any]]:
     """Pen strokes of a box grouped into written lines, top to bottom."""
     lines: list[list[Any]] = []
@@ -1557,9 +1637,10 @@ def _word_samples(
 ) -> list[dict[str, Any]]:
     """Pen words of one box paired with their text, in font em units.
 
-    `glyph_core_units` is the core height of the hand's own lowercase letters
-    in font units: the same measure taken on the words gives the scale from
-    the box (mm) to the font, whatever size the client wrote the words in.
+    `glyph_core_units` is the body height of the hand's own lowercase
+    letters in font units: the same measure taken on the words gives the
+    scale from the box (mm) to the font, whatever size the client wrote the
+    words in.
     Nothing is returned when the words cannot be paired with the text.
     """
     measured: list[tuple[float, float | None, float]] = []
@@ -1575,14 +1656,17 @@ def _word_samples(
                 words.append([left, right])
             else:
                 words[-1][1] = max(words[-1][1], right)
+        body = _body_height(resampled, core, np)
+        if body <= 0:
+            return []
         for index, (left, right) in enumerate(words):
             gap = words[index + 1][0] - right if index + 1 < len(words) else None
-            measured.append((right - left, gap, core))
+            measured.append((right - left, gap, body))
     if len(measured) != len(texts):
         return []
     samples = []
-    for text, (width, gap, core) in zip(texts, measured):
-        scale = glyph_core_units / core / UNITS_PER_EM
+    for text, (width, gap, body) in zip(texts, measured):
+        scale = glyph_core_units / body / UNITS_PER_EM
         sample: dict[str, Any] = {"text": text, "widthEm": round(width * scale, 4)}
         if gap is not None:
             sample["gapAfterEm"] = round(gap * scale, 4)
@@ -1591,19 +1675,19 @@ def _word_samples(
 
 
 def _glyph_core_units(glyphs: list[dict[str, Any]], cursive: bool, np: Any) -> float:
-    """Core height (font units) of the hand's lowercase letters, as `_core_height` measures a line."""
+    """Body height (font units) of the hand's lowercase letters, as `_body_height` measures a line: the median over the letters."""
     letters = CURSIVE_X_HEIGHT_LETTERS if cursive else PRINT_X_HEIGHT_LETTERS + CURSIVE_X_HEIGHT_LETTERS
-    points = []
+    heights = []
     for glyph in glyphs:
         if glyph["unicodeSequence"] not in letters:
             continue
         variants = [variant for variant in glyph["variants"] if ("cursive" in variant) == cursive]
         for variant in variants[:1]:
-            for stroke in variant["strokes"]:
-                line = np.array([(point["x"], point["y"]) for point in stroke["points"]], dtype=float)
-                points.append(_resample(line, WORD_RESAMPLE_MM * UNITS_PER_EM / 25.0, np))
-    return _core_height(np.vstack(points), np) if points else 0.0
-
+            lines = [np.array([(point["x"], point["y"]) for point in stroke["points"]], dtype=float) for stroke in variant["strokes"]]
+            points = np.vstack([_resample(line, WORD_RESAMPLE_MM * UNITS_PER_EM / 25.0, np) for line in lines if len(line)])
+            low, high = np.percentile(points[:, 1], [BODY_LOW_PERCENTILE, BODY_HIGH_PERCENTILE])
+            heights.append(float(high - low))
+    return float(np.median(heights)) if heights else 0.0
 
 def _box_words(
     ink: PageInk, aligned: Any, boxes: Iterable[tuple[str, float, float]], core_units: float, np: Any
@@ -1815,6 +1899,7 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
     if problems or missing:
         return {"status": "NEEDS_CORRECTION", **report}
     if cursive_requested:
+        _level_cursive(cursive_forms)
         if template_version in SEVEN_VERSIONS:
             _match_print_to_cursive(glyphs, cursive_forms)
         _attach_cursive(glyphs, cursive_forms)
