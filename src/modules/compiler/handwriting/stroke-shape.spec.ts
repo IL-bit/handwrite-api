@@ -102,6 +102,15 @@ describe('punctuation on the line', () => {
     );
   });
 
+  it('writes a hyphen and a dash across the middle of the small letters', () => {
+    const band = printBody(asset);
+    // the traced hyphen sits near the top of the letters (565..695)
+    const hyphen = body(586, 594);
+    expect(590 + punctuationShift('-', hyphen, band)).toBe(630);
+    expect(590 + punctuationShift('—', hyphen, band)).toBe(630);
+    expect(punctuationShift('-', body(626, 634), band)).toBe(0);
+  });
+
   it('leaves letters and marks already in place alone', () => {
     const band = printBody(asset);
     expect(punctuationShift('a', body(400, 500), band)).toBe(0);
