@@ -619,7 +619,7 @@ describe('writing order of the plotter', () => {
     ).toBe(false);
   });
 
-  it('writes «ф» left bowl first and leaves it from its right bowl', () => {
+  it('writes «ф» left bowl first and leaves it low from its right bowl', () => {
     // as in the template: up the stem from under the line, round the
     // right bowl, up the stem again, round the left bowl
     const f: Point[] = [
@@ -644,9 +644,10 @@ describe('writing order of the plotter', () => {
       { xMm: 1.5, yMm: 9.4 },
     ];
     const written = writeStemLetter(f, 10, 4)!;
-    // in at the foot of the left bowl, out at the right of the right one
+    // in at the foot of the left bowl, out at the lower right of the
+    // right one, along the line
     expect(written[0]).toEqual({ xMm: 1.5, yMm: 9.4 });
-    expect(written.at(-1)).toEqual({ xMm: 4.5, yMm: 7 });
+    expect(written.at(-1)).toEqual({ xMm: 4, yMm: 8.8 });
     // nothing of the letter is left out
     for (const point of f) expect(written).toContainEqual(point);
     // a letter of any other shape is left as it is
