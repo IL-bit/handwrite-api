@@ -11,6 +11,7 @@ import { DEFAULT_COMPILER_CONFIGURATION } from './compiler-configuration.js';
 import { DocumentNormalizer } from './document/document-normalizer.js';
 import { CURSIVE_LETTERS } from './handwriting/cursive.js';
 import {
+  enterFromBody,
   enterLoop,
   handMinWordGapEm,
   HandwritingEngine,
@@ -20,6 +21,7 @@ import {
   lineDirection,
   loopClearMm,
   markStrokes,
+  outsideJoinBand,
   parseHandwritingAsset,
   skipLowLeadIn,
   trimUnderLoop,
@@ -518,6 +520,48 @@ describe('writing order of the plotter', () => {
     ];
     expect(loopClearMm(roundO, next, 1)).toBeCloseTo(0.8, 6);
     expect(loopClearMm(roundO, [[{ xMm: 6, yMm: 2 }]], 1)).toBe(0);
+  });
+
+  it('joins a letter that starts high close to the top of a loop', () => {
+    // «с» after «о»: set a loop gap apart, its top reads as a bar («оч»)
+    const c = [
+      [
+        { xMm: 3.5, yMm: 0.5 },
+        { xMm: 3, yMm: 2 },
+        { xMm: 4, yMm: 4 },
+      ],
+    ];
+    expect(loopClearMm(roundO, c, 1)).toBe(0);
+  });
+
+  it('lifts the pen from a line that ends above the x-height or under the line', () => {
+    // line at y 10, x-height 4: the band runs from y 4.6 to 11.4
+    expect(outsideJoinBand({ xMm: 0, yMm: 10 }, 10, 4)).toBe(false);
+    expect(outsideJoinBand({ xMm: 0, yMm: 6 }, 10, 4)).toBe(false);
+    // the flag of «б»
+    expect(outsideJoinBand({ xMm: 0, yMm: 2 }, 10, 4)).toBe(true);
+    // the foot of the stem of «ф»
+    expect(outsideJoinBand({ xMm: 0, yMm: 13 }, 10, 4)).toBe(true);
+  });
+
+  it('enters a letter written from the foot of its stem from its body', () => {
+    // «ф»: up the stem from under the line, round to the left bowl
+    const f: Point[] = [
+      { xMm: 2, yMm: 13 },
+      { xMm: 2, yMm: 5 },
+      { xMm: 0, yMm: 8 },
+      { xMm: 1.5, yMm: 10 },
+    ];
+    expect(enterFromBody(f, 10, 4)).toEqual([...f].reverse());
+    // a lead-in from the line stays as it is
+    const m: Point[] = [
+      { xMm: 0, yMm: 10 },
+      { xMm: 1, yMm: 6 },
+      { xMm: 2, yMm: 10 },
+    ];
+    expect(enterFromBody(m, 10, 4)).toEqual(m);
+    // a line that starts and ends under the line stays too
+    expect(enterFromBody([f[0]!, { xMm: 3, yMm: 14 }], 10, 4)).toHaveLength(2);
   });
 
   it('does not start a lead-in underneath the loop before it', () => {

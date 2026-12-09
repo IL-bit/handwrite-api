@@ -139,7 +139,10 @@ export const LOOP_GAP_X_HEIGHTS = 0.25;
 
 /**
  * How far (mm) `current` must move right so that its ink at the height of
- * the `loop` before it stays `gapMm` right of the loop.
+ * the `loop` before it stays `gapMm` right of the loop. Only for a letter
+ * that starts low: one that starts high («с», «б») is joined from the top
+ * of the loop as close as the client writes it; set apart, its top reads
+ * as a bar («ос» as «оч»).
  */
 export function loopClearMm(
   loop: readonly Point[],
@@ -148,6 +151,8 @@ export function loopClearMm(
 ): number {
   const box = loopBox(loop);
   if (box === null) return 0;
+  const start = current[0]?.[0];
+  if (start !== undefined && start.yMm <= (box.minY + box.maxY) / 2) return 0;
   let minX = Number.POSITIVE_INFINITY;
   for (const points of current)
     for (const point of points)
@@ -205,6 +210,47 @@ export function skipLowLeadIn(
     skip += 1;
   // a lead-in that never comes up to the foot within reach stays whole
   return points[skip]!.yMm > foot.yMm ? [...points] : points.slice(skip);
+}
+
+/**
+ * How far (x-heights) above the x-height or below the baseline a pen line
+ * may end and still be joined to the next letter: from the flag of «б»
+ * or the foot of the stem of «ф» a hand lifts the pen.
+ */
+export const JOIN_BAND_SLACK_X_HEIGHTS = 0.35;
+
+/** Whether `point` lies beyond the slack above the x-height or below the line. */
+export function outsideJoinBand(
+  point: Point,
+  baselineYMm: number,
+  xHeightMm: number,
+): boolean {
+  const slack = JOIN_BAND_SLACK_X_HEIGHTS * xHeightMm;
+  return (
+    point.yMm > baselineYMm + slack ||
+    point.yMm < baselineYMm - xHeightMm - slack
+  );
+}
+
+/**
+ * A joined letter whose line starts below the line (the stem of «ф»,
+ * written from its foot up) is entered from its other end, in the body of
+ * the letter, as the client does in a word: the join does not dive under
+ * the line to the foot of the stem first. Returns the line, reversed when
+ * its start is below the band and its end inside it.
+ */
+export function enterFromBody(
+  points: readonly Point[],
+  baselineYMm: number,
+  xHeightMm: number,
+): Point[] {
+  const first = points[0];
+  const last = points.at(-1);
+  if (first === undefined || last === undefined) return [...points];
+  return first.yMm > baselineYMm + JOIN_BAND_SLACK_X_HEIGHTS * xHeightMm &&
+    !outsideJoinBand(last, baselineYMm, xHeightMm)
+    ? [...points].reverse()
+    : [...points];
 }
 
 /** How low on a loop the pen comes back down before it leaves. */
@@ -955,6 +1001,32 @@ export class HandwritingEngine {
           );
           const marks = markStrokes(sourceStrokes, asset, joined);
           const body = lines.filter((_, index) => !marks.has(index));
+          // the line and x-height of this letter as it is written
+          const lineYMm =
+            printed === undefined
+              ? placement.baselineYMm
+              : toSheet({ x: 0, y: printed.baseline }).yMm;
+          const xHeightMm =
+            printed === undefined
+              ? xHeightEm * placement.heightMm
+              : lineYMm - toSheet({ x: 0, y: printed.top }).yMm;
+          // from the flag of «б» or the foot of «ф» the pen is lifted
+          if (
+            previousPenEnd !== null &&
+            outsideJoinBand(previousPenEnd, lineYMm, xHeightMm)
+          ) {
+            previousPenEnd = null;
+            previousPenLine = null;
+          }
+          if (
+            placement.joinPrevious === true &&
+            previousPenEnd !== null &&
+            body[0] !== undefined
+          )
+            body[0] = {
+              ...body[0],
+              points: enterFromBody(body[0].points, lineYMm, xHeightMm),
+            };
           let enteredLoop = false;
           if (
             placement.joinPrevious === true &&
