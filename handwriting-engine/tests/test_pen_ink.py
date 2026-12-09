@@ -27,8 +27,16 @@ try:
         UNITS_PER_EM,
         PageInk,
         _box_words,
+        LEVEL_MAX_SHIFT_UNITS,
+        LEVEL_PERCENTILE,
+        WORD_RESAMPLE_MM,
+        _body_height,
+        _core_height,
         _extract_glyph,
+        _ink_percentile,
+        _level_cursive,
         _page_ink,
+        _resample,
         _word_samples,
     )
 
@@ -116,8 +124,73 @@ class PenInkTest(unittest.TestCase):
         self.assertIn("gapAfterEm", samples[0])
         self.assertNotIn("gapAfterEm", samples[1])
         self.assertGreater(samples[0]["gapAfterEm"], 0)
-        # core of the line (≈5 mm) ↔ 500 font units
-        self.assertAlmostEqual(samples[0]["widthEm"] * UNITS_PER_EM / 500 * 5, 30, delta=4)
+        # the body of the line's letters ↔ 500 font units
+        ink = np.vstack([_resample(stroke, WORD_RESAMPLE_MM, np) for stroke in strokes])
+        body = _body_height(ink, _core_height(ink, np), np)
+        self.assertGreater(body, 0)
+        self.assertAlmostEqual(samples[0]["widthEm"] * UNITS_PER_EM / 500 * body, 30, delta=0.5)
+
+    def test_a_drifting_line_is_measured_by_its_letters(self) -> None:
+        # the same two words, once level and once climbing 4 mm along the line:
+        # the drift is not part of the letters' size
+        def line(slope: float) -> list:
+            strokes = []
+            for left, width in ((10, 30), (46, 20)):
+                xs = np.linspace(left, left + width, 80)
+                strokes.append(np.column_stack([xs, 50 + 2.5 * np.sin(xs * 3) + 2.5 - slope * xs]))
+            return strokes
+
+        level = _word_samples(line(0.0), ["первое", "слово"], 500.0, np)
+        drifting = _word_samples(line(4.0 / 56.0), ["первое", "слово"], 500.0, np)
+
+        self.assertAlmostEqual(drifting[0]["widthEm"] / level[0]["widthEm"], 1.0, delta=0.05)
+        self.assertAlmostEqual(drifting[0]["gapAfterEm"] / level[0]["gapAfterEm"], 1.0, delta=0.05)
+
+    def test_joined_letters_are_lined_up(self) -> None:
+        def form(character: str, top: float, bottom: float, **anchors) -> dict:
+            ys = np.linspace(top, bottom, 40)
+            points = [{"x": float(100 + 50 * np.sin(y)), "y": float(y)} for y in ys]
+            return {"unicodeSequence": character, "strokes": [{"points": points}], "cursive": dict(anchors)}
+
+        forms = [
+            form("а", 570, 714),
+            form("е", 540, 684, entry={"x": 0.0, "y": 680.0}, exit={"x": 200.0, "y": 684.0}),
+            form("и", 600, 744),
+            form("м", 570, 714),
+            form("у", 600, 860),
+            form("ф", 400, 900),
+            form("Б", 300, 760),
+        ]
+
+        _level_cursive(forms)
+
+        def foot(index: int) -> float:
+            return _ink_percentile(forms[index]["strokes"], 100 - LEVEL_PERCENTILE)
+
+        def shoulder(index: int) -> float:
+            return _ink_percentile(forms[index]["strokes"], LEVEL_PERCENTILE)
+
+        # «е» and «и» stand on the line of «а», «м»; «у» hangs from their x-height
+        for index in (1, 2):
+            self.assertAlmostEqual(foot(index), foot(0), delta=1)
+        self.assertAlmostEqual(shoulder(4), shoulder(0), delta=1)
+        # the joins move with the letter
+        self.assertAlmostEqual(forms[1]["cursive"]["entry"]["y"], 710, delta=1)
+        self.assertAlmostEqual(forms[1]["cursive"]["exit"]["y"], 714, delta=1)
+        # «ф» and capitals keep their place
+        self.assertEqual(min(point["y"] for point in forms[5]["strokes"][0]["points"]), 400)
+        self.assertEqual(min(point["y"] for point in forms[6]["strokes"][0]["points"]), 300)
+
+    def test_a_letter_far_off_the_line_is_left_as_it_is(self) -> None:
+        def form(character: str, top: float) -> dict:
+            points = [{"x": 100.0, "y": float(y)} for y in np.linspace(top, top + 144, 20)]
+            return {"unicodeSequence": character, "strokes": [{"points": points}], "cursive": {}}
+
+        forms = [form("а", 570), form("м", 570), form("о", 570), form("е", 570 + LEVEL_MAX_SHIFT_UNITS + 50)]
+
+        _level_cursive(forms)
+
+        self.assertEqual(forms[3]["strokes"][0]["points"][0]["y"], 570 + LEVEL_MAX_SHIFT_UNITS + 50)
 
     def test_the_top_of_a_tall_capital_stays_in_its_line(self) -> None:
         # «Б»: its top stroke is written well above the lowercase letters
