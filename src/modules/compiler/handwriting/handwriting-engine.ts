@@ -46,6 +46,7 @@ import { GLYPH_SIMPLIFY_MM, simplifyPoints } from './simplify-points.js';
 import { printBody, punctuationShift } from './punctuation.js';
 import { chainStrokes } from './stroke-chain.js';
 import { evenScripts } from './script-height.js';
+import { clearLineTails } from './line-clearance.js';
 
 type Bounds = { minX: number; minY: number; maxX: number; maxY: number };
 
@@ -1483,6 +1484,22 @@ export class HandwritingEngine {
         groupMap.set(key, group);
       }
     }
+    // tails that would run into the line below are kept short
+    const lineBody = printBody(asset);
+    const lineXHeightEm =
+      lineBody === undefined
+        ? FALLBACK_X_HEIGHT_EM
+        : (lineBody.baseline - lineBody.top) / asset.unitsPerEm;
+    const lineEm =
+      lineBody === undefined ? 0 : 1 - lineBody.baseline / asset.unitsPerEm;
+    for (const page of layout.pages)
+      clearLineTails(
+        page,
+        [...groupMap.values()]
+          .filter((group) => group.pageNumber === page.pageNumber)
+          .flatMap((group) => group.strokes),
+        { xHeightEm: lineXHeightEm, lineEm },
+      );
     return [...groupMap.values()].sort(
       (left, right) =>
         left.pageNumber - right.pageNumber ||
