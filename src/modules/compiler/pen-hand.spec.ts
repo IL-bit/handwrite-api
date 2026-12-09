@@ -504,8 +504,13 @@ describe('writing order of the plotter', () => {
     expect(back.slice(1, -1).every((point) => point.xMm > 2)).toBe(true);
   });
 
-  it('leaves a loop from its top for a letter that starts high', () => {
-    expect(leaveLoop(roundO, { xMm: 6, yMm: 0.5 })).toEqual([]);
+  it('leaves a loop from its lower right for a letter that starts high', () => {
+    // «ос», «ок»: the client goes down the right of «о» and up from there
+    const back = leaveLoop(roundO, { xMm: 6, yMm: 0.5 });
+    expect(back.length).toBeGreaterThan(1);
+    expect(back.at(-1)!.yMm).toBeGreaterThan(back[0]!.yMm);
+    // «об»: so is a letter that starts over the loop
+    expect(leaveLoop(roundO, { xMm: 6, yMm: -3 }).length).toBeGreaterThan(1);
     const stem: Point[] = [
       { xMm: 0, yMm: 0 },
       { xMm: 0, yMm: 4 },

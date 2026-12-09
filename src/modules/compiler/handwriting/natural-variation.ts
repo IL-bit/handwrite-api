@@ -9,11 +9,11 @@ import { type LetterContext, NEUTRAL_CONTEXT } from './letter-variety.js';
  * little higher or lower, and the line itself drifts. These are the limits
  * of that drift, as a share of the em (the letter height box).
  */
-export const LETTER_SCALE_SPREAD = 0.03;
+export const LETTER_SCALE_SPREAD = 0.02;
 /** Extra lean of one letter (shear, x per unit of height). */
-export const LETTER_SHEAR_SPREAD = 0.07;
+export const LETTER_SHEAR_SPREAD = 0.045;
 /** Up/down shift of one letter (em). */
-export const LETTER_RISE_SPREAD = 0.012;
+export const LETTER_RISE_SPREAD = 0.008;
 /** Smooth wobble of the letter's own shape (em). */
 export const SHAPE_WOBBLE_EM = 0.008;
 /**
@@ -25,16 +25,16 @@ export const SHAPE_WOBBLE_EM = 0.008;
  * rise are kept small for the same reason: the client's own words scatter
  * no more than their template letters already do.
  */
-export const SHAPE_BEND_EM = 0.03;
+export const SHAPE_BEND_EM = 0.02;
 /**
  * The baseline floats up and down along the line: smooth noise of two
  * scales (mm, largest shift either way). A long swell ...
  */
-export const BASELINE_SWELL_MM = 0.55;
+export const BASELINE_SWELL_MM = 0.45;
 /** ... over about this run (mm), */
 export const BASELINE_SWELL_LENGTH_MM = 55;
 /** and a short ripple of a few letters. */
-export const BASELINE_RIPPLE_MM = 0.18;
+export const BASELINE_RIPPLE_MM = 0.12;
 export const BASELINE_RIPPLE_LENGTH_MM = 14;
 /** Largest tilt of a whole line (rise per mm of run). */
 export const LINE_TILT = 0.006;

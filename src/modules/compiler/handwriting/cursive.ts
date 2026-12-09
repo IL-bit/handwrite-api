@@ -1,8 +1,10 @@
 import type {
+  CursiveAnchors,
   CursiveForm,
   HandwritingAsset,
   HandwritingGlyph,
   HandwritingGlyphVariant,
+  HandwritingPoint,
   HandwritingStroke,
   Point,
 } from '../compilation.types.js';
@@ -515,6 +517,74 @@ const ENTRY_START_SHARE = 0.6;
 const BODY_MARGIN_SHARE = 0.15;
 /** Lowercase letters without ascenders or descenders. */
 const BODY_LETTERS = [...'аимнопсш'];
+
+/**
+ * The template is traced from a scan, and the client wrote each letter
+ * there a little taller or shorter: «и» or «ы» stand up to a third over
+ * «а» and «е». In a word that reads as letters jumping. In the client's
+ * own words their lowercase letters keep one height, so a letter without
+ * an ascender is brought this share of the way to the common height.
+ */
+export const EVEN_BODY_SHARE = 0.85;
+/** A letter reaching this many x-heights over the body has an ascender. */
+const ASCENDER_X_HEIGHTS = 0.45;
+
+/**
+ * A joined letter grown or shrunk about the foot of its middle so that its
+ * body comes near the common x-height. Its shape and lean stay: x and y
+ * scale alike. Marks over the body (the dots of «ё», the breve of «й») do
+ * not count to its height. A letter with an ascender stays as it is.
+ */
+export function evenLetter<
+  V extends { strokes: HandwritingStroke[]; cursive?: CursiveAnchors },
+>(variant: V, body: LetterBody): V {
+  const height = body.baseline - body.top;
+  if (height <= 0) return variant;
+  let top = Number.POSITIVE_INFINITY;
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  for (const stroke of variant.strokes) {
+    // a mark lies wholly over the body
+    if (stroke.points.every((point) => point.y < body.top)) continue;
+    for (const point of stroke.points) {
+      top = Math.min(top, point.y);
+      minX = Math.min(minX, point.x);
+      maxX = Math.max(maxX, point.x);
+    }
+  }
+  const own = body.baseline - top;
+  if (
+    !Number.isFinite(top) ||
+    own < height / 2 ||
+    top < body.top - ASCENDER_X_HEIGHTS * height
+  )
+    return variant;
+  const k = 1 + EVEN_BODY_SHARE * (height / own - 1);
+  const middle = (minX + maxX) / 2;
+  const map = (point: HandwritingPoint): HandwritingPoint => ({
+    x: middle + (point.x - middle) * k,
+    y: body.baseline + (point.y - body.baseline) * k,
+  });
+  const cursive = variant.cursive;
+  return {
+    ...variant,
+    strokes: variant.strokes.map((stroke) => ({
+      ...stroke,
+      points: stroke.points.map(map),
+    })),
+    ...(cursive === undefined
+      ? {}
+      : {
+          cursive: {
+            ...cursive,
+            ...(cursive.entry === undefined
+              ? {}
+              : { entry: map(cursive.entry) }),
+            ...(cursive.exit === undefined ? {} : { exit: map(cursive.exit) }),
+          },
+        }),
+  };
+}
 
 const bodyCache = new WeakMap<HandwritingAsset, LetterBody | null>();
 
