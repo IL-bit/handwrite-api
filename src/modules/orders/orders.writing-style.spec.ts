@@ -32,14 +32,18 @@ function withCursive(asset: HandwritingAsset): HandwritingAsset {
 
 const user = { id: 'user-1', role: 'CLIENT', isBlocked: false } as never;
 
-function setup(options: { asset: HandwritingAsset | null; status?: string }) {
+function setup(options: {
+  asset: HandwritingAsset | null;
+  status?: string;
+  writingStyle?: string;
+}) {
   const order = {
     id: 'order-1',
     userId: 'user-1',
     status: options.status ?? 'CONFIGURING',
     version: 4,
     handwritingProfileId: 'profile-1',
-    writingStyle: 'PRINT',
+    writingStyle: options.writingStyle ?? 'PRINT',
   };
   const updateMany = jest.fn(async () => ({ count: 1 }));
   const events: unknown[] = [];
@@ -136,7 +140,19 @@ describe('OrdersService writing style («пропись»)', () => {
     expect(updateMany).not.toHaveBeenCalled();
   });
 
-  it('keeps print selectable at any time and is idempotent', async () => {
+  it('refuses print for a handwriting with joined letters', async () => {
+    const { service, updateMany } = setup({
+      asset: withCursive(createPrototypeHandwritingAsset()),
+      writingStyle: 'CURSIVE',
+    });
+
+    await expect(
+      service.selectWritingStyle(user, 'order-1', 'PRINT', 'key-1'),
+    ).rejects.toThrow(new ConflictException('PRINT_NOT_AVAILABLE'));
+    expect(updateMany).not.toHaveBeenCalled();
+  });
+
+  it('keeps print for a print handwriting and is idempotent', async () => {
     const { service, updateMany } = setup({ asset: null });
 
     await service.selectWritingStyle(user, 'order-1', 'PRINT', 'key-1');

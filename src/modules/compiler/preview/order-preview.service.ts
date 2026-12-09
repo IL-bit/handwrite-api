@@ -263,7 +263,8 @@ export class OrderPreviewService {
                 : { grid: { ...pageGeometry.grid } }),
             },
           }),
-      ...(order.writingStyle === 'CURSIVE' && assetSupportsCursive(font.asset)
+      // the style follows the handwriting, as in the compilation
+      ...(assetSupportsCursive(font.asset)
         ? { writingStyle: 'CURSIVE' as const }
         : {}),
       createdAt: new Date(0).toISOString(),
