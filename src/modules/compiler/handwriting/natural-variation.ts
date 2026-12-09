@@ -9,17 +9,21 @@ import { type LetterContext, NEUTRAL_CONTEXT } from './letter-variety.js';
  * little higher or lower, and the line itself drifts. These are the limits
  * of that drift, as a share of the em (the letter height box).
  */
-export const LETTER_SCALE_SPREAD = 0.055;
+export const LETTER_SCALE_SPREAD = 0.03;
 /** Extra lean of one letter (shear, x per unit of height). */
 export const LETTER_SHEAR_SPREAD = 0.07;
 /** Up/down shift of one letter (em). */
-export const LETTER_RISE_SPREAD = 0.025;
+export const LETTER_RISE_SPREAD = 0.012;
 /** Smooth wobble of the letter's own shape (em). */
 export const SHAPE_WOBBLE_EM = 0.008;
 /**
- * Slow bend of the whole letter (em): a stroke comes out a little steeper,
- * a crossbar a little lower, a bowl rounder. Its wave is about a letter
- * long, so it changes the shape, not the outline.
+ * Slow sideways bend of the whole letter (em): a stroke comes out a little
+ * steeper, a bowl rounder. Its wave is about a letter long, so it changes
+ * the shape, not the outline. It only moves points sideways: an up-down
+ * bend tips one half of a letter above the other, so its feet leave the
+ * line and its tops the x-height, while a hand keeps both. Letter scale and
+ * rise are kept small for the same reason: the client's own words scatter
+ * no more than their template letters already do.
  */
 export const SHAPE_BEND_EM = 0.03;
 /**
@@ -238,10 +242,7 @@ export function letterVariation(
 ): (point: { x: number; y: number }) => { x: number; y: number } {
   const [scale = 0, shear = 0, rise = 0, fx = 0, fy = 0, px = 0, py = 0] =
     spread(key, 7);
-  const [bx = 0, by = 0, bpx = 0, bpy = 0, bdx = 0, bdy = 0] = spread(
-    `${key}:bend`,
-    6,
-  );
+  const [by = 0, bpy = 0, bdx = 0] = spread(`${key}:bend`, 3);
   const amount = context.amount;
   const k = 1 + LETTER_SCALE_SPREAD * amount * scale + context.scaleBias;
   const s = LETTER_SHEAR_SPREAD * amount * shear + context.shearBias;
@@ -249,7 +250,6 @@ export function letterVariation(
   const wobble = SHAPE_WOBBLE_EM * amount * unitsPerEm;
   const bend = SHAPE_BEND_EM * amount * unitsPerEm;
   // a wave about one letter long, along a direction of its own
-  const bendFrequencyX = (2 * Math.PI) / (unitsPerEm * (0.9 + 0.3 * bx));
   const bendFrequencyY = (2 * Math.PI) / (unitsPerEm * (0.9 + 0.3 * by));
   // a wave about a third of the letter long: bends strokes, keeps loops
   const frequencyX = (2 * Math.PI) / (unitsPerEm * (0.3 + 0.1 * fx));
@@ -263,11 +263,7 @@ export function letterVariation(
         s * (y - pivot.y) +
         wobble * Math.sin(point.y * frequencyY + px * Math.PI) +
         bend * bdx * Math.sin(point.y * bendFrequencyY + bpy * Math.PI),
-      y:
-        y +
-        dy +
-        wobble * Math.sin(point.x * frequencyX + py * Math.PI) +
-        bend * bdy * Math.sin(point.x * bendFrequencyX + bpx * Math.PI),
+      y: y + dy + wobble * Math.sin(point.x * frequencyX + py * Math.PI),
     };
   };
 }
