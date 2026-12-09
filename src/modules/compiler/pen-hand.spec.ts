@@ -509,6 +509,8 @@ describe('writing order of the plotter', () => {
     const back = leaveLoop(roundO, { xMm: 6, yMm: 0.5 });
     expect(back.length).toBeGreaterThan(1);
     expect(back.at(-1)!.yMm).toBeGreaterThan(back[0]!.yMm);
+    // «об»: so is a letter that starts over the loop
+    expect(leaveLoop(roundO, { xMm: 6, yMm: -3 }).length).toBeGreaterThan(1);
     const stem: Point[] = [
       { xMm: 0, yMm: 0 },
       { xMm: 0, yMm: 4 },

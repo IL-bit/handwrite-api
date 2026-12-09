@@ -437,19 +437,20 @@ export function writeStemLetter(
 export const LOOP_LEAVE_SHARE = 0.9;
 
 /**
- * Leaving a closed loop («о») for a letter that starts low («м», «л»):
- * the client takes the pen back down the right side of the loop and
- * joins along the line, instead of cutting a stem from the top of the
- * loop down to the next letter (which reads «ом» as «ам»).
+ * Leaving a closed loop («о»): the client takes the pen back down the
+ * right side of the loop and joins on from its lower right, along the
+ * line to a letter that starts low («ом»; a stem cut from the top of the
+ * loop reads «ом» as «ам»), up to one that starts high («ос», «об»).
  * Returns the way back over the loop, from its end down to its lower
- * right, or [] when the line is no loop, the next start is not low,
- * or the way back would not run down the right side.
+ * right, or [] when the line is no loop, the next letter does not start
+ * to its right, or the way back would not run down the right side.
  */
 export function leaveLoop(points: readonly Point[], next: Point): Point[] {
   const box = loopBox(points);
   if (box === null) return [];
   const height = box.maxY - box.minY;
-  // the client leaves a loop at its lower right whatever comes next
+  // the client leaves a loop at its lower right whatever comes next,
+  // and goes up from there to a letter that starts high («ос», «об»)
   if (next.xMm <= box.maxX - height / 2) return [];
   const low = box.minY + LOOP_LEAVE_SHARE * height;
   const middle = (box.minX + box.maxX) / 2;
