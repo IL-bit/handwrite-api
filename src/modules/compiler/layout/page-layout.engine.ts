@@ -44,6 +44,7 @@ import {
   notebookMetrics,
   wordLineMetrics,
 } from './notebook-grid.js';
+import { evenScripts } from '../handwriting/script-height.js';
 
 /** Exit of the last joined-writing letter, for the next letter to attach. */
 interface JoinPoint {
@@ -183,11 +184,13 @@ const MISSING_GLYPH_REPLACEMENT = '?';
 export class PageLayoutEngine {
   layout(
     document: NormalizedDocument,
-    asset: HandwritingAsset,
+    sourceAsset: HandwritingAsset,
     configuration: CompilerConfiguration,
     input: CompilationInput,
     allowA3: boolean,
   ): PageLayout {
+    // Latin capitals as tall as the Cyrillic ones
+    const asset = evenScripts(sourceAsset);
     if (document.sections.length !== 1) {
       throw new CompilationError('UNSUPPORTED_MULTIPLE_SECTIONS');
     }
