@@ -235,6 +235,30 @@ export function outsideJoinBand(
 }
 
 /**
+ * Where the pen comes down again after a letter that ends away from the
+ * line (the flag of «б», the top of «О», the tail of «У»): the client lifts
+ * the pen there, puts it back at the bottom of the letter and writes the
+ * join on from it («бумага», «объём»). The lower right of the line near
+ * the line itself, so the join does not cross the letter («Оля» is not
+ * «Qля»); undefined when the line never comes down to the line.
+ */
+export function restartPoint(
+  points: readonly Point[],
+  baselineYMm: number,
+  xHeightMm: number,
+): Point | undefined {
+  let best: Point | undefined;
+  for (const point of points)
+    if (
+      !outsideJoinBand(point, baselineYMm, xHeightMm) &&
+      point.yMm >= baselineYMm - LOW_END_X_HEIGHTS * xHeightMm &&
+      (best === undefined || point.xMm + point.yMm > best.xMm + best.yMm)
+    )
+      best = point;
+  return best;
+}
+
+/**
  * A joined letter whose line starts below the line (the stem of «ф»,
  * written from its foot up) is entered from its other end, in the body of
  * the letter, as the client does in a word: the join does not dive under
@@ -1197,15 +1221,24 @@ export class HandwritingEngine {
             printed === undefined
               ? xHeightEm * placement.heightMm
               : lineYMm - toSheet({ x: 0, y: printed.top }).yMm;
-          // from the flag of «б» or the foot of «ф» the pen is lifted
+          // from the flag of «б» or the foot of «ф» the pen is lifted; after
+          // a letter ending away from the line it comes down again at the
+          // bottom of that letter and the join goes on from there
           if (
             previousPenEnd !== null &&
             (outsideJoinBand(previousPenEnd, lineYMm, xHeightMm) ||
               (previousPenLine !== null &&
                 endsGoingBack(previousPenLine, lineYMm, xHeightMm)))
           ) {
-            previousPenEnd = null;
+            const restart =
+              placement.joinPrevious === true &&
+              previousPenLine !== null &&
+              outsideJoinBand(previousPenEnd, lineYMm, xHeightMm)
+                ? restartPoint(previousPenLine, lineYMm, xHeightMm)
+                : undefined;
+            previousPenEnd = restart ?? null;
             previousPenLine = null;
+            previousPenDirection = undefined;
           }
           // a line entered from its other end has no lead-in to trim
           let reversed = false;
