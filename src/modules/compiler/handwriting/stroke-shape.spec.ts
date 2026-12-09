@@ -2,7 +2,12 @@ import type {
   HandwritingAsset,
   HandwritingGlyphVariant,
 } from '../compilation.types.js';
-import { smoothTrace } from './natural-variation.js';
+import {
+  LETTER_RISE_SPREAD,
+  SHAPE_WOBBLE_EM,
+  letterVariation,
+  smoothTrace,
+} from './natural-variation.js';
 import {
   COMMA_DROP_SHARE,
   printBody,
@@ -101,5 +106,21 @@ describe('punctuation on the line', () => {
     const band = printBody(asset);
     expect(punctuationShift('a', body(400, 500), band)).toBe(0);
     expect(punctuationShift('.', body(685, 697), band)).toBe(0);
+  });
+});
+
+describe('letter variation', () => {
+  it('keeps the feet of a varied letter on its line', () => {
+    const unitsPerEm = 1000;
+    const pivot = { x: 0, y: 0 };
+    // only the letter's own rise and the short wobble move its foot line
+    const limit = (LETTER_RISE_SPREAD + 2 * SHAPE_WOBBLE_EM) * unitsPerEm;
+    for (const key of ['а', 'о', 'м', 'д', 'ш', 'ю', 'х', 'я']) {
+      const vary = letterVariation(`seed:${key}`, unitsPerEm, pivot);
+      const feet = [0, 100, 200, 300, 400, 500, 600].map(
+        (x) => vary({ x, y: 0 }).y,
+      );
+      expect(Math.max(...feet.map(Math.abs))).toBeLessThanOrEqual(limit);
+    }
   });
 });
