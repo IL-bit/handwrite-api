@@ -29,6 +29,7 @@ import {
   lineDriftMm,
   lineShiftMm,
   penLifted,
+  shiftStrokes,
   smoothTrace,
   spread,
 } from './natural-variation.js';
@@ -1021,7 +1022,15 @@ export class HandwritingEngine {
             : letterStrokes;
         const sourceStrokes = varies
           ? varyLoops(
-              wholeStrokes,
+              // a joined letter's strokes meet its joins: they stay
+              joined
+                ? wholeStrokes
+                : shiftStrokes(
+                    wholeStrokes,
+                    `${seed}:letter:${placement.id}`,
+                    asset.unitsPerEm,
+                    context.amount,
+                  ),
               `${seed}:letter:${placement.id}`,
               context.amount,
             )
@@ -1043,6 +1052,7 @@ export class HandwritingEngine {
             asset.unitsPerEm,
             { x: (minX + maxX) / 2, y: Math.min(maxY, asset.unitsPerEm) },
             context,
+            joined ? letterBody(asset) : printBody(asset),
           );
           const varied = (point: { x: number; y: number }): Point => {
             const sheet = plainSheet(vary(point));

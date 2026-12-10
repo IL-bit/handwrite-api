@@ -25,6 +25,49 @@ export const LETTER_RISE_SPREAD = 0.008;
  */
 export const SHAPE_BEND_EM = 0.02;
 /**
+ * A hand never writes one letter twice in the same proportions: one comes
+ * out wider, one narrower at the top than at the foot, one with its bowl
+ * or crossbar set higher. These change the shape of a letter smoothly over
+ * its whole height, never in a short wave, and keep its foot on the line
+ * and its top at the x-height: so repeated letters differ, also the print
+ * (Latin) letters that have one sample in the font, without a shaking line.
+ *
+ * Width of the letter against its height (share).
+ */
+export const LETTER_WIDTH_SPREAD = 0.12;
+/** Top against foot width (share of the width over the letter height). */
+export const LETTER_TAPER_SPREAD = 0.18;
+/** Middle of the letter moved up or down, foot and top kept (share of the height). */
+export const LETTER_WAIST_SPREAD = 0.1;
+/**
+ * A letter of several strokes (the bar of «t», the dot of «i», the second
+ * stroke of «к») never puts them in the same place twice: each further
+ * stroke moves by up to this much (em) on its own.
+ */
+export const STROKE_SHIFT_EM = 0.03;
+
+/**
+ * The strokes after the first moved a little each, apart from the letter:
+ * a pen lifted and put down again never lands on the same spot.
+ */
+export function shiftStrokes<
+  T extends { points: readonly { x: number; y: number }[] },
+>(strokes: readonly T[], key: string, unitsPerEm: number, amount: number): T[] {
+  if (strokes.length < 2) return [...strokes];
+  return strokes.map((stroke, index) => {
+    if (index === 0) return stroke;
+    const [dx = 0, dy = 0] = spread(`${key}:stroke:${index}`, 2);
+    const reach = STROKE_SHIFT_EM * amount * unitsPerEm;
+    return {
+      ...stroke,
+      points: stroke.points.map((point) => ({
+        x: point.x + reach * dx,
+        y: point.y + reach * dy,
+      })),
+    };
+  });
+}
+/**
  * The baseline floats up and down along the line: smooth noise of two
  * scales (mm, largest shift either way). A long swell ...
  */
@@ -228,19 +271,32 @@ export function lineShiftMm(
 }
 
 /**
- * Per-letter transform in font units: the letter is scaled, leant and
- * shifted around its own baseline point (`pivot`), and bent slowly so two
- * copies of one letter never coincide. There is no short wave along the
+ * Per-letter transform in font units: the letter takes proportions of its
+ * own (width, taper, waist), is scaled, leant and shifted around its own
+ * baseline point (`pivot`), and bent slowly so two copies of one letter
+ * never coincide. There is no short wave along the
  * strokes: it makes every line waver back and forth like a shaking hand.
  */
 export function letterVariation(
   key: string,
   unitsPerEm: number,
+  /** Foot of the letter (its centre on its line). */
   pivot: { x: number; y: number },
   context: LetterContext = NEUTRAL_CONTEXT,
+  /** The band of lowercase letters (font units): its top and its line. */
+  band?: { top: number; baseline: number },
 ): (point: { x: number; y: number }) => { x: number; y: number } {
   const [scale = 0, shear = 0, rise = 0] = spread(key, 7);
   const [by = 0, bpy = 0, bdx = 0] = spread(`${key}:bend`, 3);
+  const [width = 0, taper = 0, waist = 0] = spread(`${key}:shape`, 3);
+  const baseline = band?.baseline ?? pivot.y;
+  const height = Math.max(
+    1,
+    baseline - (band?.top ?? baseline - unitsPerEm / 2),
+  );
+  const kx = 1 + LETTER_WIDTH_SPREAD * context.amount * width;
+  const taperShare = LETTER_TAPER_SPREAD * context.amount * taper;
+  const waistUnits = LETTER_WAIST_SPREAD * context.amount * waist * height;
   const amount = context.amount;
   const k = 1 + LETTER_SCALE_SPREAD * amount * scale + context.scaleBias;
   const s = LETTER_SHEAR_SPREAD * amount * shear + context.shearBias;
@@ -249,8 +305,16 @@ export function letterVariation(
   // a wave about one letter long, along a direction of its own
   const bendFrequencyY = (2 * Math.PI) / (unitsPerEm * (0.9 + 0.3 * by));
   return (point) => {
-    const x = pivot.x + (point.x - pivot.x) * k;
-    const y = pivot.y + (point.y - pivot.y) * k;
+    // 0 on the line, 1 at the top of the lowercase band: tails below and
+    // ascenders above keep their places
+    const up = (baseline - point.y) / height;
+    const along = Math.min(1, Math.max(0, up));
+    const shaped = {
+      x: pivot.x + (point.x - pivot.x) * kx * (1 + taperShare * (up - 0.5)),
+      y: point.y - waistUnits * 4 * along * (1 - along),
+    };
+    const x = pivot.x + (shaped.x - pivot.x) * k;
+    const y = pivot.y + (shaped.y - pivot.y) * k;
     return {
       x:
         x -
