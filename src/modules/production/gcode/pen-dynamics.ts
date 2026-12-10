@@ -18,6 +18,11 @@ import type { PenDynamics } from '../production.types.js';
  *   strokes going down the sheet, `lightPositionMm` going up, the mean of
  *   the two sideways, changing smoothly from point to point.
  *
+ * A dot (a stroke shorter than `DOT_MAX_MM`: a full stop, the dot of «i»)
+ * is pressed at full depth from its first point to its last. Landing and
+ * lifting on the move would keep the pen at the touch height over its
+ * whole length: the ball hardly turns and leaves no ink.
+ *
  * Points are only ever added on the stroke's own segments (where a ramp
  * ends), so the line on the paper is exactly the stroke.
  */
@@ -32,6 +37,8 @@ export interface PenPoint extends Point {
 const DIRECTION_SHARE = 0.3;
 /** Weight of the previous depth when the pressure changes (0..1). */
 const PRESSURE_INERTIA = 0.5;
+/** A stroke shorter than this (mm) is a dot. */
+export const DOT_MAX_MM = 1;
 /** A ramp takes at most this share of the stroke at each end. */
 const RAMP_SHARE = 1 / 3;
 const EPSILON_MM = 1e-6;
@@ -53,6 +60,13 @@ export function penStroke(
     );
   }
   const total = lengths.at(-1)!;
+  if (total < DOT_MAX_MM)
+    return points.map((point) => ({
+      xMm: point.xMm,
+      yMm: point.yMm,
+      zMm: downPositionMm,
+      inserted: false,
+    }));
   const ramp = Math.min(dynamics.rampMm, total * RAMP_SHARE);
 
   // 1. the stroke with points added where the ramps end
