@@ -513,13 +513,14 @@ describe('cursive («пропись») compilation', () => {
         );
     const shapeA = shape(first.glyphs[1]!);
     const shapeB = shape(first.glyphs[3]!);
-    expect(shapeA).toHaveLength(shapeB.length);
+    // some point of one is away from every point of the other
     expect(
       Math.max(
-        ...shapeA.map((point, index) =>
-          Math.hypot(
-            point[0]! - shapeB[index]![0]!,
-            point[1]! - shapeB[index]![1]!,
+        ...shapeA.map((point) =>
+          Math.min(
+            ...shapeB.map((other) =>
+              Math.hypot(point[0]! - other[0]!, point[1]! - other[1]!),
+            ),
           ),
         ),
       ),

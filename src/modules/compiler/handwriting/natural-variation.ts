@@ -14,8 +14,6 @@ export const LETTER_SCALE_SPREAD = 0.02;
 export const LETTER_SHEAR_SPREAD = 0.045;
 /** Up/down shift of one letter (em). */
 export const LETTER_RISE_SPREAD = 0.008;
-/** Smooth wobble of the letter's own shape (em). */
-export const SHAPE_WOBBLE_EM = 0.008;
 /**
  * Slow sideways bend of the whole letter (em): a stroke comes out a little
  * steeper, a bowl rounder. Its wave is about a letter long, so it changes
@@ -231,8 +229,9 @@ export function lineShiftMm(
 
 /**
  * Per-letter transform in font units: the letter is scaled, leant and
- * shifted around its own baseline point (`pivot`), and its outline wobbles
- * smoothly so two copies of one letter never coincide.
+ * shifted around its own baseline point (`pivot`), and bent slowly so two
+ * copies of one letter never coincide. There is no short wave along the
+ * strokes: it makes every line waver back and forth like a shaking hand.
  */
 export function letterVariation(
   key: string,
@@ -240,20 +239,15 @@ export function letterVariation(
   pivot: { x: number; y: number },
   context: LetterContext = NEUTRAL_CONTEXT,
 ): (point: { x: number; y: number }) => { x: number; y: number } {
-  const [scale = 0, shear = 0, rise = 0, fx = 0, fy = 0, px = 0, py = 0] =
-    spread(key, 7);
+  const [scale = 0, shear = 0, rise = 0] = spread(key, 7);
   const [by = 0, bpy = 0, bdx = 0] = spread(`${key}:bend`, 3);
   const amount = context.amount;
   const k = 1 + LETTER_SCALE_SPREAD * amount * scale + context.scaleBias;
   const s = LETTER_SHEAR_SPREAD * amount * shear + context.shearBias;
   const dy = LETTER_RISE_SPREAD * amount * rise * unitsPerEm;
-  const wobble = SHAPE_WOBBLE_EM * amount * unitsPerEm;
   const bend = SHAPE_BEND_EM * amount * unitsPerEm;
   // a wave about one letter long, along a direction of its own
   const bendFrequencyY = (2 * Math.PI) / (unitsPerEm * (0.9 + 0.3 * by));
-  // a wave about a third of the letter long: bends strokes, keeps loops
-  const frequencyX = (2 * Math.PI) / (unitsPerEm * (0.3 + 0.1 * fx));
-  const frequencyY = (2 * Math.PI) / (unitsPerEm * (0.3 + 0.1 * fy));
   return (point) => {
     const x = pivot.x + (point.x - pivot.x) * k;
     const y = pivot.y + (point.y - pivot.y) * k;
@@ -261,9 +255,8 @@ export function letterVariation(
       x:
         x -
         s * (y - pivot.y) +
-        wobble * Math.sin(point.y * frequencyY + px * Math.PI) +
         bend * bdx * Math.sin(point.y * bendFrequencyY + bpy * Math.PI),
-      y: y + dy + wobble * Math.sin(point.x * frequencyX + py * Math.PI),
+      y: y + dy,
     };
   };
 }

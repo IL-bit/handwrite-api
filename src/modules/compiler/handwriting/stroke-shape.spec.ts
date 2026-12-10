@@ -4,7 +4,6 @@ import type {
 } from '../compilation.types.js';
 import {
   LETTER_RISE_SPREAD,
-  SHAPE_WOBBLE_EM,
   letterVariation,
   smoothTrace,
 } from './natural-variation.js';
@@ -122,8 +121,8 @@ describe('letter variation', () => {
   it('keeps the feet of a varied letter on its line', () => {
     const unitsPerEm = 1000;
     const pivot = { x: 0, y: 0 };
-    // only the letter's own rise and the short wobble move its foot line
-    const limit = (LETTER_RISE_SPREAD + 2 * SHAPE_WOBBLE_EM) * unitsPerEm;
+    // only the letter's own rise moves its foot line
+    const limit = LETTER_RISE_SPREAD * unitsPerEm + 1e-9;
     for (const key of ['а', 'о', 'м', 'д', 'ш', 'ю', 'х', 'я']) {
       const vary = letterVariation(`seed:${key}`, unitsPerEm, pivot);
       const feet = [0, 100, 200, 300, 400, 500, 600].map(
