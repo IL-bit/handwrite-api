@@ -166,6 +166,20 @@ describe('A5 media page (sheets and notebooks)', () => {
     );
   });
 
+  it('gives a paragraph with no Word spacing none when the document sets spacing', () => {
+    const spaced = '<w:pPr><w:spacing w:before="120"/></w:pPr>';
+    const line = (text: string, pPr = '') =>
+      `<w:p>${pPr}<w:r><w:t>${text}</w:t></w:r></w:p>`;
+    const glyphs = layout(document(line('А', spaced) + line('Б') + line('В')), {
+      pageGeometry: { ...A5 },
+    }).pages[0]!.glyphs;
+
+    expect(glyphs[2]!.baselineYMm - glyphs[1]!.baselineYMm).toBeCloseTo(
+      A5.grid!.lineHeightMm,
+      6,
+    );
+  });
+
   it('the same text needs more A5 pages than A4 pages', () => {
     const text = Array.from({ length: 900 }, () => 'слово').join(' ');
     const a4 = layout(document(paragraph(text)));
