@@ -136,9 +136,13 @@ export function varyLoops(
   });
 }
 
-/** Points a stroke is resampled to for a blend. */
-const BLEND_MIN_POINTS = 16;
-const BLEND_MAX_POINTS = 160;
+/**
+ * Points a stroke is resampled to for a blend. Few points cut the corners
+ * of the line between them: the blend comes out wavering, like a shaking
+ * hand, so a stroke gets at least as many as a traced line has.
+ */
+const BLEND_MIN_POINTS = 120;
+const BLEND_MAX_POINTS = 240;
 /** Two samples further apart than this (em, mean) are not blended. */
 export const BLEND_MAX_DISTANCE_EM = 0.25;
 /** Blend weights of the second sample. */
