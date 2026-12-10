@@ -272,6 +272,22 @@ export class PageLayoutEngine {
         ...withGlyphFallbacks(run.text, (character) => glyphs.has(character)),
       ]),
     );
+    // A document that sets Word spacing anywhere is laid out by Word's
+    // rules, where a paragraph that declares none has none (docDefaults
+    // empty, Normal style bare): only a document with no spacing at all
+    // gets the configured gaps.
+    const declaresSpacing = section.blocks.some((block) =>
+      block.kind === 'table'
+        ? block.rows.some((row) =>
+            row.cells.some((cell) =>
+              cell.paragraphs.some(
+                (paragraph) => paragraph.spacing !== undefined,
+              ),
+            ),
+          )
+        : (block.kind === 'paragraph' || block.kind === 'heading') &&
+          block.spacing !== undefined,
+    );
     // A5 / notebooks: one fixed size on a 5 mm grid, Word sizes are ignored.
     const grid = geometry?.grid;
     const gridMetrics: TextMetrics | null =
@@ -669,7 +685,11 @@ export class PageLayoutEngine {
       afterMm: number;
       line: (runMetrics: TextMetrics) => number;
     } => {
-      const spacing = block.spacing;
+      const spacing =
+        block.spacing ??
+        (declaresSpacing && block.kind !== 'heading'
+          ? { beforeMm: 0, afterMm: 0, styleId: '' }
+          : undefined);
       // On a notebook grid the lines keep the grid and Word's sizes are
       // ignored, but a paragraph Word sets with no space before or after
       // (lines of code, a list typed line by line) follows the previous
