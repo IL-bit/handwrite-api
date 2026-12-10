@@ -5,7 +5,9 @@ import type {
 import {
   LETTER_RISE_SPREAD,
   letterVariation,
+  shiftStrokes,
   smoothTrace,
+  STROKE_SHIFT_EM,
 } from './natural-variation.js';
 import {
   COMMA_DROP_SHARE,
@@ -130,5 +132,66 @@ describe('letter variation', () => {
       );
       expect(Math.max(...feet.map(Math.abs))).toBeLessThanOrEqual(limit);
     }
+  });
+
+  it('gives each copy of a letter proportions of its own', () => {
+    const unitsPerEm = 1000;
+    const band = { top: 550, baseline: 700 };
+    const widths = Array.from({ length: 12 }, (_, index) => {
+      const vary = letterVariation(
+        `seed:copy:${index}`,
+        unitsPerEm,
+        { x: 0, y: 700 },
+        undefined,
+        band,
+      );
+      return vary({ x: 100, y: 625 }).x - vary({ x: -100, y: 625 }).x;
+    });
+    expect(Math.max(...widths) - Math.min(...widths)).toBeGreaterThan(20);
+  });
+
+  it('keeps the line and the top of the lowercase band in place', () => {
+    const band = { top: 550, baseline: 700 };
+    for (const key of ['a', 'e', 's', 't']) {
+      const vary = letterVariation(
+        `seed:${key}`,
+        1000,
+        { x: 0, y: 700 },
+        undefined,
+        band,
+      );
+      expect(Math.abs(vary({ x: 0, y: 700 }).y - 700)).toBeLessThanOrEqual(
+        LETTER_RISE_SPREAD * 1000 + 1e-9,
+      );
+    }
+  });
+
+  it('moves the further strokes of a letter, not the first', () => {
+    const strokes = [
+      {
+        closed: false,
+        points: [
+          { x: 0, y: 0 },
+          { x: 0, y: 100 },
+        ],
+      },
+      {
+        closed: false,
+        points: [
+          { x: -50, y: 30 },
+          { x: 50, y: 30 },
+        ],
+      },
+    ];
+    const moved = shiftStrokes(strokes, 'seed:t', 1000, 1);
+    expect(moved[0]).toBe(strokes[0]);
+    const shift = Math.hypot(
+      moved[1]!.points[0]!.x - -50,
+      moved[1]!.points[0]!.y - 30,
+    );
+    expect(shift).toBeGreaterThan(0);
+    expect(shift).toBeLessThanOrEqual(
+      STROKE_SHIFT_EM * 1000 * Math.SQRT2 + 1e-9,
+    );
   });
 });
