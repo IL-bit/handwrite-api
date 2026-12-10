@@ -147,6 +147,25 @@ describe('A5 media page (sheets and notebooks)', () => {
     expect(result.pages[0]?.sizeMm).toEqual({ width: 135, height: 190 });
   });
 
+  it('puts no gap between paragraphs Word sets with no space', () => {
+    const tight =
+      '<w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>';
+    const line = (text: string, pPr: string) =>
+      `<w:p>${pPr}<w:r><w:t>${text}</w:t></w:r></w:p>`;
+    const baselines = (pPr: string) => {
+      const glyphs = layout(document(line('А', pPr) + line('Б', pPr)), {
+        pageGeometry: { ...A5 },
+      }).pages[0]!.glyphs;
+      return glyphs[1]!.baselineYMm - glyphs[0]!.baselineYMm;
+    };
+
+    expect(baselines(tight)).toBeCloseTo(A5.grid!.lineHeightMm, 6);
+    expect(baselines('')).toBeCloseTo(
+      A5.grid!.lineHeightMm + A5.grid!.paragraphSpacingMm,
+      6,
+    );
+  });
+
   it('the same text needs more A5 pages than A4 pages', () => {
     const text = Array.from({ length: 900 }, () => 'слово').join(' ');
     const a4 = layout(document(paragraph(text)));
