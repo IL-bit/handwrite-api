@@ -7,7 +7,11 @@ import { DocumentNormalizer } from './document/document-normalizer.js';
 import { vectorizePicture } from './document/image-vectorizer.js';
 import { HandwritingEngine } from './handwriting/handwriting-engine.js';
 import { createPrototypeHandwritingAsset } from './handwriting/prototype-handwriting.asset.js';
-import { PageLayoutEngine } from './layout/page-layout.engine.js';
+import {
+  PageLayoutEngine,
+  PICTURE_MIN_FIT_SCALE,
+} from './layout/page-layout.engine.js';
+import { MEDIA_PAGE_GEOMETRY } from '../document-processing/paper-size.js';
 
 /** 200 × 100 px white PNG with a black horizontal bar 10 px thick. */
 function barPng(): Buffer {
@@ -198,5 +202,45 @@ describe('pictures in a DOCX', () => {
       'picture',
       'paragraph',
     ]);
+  });
+});
+
+describe('a picture at the foot of an A5 page', () => {
+  /** Ten lines of text (150 mm of the 190 mm page), then a picture `heightMm` tall. */
+  const pageWith = (heightMm: number) => {
+    const normalized = new DocumentNormalizer().normalize(
+      pictureDocx(),
+      'a'.repeat(64),
+    );
+    const [text, picture] = normalized.sections[0]!.blocks;
+    if (picture?.kind !== 'picture') throw new Error('picture expected');
+    normalized.sections[0]!.blocks = [
+      ...Array.from({ length: 10 }, () => text!),
+      { ...picture, widthMm: heightMm * 2, heightMm },
+    ];
+    return new PageLayoutEngine().layout(
+      normalized,
+      createPrototypeHandwritingAsset(),
+      DEFAULT_COMPILER_CONFIGURATION,
+      { ...input, pageGeometry: { ...MEDIA_PAGE_GEOMETRY.A5! } },
+      false,
+    ).pages;
+  };
+  const bottom = (lines: { yMm: number }[][]) =>
+    Math.max(...lines.flat().map((point) => point.yMm));
+
+  it('shrinks a picture a little too tall to fit the rest of the page', () => {
+    const pages = pageWith(50);
+    expect(pages).toHaveLength(1);
+    const picture = pages[0]!.pictures![0]!;
+    expect(bottom(picture.lines)).toBeLessThanOrEqual(190 + 1e-6);
+  });
+
+  it('moves a picture far too tall for the rest of the page to the next', () => {
+    const room = 190 - 150;
+    const pages = pageWith((room / PICTURE_MIN_FIT_SCALE) * 1.5);
+    expect(pages).toHaveLength(2);
+    expect(pages[0]!.pictures ?? []).toHaveLength(0);
+    expect(pages[1]!.pictures).toHaveLength(1);
   });
 });

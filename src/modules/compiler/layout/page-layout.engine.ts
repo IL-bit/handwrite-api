@@ -46,6 +46,12 @@ import {
 } from './notebook-grid.js';
 import { evenScripts } from '../handwriting/script-height.js';
 
+/**
+ * Smallest share of its size a picture is shrunk to so that it still fits
+ * on the rest of a page; a picture that would need more goes to the next.
+ */
+export const PICTURE_MIN_FIT_SCALE = 0.7;
+
 /** Exit of the last joined-writing letter, for the next letter to attach. */
 interface JoinPoint {
   character: string;
@@ -664,6 +670,24 @@ export class PageLayoutEngine {
       line: (runMetrics: TextMetrics) => number;
     } => {
       const spacing = block.spacing;
+      // On a notebook grid the lines keep the grid and Word's sizes are
+      // ignored, but a paragraph Word sets with no space before or after
+      // (lines of code, a list typed line by line) follows the previous
+      // one directly: half a cell after each of them stretched a page of
+      // code to half again its length.
+      if (
+        grid !== undefined &&
+        block.kind !== 'heading' &&
+        spacing !== undefined &&
+        (spacing.beforeLines ?? spacing.beforeMm) === 0 &&
+        (spacing.afterLines ?? spacing.afterMm) === 0
+      ) {
+        return {
+          beforeMm: 0,
+          afterMm: 0,
+          line: (runMetrics) => runMetrics.lineHeightMm,
+        };
+      }
       if (
         spacing === undefined ||
         grid !== undefined ||
@@ -1164,14 +1188,23 @@ export class PageLayoutEngine {
         }
         const left = indentX(block.indentMm?.leftMm ?? 0);
         // Word size, shrunk to the text column and the page if larger
-        const scale = Math.min(
+        let scale = Math.min(
           1,
           (bounds.maxX - left) / block.widthMm,
           (bounds.maxY - bounds.minY) / block.heightMm,
         );
-        const heightMm = block.heightMm * scale;
-        if (lineTopY + heightMm > bounds.maxY + 1e-9 && !pageIsEmpty()) {
-          newPage();
+        let heightMm = block.heightMm * scale;
+        const roomMm = bounds.maxY - lineTopY;
+        if (heightMm > roomMm + 1e-9 && !pageIsEmpty()) {
+          // a picture a little too tall for the rest of the page is made
+          // smaller there, not moved on: a moved flowchart left half of
+          // every page of a report empty
+          if (roomMm >= heightMm * PICTURE_MIN_FIT_SCALE) {
+            scale *= roomMm / heightMm;
+            heightMm = roomMm;
+          } else {
+            newPage();
+          }
         }
         const top = lineTopY;
         pictureIndex += 1;
