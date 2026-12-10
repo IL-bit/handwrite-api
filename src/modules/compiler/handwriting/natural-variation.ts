@@ -37,6 +37,11 @@ export const SHAPE_BEND_EM = 0.02;
 export const LETTER_WIDTH_SPREAD = 0.12;
 /** Top against foot width (share of the width over the letter height). */
 export const LETTER_TAPER_SPREAD = 0.18;
+/**
+ * A letter with one sample in the font (most capitals) has no second
+ * shape to blend with: its proportions change this many times more.
+ */
+export const SINGLE_SAMPLE_SHAPE_BOOST = 2;
 /** Middle of the letter moved up or down, foot and top kept (share of the height). */
 export const LETTER_WAIST_SPREAD = 0.1;
 /**
@@ -285,6 +290,8 @@ export function letterVariation(
   context: LetterContext = NEUTRAL_CONTEXT,
   /** The band of lowercase letters (font units): its top and its line. */
   band?: { top: number; baseline: number },
+  /** How much more the proportions change (a letter with one sample). */
+  shapeBoost = 1,
 ): (point: { x: number; y: number }) => { x: number; y: number } {
   const [scale = 0, shear = 0, rise = 0] = spread(key, 7);
   const [by = 0, bpy = 0, bdx = 0] = spread(`${key}:bend`, 3);
@@ -294,9 +301,10 @@ export function letterVariation(
     1,
     baseline - (band?.top ?? baseline - unitsPerEm / 2),
   );
-  const kx = 1 + LETTER_WIDTH_SPREAD * context.amount * width;
-  const taperShare = LETTER_TAPER_SPREAD * context.amount * taper;
-  const waistUnits = LETTER_WAIST_SPREAD * context.amount * waist * height;
+  const kx = 1 + LETTER_WIDTH_SPREAD * shapeBoost * context.amount * width;
+  const taperShare = LETTER_TAPER_SPREAD * shapeBoost * context.amount * taper;
+  const waistUnits =
+    LETTER_WAIST_SPREAD * shapeBoost * context.amount * waist * height;
   const amount = context.amount;
   const k = 1 + LETTER_SCALE_SPREAD * amount * scale + context.scaleBias;
   const s = LETTER_SHEAR_SPREAD * amount * shear + context.shearBias;
