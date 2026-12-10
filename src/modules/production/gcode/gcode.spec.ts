@@ -123,17 +123,43 @@ describe('production G-code', () => {
       }
     });
 
-    it('keeps a short stroke on the paper in its middle', () => {
+    it('presses a dot at full depth from end to end', () => {
       const path = penStroke(
         [
           { xMm: 0, yMm: 0 },
-          { xMm: 0.3, yMm: 0 },
+          { xMm: 0.15, yMm: 0 },
         ],
         dynamic.penControl.dynamics!,
         1,
         1,
       );
-      expect(Math.min(...path.map((point) => point.zMm))).toBeLessThan(2.1);
+      expect(path.map((point) => point.zMm)).toEqual([1, 1]);
+    });
+
+    it('writes a dot and passes the validator', () => {
+      const dot = [
+        { xMm: 10, yMm: 20 },
+        { xMm: 10.15, yMm: 20 },
+      ];
+      const body = generator.generate(
+        [
+          { kind: 'MOVE_RAPID', pageNumber: 1, toolId: 'blue', point: dot[0]! },
+          { kind: 'PEN_DOWN', pageNumber: 1, toolId: 'blue' },
+          {
+            kind: 'MOVE_DRAW',
+            pageNumber: 1,
+            toolId: 'blue',
+            sourceId: 'dot',
+            point: dot[1]!,
+          },
+          { kind: 'PEN_UP', pageNumber: 1, toolId: 'blue' },
+        ],
+        dynamic,
+      );
+      expect(body.toString('ascii')).toContain('G1 X10.15 Y20 Z1');
+      expect(() =>
+        validator.validate(body, dynamic, placement, [dot], 100, 10_000),
+      ).not.toThrow();
     });
 
     it('writes Z with the moves and passes the validator', () => {
