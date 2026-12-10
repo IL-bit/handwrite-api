@@ -1246,6 +1246,215 @@ def _lean_cursive(cursive: list[dict[str, Any]], words: list[Any], np: Any) -> N
                 form["cursive"][anchor] = leant(form["cursive"][anchor])
 
 
+
+# HW-SFF-7.1 words page: the letters as the client writes them inside a
+# word. A letter written alone in its cell is often not the letter of the
+# client's running hand («л» stands as a narrow spike in its cell, inside a
+# word it is a wide «ʌ» with a slanted leg), and the compiler would only
+# repeat the cell. Each written word is matched with the same word built
+# from the cell letters (dynamic time warping along the pen path), cut into
+# its letters at the middle of the joins, and every letter that comes out
+# about the size of its cell letter becomes one more sample of the letter.
+WORD_LETTER_STEP_CORE = 0.05
+WORD_LETTER_MIN_SIZE = 0.6
+WORD_LETTER_MAX_SIZE = 1.6
+WORD_LETTER_MAX_COST = 0.35
+WORD_LETTER_JOIN_UNITS = 40.0
+WORD_LETTER_X_WEIGHT = 0.35
+# a glyph holds at most 8 variants (MAX_VARIANTS_PER_GLYPH of the compiler)
+MAX_GLYPH_VARIANTS = 8
+# Letters of legs and strokes only. An oval (а, о, б, в, д, ю, я, ф…) is
+# closed where the next join leaves it: cut at the join, it comes out open.
+# «н» and «к» cross or break off their legs between the joins and lose
+# the crossing in the cut: they come out as «и».
+WORD_LETTER_SET = frozenset("гийлмптцчшщ")
+WORD_LETTER_DIRECTION_WEIGHT = 0.5
+
+
+def _word_letter_forms(
+    cursive: list[dict[str, Any]], rows: list[list[Any]], core_units: float, np: Any
+) -> list[dict[str, Any]]:
+    """Joined-letter samples cut from the written words: one list of pen
+    strokes (mm, writing order) per row of `WORD_LINES`."""
+    first: dict[str, dict[str, Any]] = {}
+    for form in cursive:
+        first.setdefault(form["unicodeSequence"], form)
+    feet = [_ink_percentile(form["strokes"], 100.0 - LEVEL_PERCENTILE) for form in first.values() if form["unicodeSequence"] in CURSIVE_X_HEIGHT_LETTERS and form["strokes"]]
+    if not feet or core_units <= 0:
+        return []
+    foot = sorted(feet)[len(feet) // 2]
+    forms: list[dict[str, Any]] = []
+    for strokes, text in zip(rows, WORD_LINES):
+        strokes = [stroke for stroke in strokes if len(stroke) > 1]
+        if not strokes:
+            continue
+        points = np.vstack([_resample(stroke, WORD_RESAMPLE_MM, np) for stroke in strokes])
+        core = _core_height(points, np)
+        body = _body_height(points, core, np) if core > 0 else 0.0
+        if body <= 0:
+            continue
+        scale = core_units / body
+        spans = sorted((float(stroke[:, 0].min()), float(stroke[:, 0].max()), index) for index, stroke in enumerate(strokes))
+        words = [[spans[0][0], spans[0][1], [spans[0][2]]]]
+        for left, right, index in spans[1:]:
+            if left - words[-1][1] > WORD_SPLIT_CORE * core:
+                words.append([left, right, [index]])
+            else:
+                words[-1][1] = max(words[-1][1], right)
+                words[-1][2].append(index)
+        texts = text.split()
+        if len(words) != len(texts):
+            continue
+        for (_, _, indices), word in zip(words, texts):
+            written = [strokes[index] * scale for index in sorted(indices)]
+            forms.extend(_cut_word(written, word, first, core_units, foot, np))
+    # room left in each glyph: its print variant and its cell forms come first
+    room: dict[str, int] = {}
+    for form in cursive:
+        character = form["unicodeSequence"]
+        room[character] = room.get(character, MAX_GLYPH_VARIANTS - 1) - 1
+    kept = []
+    for form in forms:
+        character = form["unicodeSequence"]
+        if room.get(character, 0) > 0:
+            room[character] -= 1
+            kept.append(form)
+    return kept
+
+
+def _directions(points: Any, np: Any) -> Any:
+    """Unit direction of the pen at each point, scaled to `WORD_LETTER_DIRECTION_WEIGHT`."""
+    step = np.gradient(points[:, :2], axis=0) if len(points) > 1 else np.zeros((len(points), 2))
+    length = np.maximum(np.hypot(step[:, 0], step[:, 1]), 1e-9)[:, None]
+    return step / length * WORD_LETTER_DIRECTION_WEIGHT
+
+
+def _cursive_core_units(cursive: list[dict[str, Any]], np: Any) -> float:
+    """Body height (font units) of the joined lowercase letters, as `_glyph_core_units` measures it."""
+    heights = []
+    seen: set[str] = set()
+    for form in cursive:
+        character = form["unicodeSequence"]
+        if character not in CURSIVE_X_HEIGHT_LETTERS or character in seen or not form["strokes"]:
+            continue
+        seen.add(character)
+        lines = [np.array([(point["x"], point["y"]) for point in stroke["points"]], dtype=float) for stroke in form["strokes"]]
+        points = np.vstack([_resample(line, WORD_RESAMPLE_MM * UNITS_PER_EM / 25.0, np) for line in lines if len(line)])
+        low, high = np.percentile(points[:, 1], [BODY_LOW_PERCENTILE, BODY_HIGH_PERCENTILE])
+        heights.append(float(high - low))
+    return float(np.median(heights)) if heights else 0.0
+
+
+def _cut_word(
+    written: list[Any], word: str, first: dict[str, dict[str, Any]], core_units: float, foot: float, np: Any
+) -> list[dict[str, Any]]:
+    """The letters of one written word (font units, writing order)."""
+    if not word.islower() or any(character not in first for character in word):
+        return []
+    length = lambda line: float(np.hypot(*np.diff(line, axis=0).T).sum()) if len(line) > 1 else 0.0
+    marks = [line for line in written if length(line) <= 0.6 * core_units]
+    path_lines = [line for line in written if length(line) > 0.6 * core_units]
+    if not path_lines:
+        return []
+    step = WORD_LETTER_STEP_CORE * core_units
+    path = np.vstack([_resample(line, step, np) for line in path_lines])
+    # the same word from the cell letters, each point labelled with its letter
+    reference: list[Any] = []
+    labels: list[float] = []
+    previous = None
+    for index, character in enumerate(word):
+        form = first[character]
+        lines = [np.array([(point["x"], point["y"]) for point in stroke["points"]], dtype=float) for stroke in form["strokes"]]
+        # the pen path of the letter: its long strokes in writing order, as in the written word
+        long_lines = [line for line in lines if length(line) > 0.6 * core_units] or [max(lines, key=length)]
+        main = np.vstack(long_lines)
+        entry = form["cursive"].get("entry")
+        start_x = entry["x"] if entry is not None else float(main[:, 0].min())
+        shift = previous[0] + WORD_LETTER_JOIN_UNITS - start_x if previous is not None else -float(main[:, 0].min())
+        letter = main + (shift, 0.0)
+        if previous is not None:
+            join = np.linspace(previous, letter[0], 6)[1:-1]
+            reference.extend(join)
+            labels.extend([index - 0.5] * len(join))
+        resampled = np.vstack([_resample(line + (shift, 0.0), step, np) for line in long_lines])
+        reference.extend(resampled)
+        labels.extend([float(index)] * len(resampled))
+        exit_point = form["cursive"].get("exit")
+        previous = np.array((exit_point["x"] + shift, exit_point["y"])) if exit_point is not None else letter[-1]
+    reference_points = np.array(reference)
+    # both words from their left edge and their line, the cell word as wide as the written one
+    base_written = float(np.percentile(path[:, 1], 80))
+    base_reference = float(np.percentile(reference_points[:, 1], 80))
+    a = np.column_stack([(path[:, 0] - path[:, 0].min()) / core_units, (path[:, 1] - base_written) / core_units])
+    b = np.column_stack([(reference_points[:, 0] - reference_points[:, 0].min()) / core_units, (reference_points[:, 1] - base_reference) / core_units])
+    b[:, 0] *= a[:, 0].max() / max(float(b[:, 0].max()), 1e-6)
+    # a letter of the word can be much wider or narrower than its cell
+    # letter: the match leans on the height and the direction of the pen,
+    # where along the word only keeps it from jumping between letters
+    a = np.column_stack([a[:, 0] * WORD_LETTER_X_WEIGHT, a[:, 1], _directions(a, np)])
+    b = np.column_stack([b[:, 0] * WORD_LETTER_X_WEIGHT, b[:, 1], _directions(b, np)])
+    n, m = len(a), len(b)
+    distance = np.sqrt(((a[:, None, :] - b[None, :, :]) ** 2).sum(-1))
+    cost = np.full((n + 1, m + 1), np.inf)
+    cost[0, 0] = 0.0
+    for i in range(1, n + 1):
+        row = distance[i - 1]
+        for j in range(1, m + 1):
+            cost[i, j] = row[j - 1] + min(cost[i - 1, j], cost[i, j - 1], cost[i - 1, j - 1])
+    matched: list[list[int]] = [[] for _ in range(n)]
+    local: list[list[float]] = [[] for _ in range(n)]
+    i, j = n, m
+    while i > 0 and j > 0:
+        matched[i - 1].append(j - 1)
+        local[i - 1].append(float(distance[i - 1, j - 1]))
+        move = int(np.argmin([cost[i - 1, j - 1], cost[i - 1, j], cost[i, j - 1]]))
+        if move == 0:
+            i, j = i - 1, j - 1
+        elif move == 1:
+            i -= 1
+        else:
+            j -= 1
+    label_of = np.array([float(np.median([labels[q] for q in matched[t]])) if matched[t] else 0.0 for t in range(n)])
+    error_of = np.array([float(np.mean(local[t])) if local[t] else 1.0 for t in range(n)])
+    # a letter runs from the middle of the join before it to the middle of the join after it
+    forms: list[dict[str, Any]] = []
+    for index, character in enumerate(word):
+        inside = np.flatnonzero(np.abs(label_of - index) < 0.5)
+        if character not in WORD_LETTER_SET or len(inside) < 4:
+            continue
+        own = path[inside[0] : inside[-1] + 1]
+        if np.any(np.hypot(*np.diff(own, axis=0).T) > 3 * step):
+            continue  # the pen was lifted inside the letter: not one line
+        if float(error_of[inside].mean()) > WORD_LETTER_MAX_COST:
+            continue
+        cell_points = np.vstack([np.array([(point["x"], point["y"]) for point in stroke["points"]], dtype=float) for stroke in first[character]["strokes"]])
+        size_ok = all(
+            WORD_LETTER_MIN_SIZE <= float(np.ptp(own[:, axis])) / max(float(np.ptp(cell_points[:, axis])), 1.0) <= WORD_LETTER_MAX_SIZE
+            for axis in (0, 1)
+        )
+        if not size_ok:
+            continue
+        left, right = float(own[:, 0].min()), float(own[:, 0].max())
+        extra = [mark for mark in marks if left <= float(mark[:, 0].mean()) <= right]
+        if len(extra) != len(first[character]["strokes"]) - 1:
+            continue  # its dots or breve were not found, or a stray mark came with it
+        # the letter stands where the cell letters stand
+        offset = (float(cell_points[:, 0].min()) - left, foot - base_written)
+        to_font = lambda line: [{"x": round(float(x + offset[0]), 3), "y": round(float(y + offset[1]), 3)} for x, y in line]
+        strokes = [{"points": to_font(own), "closed": False}] + [{"points": to_font(mark), "closed": False} for mark in extra]
+        start, end = strokes[0]["points"][0], strokes[0]["points"][-1]
+        if end["x"] <= start["x"]:
+            continue  # a join runs left to right: the cut is not one letter
+        forms.append(
+            {
+                "unicodeSequence": character,
+                "strokes": strokes,
+                "cursive": {"entry": dict(start), "exit": dict(end), "form": FORM_FREE},
+            }
+        )
+    return forms
+
+
 def _attach_cursive(glyphs: list[dict[str, Any]], cursive: list[dict[str, Any]]) -> None:
     """Adds the joined forms as extra variants of the print glyph."""
     by_character = {glyph["unicodeSequence"]: glyph for glyph in glyphs}
@@ -1981,6 +2190,12 @@ def process_pdf(input_pdf: Path, reference: str, output_sff: Path, output_previe
     if cursive_requested:
         _level_cursive(cursive_forms)
         _lean_cursive(cursive_forms, _words_page_strokes(page_ink.get(words_page) if words_page is not None else None, words_aligned), np)
+        if words_page is not None and page_ink.get(words_page) is not None and words_aligned is not None:
+            rows = [
+                _box_strokes(page_ink[words_page], words_aligned, top + WORD_BOX_TOP_OFFSET_MM, WORD_BOX_HEIGHT_MM)
+                for top in word_row_tops_mm()
+            ]
+            cursive_forms.extend(_word_letter_forms(cursive_forms, rows, _cursive_core_units(cursive_forms, np), np))
         if template_version in SEVEN_VERSIONS:
             _match_print_to_cursive(glyphs, cursive_forms)
         _attach_cursive(glyphs, cursive_forms)
