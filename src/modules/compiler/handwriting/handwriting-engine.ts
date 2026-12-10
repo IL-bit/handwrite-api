@@ -30,6 +30,7 @@ import {
   lineShiftMm,
   penLifted,
   shiftStrokes,
+  SINGLE_SAMPLE_SHAPE_BOOST,
   smoothTrace,
   spread,
 } from './natural-variation.js';
@@ -938,6 +939,9 @@ export class HandwritingEngine {
         if (body !== undefined) variant = evenLetter(variant, body);
         // the letter varies when it is joined writing or a traced hand
         const varies = naturalVariation && (joined || tracedHand);
+        // a letter with one sample (most capitals) is not blended: its
+        // shape changes more on its own, so its copies do not repeat
+        let blended = false;
         if (varies) {
           // a shape between two samples of the letter
           const partners = blendPartners(
@@ -964,6 +968,7 @@ export class HandwritingEngine {
                   ((BLEND_MAX_SHARE - BLEND_MIN_SHARE) * (share + 1)) / 2,
                 asset.unitsPerEm,
               ) ?? variant;
+            blended = true;
           }
         }
         const bounds = page.printableBounds;
@@ -1040,19 +1045,30 @@ export class HandwritingEngine {
           // the letter varies around the bottom of its ink; the line drifts
           let minX = Number.POSITIVE_INFINITY;
           let maxX = Number.NEGATIVE_INFINITY;
+          let minY = Number.POSITIVE_INFINITY;
           let maxY = Number.NEGATIVE_INFINITY;
           for (const stroke of sourceStrokes)
             for (const point of stroke.points) {
               minX = Math.min(minX, point.x);
               maxX = Math.max(maxX, point.x);
+              minY = Math.min(minY, point.y);
               maxY = Math.max(maxY, point.y);
             }
+          const foot = Math.min(maxY, asset.unitsPerEm);
           const vary = letterVariation(
             `${seed}:letter:${placement.id}`,
             asset.unitsPerEm,
-            { x: (minX + maxX) / 2, y: Math.min(maxY, asset.unitsPerEm) },
+            { x: (minX + maxX) / 2, y: foot },
             context,
-            joined ? letterBody(asset) : printBody(asset),
+            blended
+              ? joined
+                ? letterBody(asset)
+                : printBody(asset)
+              : // its own height: a capital changes over all of it
+                minY < foot
+                ? { top: minY, baseline: foot }
+                : undefined,
+            blended ? 1 : SINGLE_SAMPLE_SHAPE_BOOST,
           );
           const varied = (point: { x: number; y: number }): Point => {
             const sheet = plainSheet(vary(point));
