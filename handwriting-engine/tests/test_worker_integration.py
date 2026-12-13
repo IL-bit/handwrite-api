@@ -399,9 +399,10 @@ class WorkerIntegrationTest(unittest.TestCase):
                     self.assertAlmostEqual(anchors["entry"]["y"], 714, delta=80)
                     self.assertAlmostEqual(anchors["exit"]["y"], 714, delta=80)
                     self.assertLess(anchors["entry"]["x"], anchors["exit"]["x"])
-            # a capital starts a word: no entry; «П» is never joined on
+            # a capital starts a word: no entry; «П» joins on from its right
+            # leg, «Т» is never joined on
             self.assertNotIn("entry", glyphs["М"]["variants"][0]["cursive"])
-            self.assertNotIn("exit", glyphs["П"]["variants"][0]["cursive"])
+            self.assertIn("exit", glyphs["П"]["variants"][0]["cursive"])
             # print characters are scaled to the x-height of the joined letters
             def height(glyph: dict) -> float:
                 ys = [point["y"] for stroke in glyph["variants"][0]["strokes"] for point in stroke["points"]]

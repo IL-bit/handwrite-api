@@ -2,6 +2,7 @@ import type {
   HandwritingAsset,
   HandwritingGlyphVariant,
 } from '../compilation.types.js';
+import { cutsThroughInk } from './handwriting-engine.js';
 import {
   LETTER_RISE_SPREAD,
   letterVariation,
@@ -193,5 +194,29 @@ describe('letter variation', () => {
     expect(shift).toBeLessThanOrEqual(
       STROKE_SHIFT_EM * 1000 * Math.SQRT2 + 1e-9,
     );
+  });
+});
+
+describe('a join into an open letter', () => {
+  const c = [
+    [
+      { xMm: 9.7, yMm: 5.7 },
+      { xMm: 8.5, yMm: 5.8 },
+      { xMm: 7.6, yMm: 7.4 },
+      { xMm: 8.2, yMm: 9.0 },
+      { xMm: 10.1, yMm: 9.0 },
+    ],
+  ];
+
+  it('knows a join that cuts through «с» on its way to the top', () => {
+    expect(
+      cutsThroughInk({ xMm: 4.8, yMm: 9.8 }, { xMm: 9.7, yMm: 5.7 }, c),
+    ).toBe(true);
+  });
+
+  it('lets a join that arrives from outside pass', () => {
+    expect(
+      cutsThroughInk({ xMm: 4.8, yMm: 5.0 }, { xMm: 9.7, yMm: 5.7 }, c),
+    ).toBe(false);
   });
 });

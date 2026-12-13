@@ -6,6 +6,7 @@ import type {
   HandwritingAsset,
   HandwritingGlyph,
   HandwritingStroke,
+  LayoutPage,
   PageLayout,
   Point,
   Polyline,
@@ -861,6 +862,134 @@ function variantFor(glyph: HandwritingGlyph, seed: string, sourceId: string) {
   return pool[digest.readUInt32BE(0) % pool.length];
 }
 
+/** A cross-out runs this far (share of the letter size) past the slip. */
+export const STRIKE_OVERSHOOT_EM = 0.12;
+/** Share of cross-outs that go back over the slip a second time. */
+export const STRIKE_BACK_SHARE = 0.45;
+
+/**
+ * Crosses out each slip of the pen on the page (letters laid out
+ * `struck`): a wavering line through the middle of their ink, now and then
+ * back again, written right after the slip and before the word that
+ * follows it.
+ */
+function strikeSlips(
+  page: LayoutPage,
+  groups: Map<string, StrokeGroup>,
+  seed: string,
+  naturalVariation: boolean,
+): void {
+  const glyphs = page.glyphs;
+  for (let start = 0; start < glyphs.length; start += 1) {
+    if (glyphs[start]!.struck !== true) continue;
+    let end = start;
+    while (
+      end + 1 < glyphs.length &&
+      glyphs[end + 1]!.struck === true &&
+      glyphs[end + 1]!.baselineYMm === glyphs[start]!.baselineYMm
+    )
+      end += 1;
+    const first = glyphs[start]!;
+    const ids = new Set(glyphs.slice(start, end + 1).map((glyph) => glyph.id));
+    const group = groups.get(
+      `${page.pageNumber}:${first.dependencyKey}:${first.toolId}`,
+    );
+    start = end;
+    if (group === undefined) continue;
+    const owned = (stroke: Polyline) =>
+      ids.has(stroke.sourceId.split(':').slice(0, 2).join(':'));
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let last = -1;
+    for (const [index, stroke] of group.strokes.entries()) {
+      if (!owned(stroke)) continue;
+      last = index;
+      for (const point of stroke.points) {
+        minX = Math.min(minX, point.xMm);
+        maxX = Math.max(maxX, point.xMm);
+        minY = Math.min(minY, point.yMm);
+        maxY = Math.max(maxY, point.yMm);
+      }
+    }
+    if (last < 0) continue;
+    const size = first.heightMm;
+    const [wave = 0, tilt = 0, back = 0] = naturalVariation
+      ? spread(`${seed}:strike:${first.id}`, 3)
+      : [0, 0, 1];
+    // through the body of the letters, a little above their middle
+    const middle = minY + (maxY - minY) * 0.5;
+    const from = minX - STRIKE_OVERSHOOT_EM * size * 0.5;
+    const to = maxX + STRIKE_OVERSHOOT_EM * size;
+    const line = (x0: number, x1: number, y: number, rise: number) =>
+      Array.from({ length: 9 }, (_, index) => {
+        const t = index / 8;
+        return {
+          xMm: x0 + (x1 - x0) * t,
+          yMm:
+            y -
+            rise * t +
+            0.04 * size * wave * Math.sin(t * Math.PI * 2 + tilt * 3),
+        };
+      });
+    const points = line(from, to, middle, 0.06 * size * tilt);
+    if ((back + 1) / 2 < STRIKE_BACK_SHARE)
+      points.push(
+        ...line(to, from, middle + 0.12 * size, -0.04 * size).slice(1),
+      );
+    group.strokes.splice(last + 1, 0, {
+      sourceId: `${first.id}:strike`,
+      sourceReference: first.sourceReference,
+      category: first.category,
+      pageNumber: page.pageNumber,
+      dependencyKey: first.dependencyKey,
+      toolId: first.toolId,
+      points,
+      reversible: false,
+      closed: false,
+      written: true,
+    });
+  }
+}
+
+/**
+ * Letters open to the right: a join cutting through one turns it into
+ * another letter («с» into «е»). An oval («а», «о») takes it in.
+ */
+export const OPEN_LETTERS = 'сС';
+
+/** Share of a join, at its letter end, where touching the letter is its arrival. */
+export const JOIN_ARRIVAL_SHARE = 0.2;
+
+/**
+ * Whether the straight way from a tail to the next letter's entry crosses
+ * that letter's own ink before it arrives.
+ */
+export function cutsThroughInk(
+  from: Point,
+  to: Point,
+  strokes: readonly (readonly Point[])[],
+): boolean {
+  const end = {
+    xMm: from.xMm + (to.xMm - from.xMm) * (1 - JOIN_ARRIVAL_SHARE),
+    yMm: from.yMm + (to.yMm - from.yMm) * (1 - JOIN_ARRIVAL_SHARE),
+  };
+  const cross = (o: Point, a: Point, b: Point) =>
+    (a.xMm - o.xMm) * (b.yMm - o.yMm) - (a.yMm - o.yMm) * (b.xMm - o.xMm);
+  for (const stroke of strokes)
+    for (let index = 1; index < stroke.length; index += 1) {
+      const a = stroke[index - 1]!;
+      const b = stroke[index]!;
+      if (
+        cross(from, end, a) * cross(from, end, b) < 0 &&
+        cross(a, b, from) * cross(a, b, end) < 0
+      )
+        return true;
+    }
+  return false;
+}
+
 @Injectable()
 export class HandwritingEngine {
   /**
@@ -1370,7 +1499,17 @@ export class HandwritingEngine {
             Math.hypot(
               start.xMm - previousPenEnd.xMm,
               start.yMm - previousPenEnd.yMm,
-            ) > CONNECTOR_MIN_GAP_MM
+            ) > CONNECTOR_MIN_GAP_MM &&
+            // a join cutting through the letter (into the top of «с»)
+            // makes another letter of it («е»): the pen is lifted
+            !(
+              OPEN_LETTERS.includes(placement.character) &&
+              cutsThroughInk(
+                previousPenEnd,
+                start,
+                body.map((stroke) => stroke.points),
+              )
+            )
           ) {
             let points = connectorPoints(previousPenEnd, start, 8, {
               ...(previousPenDirection === undefined
@@ -1442,7 +1581,13 @@ export class HandwritingEngine {
             Math.hypot(
               entry.xMm - previousExit.xMm,
               entry.yMm - previousExit.yMm,
-            ) > CONNECTOR_MIN_GAP_MM
+            ) > CONNECTOR_MIN_GAP_MM &&
+            // a join that would cut through the letter (into the top of
+            // «с») makes another letter of it («е»): the pen is lifted
+            !(
+              OPEN_LETTERS.includes(placement.character) &&
+              cutsThroughInk(previousExit, entry, sheetStrokes)
+            )
           ) {
             const entryDirection = naturalVariation
               ? anchorDirection(sheetStrokes, entry, 'entry', reachMm)
@@ -1495,6 +1640,7 @@ export class HandwritingEngine {
         groupMap.set(key, group);
       }
       flushMarks();
+      strikeSlips(page, groupMap, seed, naturalVariation);
       for (const picture of page.pictures ?? []) {
         const key = `${page.pageNumber}:${picture.dependencyKey}:${picture.toolId}`;
         const group = groupMap.get(key) ?? {

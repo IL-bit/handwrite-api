@@ -38,6 +38,7 @@ import type {
   PageSizeMm,
 } from '../compilation.types.js';
 import { describeCharacter, withGlyphFallbacks } from './glyph-fallbacks.js';
+import { handCase, withSlips } from './hand-case.js';
 import { hyphenationPoints } from './hyphenation.js';
 import {
   measureHand,
@@ -759,10 +760,13 @@ export class PageLayoutEngine {
     };
 
     const layoutParagraph = (
-      block: NormalizedParagraph,
+      typed: NormalizedParagraph,
       blockIndex: number,
       spaceAfter: boolean,
+      inCell = false,
     ) => {
+      // no slips in a table: its cells are filled in with care
+      const block = inCell ? handCase(typed) : withSlips(handCase(typed));
       const baseMetrics = metricsFor(
         block.fontSizePt ?? block.runs[0]?.fontSizePt,
       );
@@ -898,6 +902,7 @@ export class PageLayoutEngine {
                 : { variantId: placed.variantId }),
               ...(placed.joinPrevious ? { joinPrevious: true } : {}),
               ...(baselineShiftMm === 0 ? {} : { baselineShiftMm }),
+              ...(run.struck === true ? { struck: true } : {}),
               word,
             });
             lineEmBottomMm = Math.max(
@@ -1114,6 +1119,7 @@ export class PageLayoutEngine {
               paragraph,
               blockIndex,
               index < paragraphs.length - 1,
+              true,
             );
           });
           const contentHeight = lineTopY;

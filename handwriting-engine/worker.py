@@ -905,7 +905,24 @@ CURSIVE_MAX_WIDTH_MM = 40.0
 FREE_ANCHOR_SHARE = 0.3
 FREE_ANCHOR_MIN_MM = 2.0
 # Capitals never joined to the next letter (cursive.ts NON_CONNECTING_CAPITALS).
-NON_JOINING_CAPITALS = frozenset("ГПТ")
+NON_JOINING_CAPITALS = frozenset("ГТ")
+
+
+def _exit_stroke_last(strokes: list[dict[str, Any]], exit_point: dict[str, float]) -> list[dict[str, Any]]:
+    """A capital joins the next letter from where its pen ends: the stroke
+    that reaches the exit (the right leg of «П», written before or after the
+    bar) is written last and ends there, so the join leaves from it."""
+    def distance(point: dict[str, float]) -> float:
+        return (point["x"] - exit_point["x"]) ** 2 + (point["y"] - exit_point["y"]) ** 2
+
+    best = min(
+        range(len(strokes)),
+        key=lambda index: min(distance(strokes[index]["points"][0]), distance(strokes[index]["points"][-1])),
+    )
+    stroke = strokes[best]
+    if distance(stroke["points"][0]) < distance(stroke["points"][-1]):
+        stroke = {**stroke, "points": list(reversed(stroke["points"]))}
+    return [other for index, other in enumerate(strokes) if index != best] + [stroke]
 
 
 def _mark_inset_mm(cell: Any) -> float:
@@ -1062,6 +1079,8 @@ def _extract_cursive(
     elif form != FORM_LEGACY:
         # a capital written alone starts a word like an initial form
         anchors["form"] = FORM_INITIAL if form == FORM_ALONE else form
+    if "exit" in anchors and cell.character.isupper():
+        strokes = _exit_stroke_last(strokes, anchors["exit"])
     return {
         "unicodeSequence": cell.character,
         "strokes": strokes,

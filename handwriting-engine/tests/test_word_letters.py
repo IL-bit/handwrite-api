@@ -47,5 +47,17 @@ class WordLetterTests(unittest.TestCase):
         self.assertEqual(worker._cut_word(written, "о", cells, 150.0, 700.0, np), [])
 
 
+class ExitStrokeLastTest(unittest.TestCase):
+    def test_the_stroke_reaching_the_exit_is_written_last_towards_it(self):
+        from worker import _exit_stroke_last
+
+        left = {"points": [{"x": 120, "y": 700}, {"x": 250, "y": 460}]}
+        right = {"points": [{"x": 320, "y": 440}, {"x": 400, "y": 625}]}
+        bar = {"points": [{"x": 160, "y": 480}, {"x": 360, "y": 420}]}
+        strokes = _exit_stroke_last([left, right, bar], {"x": 398, "y": 625})
+        self.assertEqual([left, bar], strokes[:2])
+        self.assertEqual({"x": 400, "y": 625}, strokes[-1]["points"][-1])
+
+
 if __name__ == "__main__":
     unittest.main()
