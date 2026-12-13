@@ -50,6 +50,12 @@ import { evenScripts } from '../handwriting/script-height.js';
  * Smallest share of its size a picture is shrunk to so that it still fits
  * on the rest of a page; a picture that would need more goes to the next.
  */
+/**
+ * A word is hyphenated only when moving it whole would leave more than this
+ * share of the line empty: people seldom hyphenate, a hyphen on nearly
+ * every line gives a machine away.
+ */
+export const HYPHENATE_MIN_ROOM_SHARE = 0.22;
 export const PICTURE_MIN_FIT_SCALE = 0.7;
 
 /** Exit of the last joined-writing letter, for the next letter to attach. */
@@ -948,9 +954,15 @@ export class PageLayoutEngine {
             }
             // Russian / Kyrgyz: the longest start of the word that fits with
             // a hyphen stays on this line; other words move whole.
+            // A hand hyphenates rarely: only when moving the word would
+            // leave a wide gap at the end of the line.
             let hyphenated: ReturnType<typeof piece> | null = null;
             let breakAt = 0;
-            if (glyphs.has('-')) {
+            if (
+              glyphs.has('-') &&
+              column.maxX - x >
+                HYPHENATE_MIN_ROOM_SHARE * (column.maxX - lineStartX)
+            ) {
               for (const point of hyphenationPoints(rest).reverse()) {
                 const candidate = piece([...rest.slice(0, point), '-'], x);
                 if (fits(candidate.right)) {

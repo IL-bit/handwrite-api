@@ -99,28 +99,40 @@ function lines(text: string): string[] {
 }
 
 describe('line breaking', () => {
-  it('hyphenates a Russian word that does not fit at the end of a line', () => {
+  it('hyphenates a long Russian word that would leave a wide gap', () => {
     // first words of different length: whatever the size of the letters,
-    // some line ends with room for a syllable of the next word
+    // some line ends with room for a syllable of the next long word
+    const word = 'жизнедеятельность';
     let hyphenatedTotal = 0;
     for (const first of ['я', 'мы', 'опт', 'оптим', 'оптимиз']) {
       const result = lines(
-        [first, ...Array.from({ length: 30 }, () => 'оптимизация')].join(' '),
+        [first, ...Array.from({ length: 30 }, () => word)].join(' '),
       );
       const hyphenated = result.filter((line) => line.endsWith('-'));
       hyphenatedTotal += hyphenated.length;
-      // every break is a syllable break of the word
-      const parts = new Set(['оп-', 'опти-', 'оптими-', 'оптимиза-']);
+      // every break is inside the word, at its start
       for (const line of hyphenated) {
-        const tail = line.slice(line.lastIndexOf('оп'));
-        expect(parts.has(tail)).toBe(true);
+        const tail = line.slice(line.lastIndexOf('ж'), -1);
+        expect(word.startsWith(tail)).toBe(true);
+        expect(tail.length).toBeLessThan(word.length);
       }
       // nothing is lost: the text reads the same without the breaks
       expect(result.join('').replaceAll('-', '')).toBe(
-        `${first}${'оптимизация'.repeat(30)}`,
+        `${first}${word.repeat(30)}`,
       );
     }
     expect(hyphenatedTotal).toBeGreaterThan(0);
+  });
+
+  it('moves a word whole when only a little of the line would stay empty', () => {
+    let hyphenatedTotal = 0;
+    for (const first of ['я', 'мы', 'опт', 'оптим', 'оптимиз']) {
+      const result = lines(
+        [first, ...Array.from({ length: 30 }, () => 'мама')].join(' '),
+      );
+      hyphenatedTotal += result.filter((line) => line.endsWith('-')).length;
+    }
+    expect(hyphenatedTotal).toBe(0);
   });
 
   it('moves English words and code to the next line whole', () => {
