@@ -34,6 +34,7 @@ import type {
   MachineToolpathLayer,
   MediaPlacement,
   PlotterProfileConfiguration,
+  RectangleMm,
 } from './production.types.js';
 import { mediaFormatOf } from '../document-processing/paper-size.js';
 import {
@@ -249,6 +250,19 @@ export function pageSizeMatchesPlacement(
   );
 }
 
+/**
+ * Where the pen goes after a sheet: machine zero, or the reachable point
+ * nearest to it when zero lies off the sheet.
+ */
+export function homePoint(reachable: RectangleMm | null): Point | undefined {
+  if (reachable === null) return undefined;
+  const near = (low: number, high: number) => Math.min(Math.max(0, low), high);
+  return {
+    xMm: near(reachable.minXmm, reachable.maxXmm),
+    yMm: near(reachable.minYmm, reachable.maxYmm),
+  };
+}
+
 @Injectable()
 export class ProductionCompilerService {
   private readonly maximumLines: number;
@@ -459,7 +473,11 @@ export class ProductionCompilerService {
             : [],
         );
         this.workspace.validatePath(allPoints, configuration, placement);
-        const body = this.generator.generate(layer.commands, configuration);
+        const body = this.generator.generate(
+          layer.commands,
+          configuration,
+          homePoint(reachable),
+        );
         this.validator.validate(
           body,
           configuration,

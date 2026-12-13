@@ -8,7 +8,8 @@ import {
   createNegativeYPlotterProfile,
   createTestPlotterProfile,
 } from '../../../../test/fixtures/plotter-profile.js';
-import { groupLayers } from '../production-compiler.service.js';
+import { groupLayers, homePoint } from '../production-compiler.service.js';
+import { reachableRectangle } from '../workspace-placement.js';
 import { WorkspaceValidator } from '../workspace-validator.js';
 import { GCodeGenerator } from './gcode-generator.js';
 import { GCodeParser } from './gcode-parser.js';
@@ -87,6 +88,55 @@ describe('production G-code for an X+ / Y− plotter', () => {
         placement,
       ),
     ).not.toThrow();
+  });
+
+  it('ends a sheet back home, at the reachable point nearest zero', () => {
+    const [layer] = groupLayers(
+      sheetCommands,
+      placement,
+      null,
+      profile.axisDirections,
+    );
+    const home = homePoint(
+      reachableRectangle(placement, profile.workspace, profile.axisDirections),
+    );
+    expect(home).toBeDefined();
+    const body = generator.generate(layer!.commands, profile, home);
+    const lines = body.toString('ascii').trimEnd().split('\n');
+    expect(lines.at(-2)).toBe('G1 Z5 F120');
+    expect(lines.at(-1)).toBe(`G0 X${home!.xMm} Y${home!.yMm}`);
+    expect(() =>
+      validator.validate(
+        body,
+        profile,
+        placement,
+        layer!.expectedDrawPoints,
+        100,
+        10_000,
+      ),
+    ).not.toThrow();
+    expect(() =>
+      new ArtifactValidator().validateNc(
+        body,
+        {
+          kind: 'NC',
+          pageNumber: 1,
+          toolId: 'blue',
+          sha256: createHash('sha256').update(body).digest('hex'),
+          sizeBytes: body.length,
+          lineCount: lines.length,
+        },
+        profile as unknown as ProfileConfiguration,
+        placement,
+      ),
+    ).not.toThrow();
+  });
+
+  it('goes home to machine zero when zero is on the sheet', () => {
+    expect(
+      homePoint({ minXmm: 0, maxXmm: 195, minYmm: -278, maxYmm: 0 }),
+    ).toEqual({ xMm: 0, yMm: 0 });
+    expect(homePoint(null)).toBeUndefined();
   });
 
   it('keeps the legacy output for axisDirections.y = +1', () => {
