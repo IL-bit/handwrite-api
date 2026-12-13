@@ -85,6 +85,13 @@ export interface PageMarginsMm {
   left: number;
 }
 
+/**
+ * How a slip of the pen is put right: a line through it, a scribble over
+ * the whole word, a blot of tight loops, or (a letter left out and written
+ * in above) a caret under the letter.
+ */
+export type SlipKind = 'line' | 'scribble' | 'blot' | 'insert';
+
 export interface NormalizedTextRun {
   text: string;
   category: ContentCategory;
@@ -97,8 +104,8 @@ export interface NormalizedTextRun {
   fontSizePt?: number;
   /** Powers and indices: written smaller, above or below the line. */
   verticalAlign?: 'superscript' | 'subscript';
-  /** A slip of the pen: written, then crossed out. */
-  struck?: true;
+  /** A slip of the pen: written, then crossed out (how: see `SlipKind`). */
+  struck?: SlipKind;
 }
 
 /**
@@ -368,7 +375,7 @@ export interface LayoutGlyph {
   /** Place of the glyph in its word (0-based) and the word's length. */
   word?: { index: number; length: number };
   /** A slip of the pen: written, then crossed out with the letters next to it. */
-  struck?: true;
+  struck?: SlipKind;
 }
 
 /** A picture placed on the page: its pen lines in sheet mm. */

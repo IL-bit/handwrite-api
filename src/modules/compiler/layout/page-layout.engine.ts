@@ -902,7 +902,7 @@ export class PageLayoutEngine {
                 : { variantId: placed.variantId }),
               ...(placed.joinPrevious ? { joinPrevious: true } : {}),
               ...(baselineShiftMm === 0 ? {} : { baselineShiftMm }),
-              ...(run.struck === true ? { struck: true } : {}),
+              ...(run.struck === undefined ? {} : { struck: run.struck }),
               word,
             });
             lineEmBottomMm = Math.max(
