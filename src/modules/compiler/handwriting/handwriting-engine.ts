@@ -875,6 +875,19 @@ export const STRIKE_BACK_SHARE = 0.45;
  * back again, written right after the slip and before the word that
  * follows it.
  */
+/** The height below which `share` of the ink of the chosen strokes lies. */
+function inkLevel(
+  strokes: readonly Polyline[],
+  chosen: (stroke: Polyline) => boolean,
+  share: number,
+): number {
+  const ys = strokes
+    .filter(chosen)
+    .flatMap((stroke) => stroke.points.map((point) => point.yMm))
+    .sort((a, b) => a - b);
+  return ys[Math.min(ys.length - 1, Math.floor(ys.length * share))] ?? 0;
+}
+
 function strikeSlips(
   page: LayoutPage,
   groups: Map<string, StrokeGroup>,
@@ -924,8 +937,8 @@ function strikeSlips(
     const height = Math.max(maxY - minY, 0.3 * size);
     let points: Point[];
     if (kind === 'line') {
-      // through the body of the letters, a little above their middle
-      const middle = minY + (maxY - minY) * 0.5;
+      // through the body of the letters: tails below the line don't count
+      const middle = inkLevel(group.strokes, owned, 0.45);
       const from = minX - STRIKE_OVERSHOOT_EM * size * 0.5;
       const to = maxX + STRIKE_OVERSHOOT_EM * size;
       const line = (x0: number, x1: number, y: number, rise: number) =>
@@ -946,10 +959,10 @@ function strikeSlips(
         );
     } else if (kind === 'scribble') {
       // the whole word hidden under a dense zigzag, there and back
-      const top = minY - 0.05 * height;
-      const bottom = maxY + 0.05 * height;
+      const top = inkLevel(group.strokes, owned, 0.02);
+      const bottom = inkLevel(group.strokes, owned, 0.98);
       const from = minX - 0.08 * size;
-      const to = maxX + 0.08 * size;
+      const to = maxX - 0.04 * size;
       const step = SCRIBBLE_STEP_EM * size;
       const zigs = Math.max(4, Math.ceil((to - from) / step));
       points = [];
@@ -968,10 +981,30 @@ function strikeSlips(
               jx * step * 0.6 +
               (low ? step * 0.35 : 0) +
               (pass === 1 ? step * 0.5 : 0),
-            yMm: (low ? bottom : top) + jy * 0.22 * height,
+            yMm: (low ? bottom : top) + jy * 0.12 * (bottom - top),
           });
         }
       }
+    } else if (kind === 'insert') {
+      // a caret below the line, pointing up at the gap the letter goes in
+      // the line's own ink: its foot and the height of its small letters
+      const near = new Set(
+        glyphs
+          .slice(Math.max(0, start - 3), end + 4)
+          .filter((glyph) => glyph.struck === undefined)
+          .map((glyph) => glyph.id),
+      );
+      const beside = (stroke: Polyline) =>
+        near.has(stroke.sourceId.split(':').slice(0, 2).join(':'));
+      const foot = inkLevel(group.strokes, beside, 0.85);
+      const tall = Math.max(foot - inkLevel(group.strokes, beside, 0.15), 1);
+      const middle = (minX + maxX) / 2 + 0.05 * tall * wave;
+      const half = 0.35 * tall;
+      points = [
+        { xMm: middle - half, yMm: foot + 0.75 * tall },
+        { xMm: middle, yMm: foot + 0.1 * tall },
+        { xMm: middle + half * (1 + 0.15 * tilt), yMm: foot + 0.7 * tall },
+      ];
     } else {
       // a blot: tight loops wound over the letters until they are dark
       const middle = (minY + maxY) / 2;

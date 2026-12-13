@@ -35,16 +35,19 @@ describe('hand case', () => {
 
 describe('slips of the pen', () => {
   const text = Array.from(
-    { length: SLIP_EVERY_WORDS * 6 },
-    (_, index) => `проверка${index}`,
+    { length: SLIP_EVERY_WORDS * 30 },
+    () => 'проверка',
   ).join(' ');
 
-  it('writes some long words wrong, covers the slip and writes them again', () => {
+  it('makes rare slips of different kinds and puts each right', () => {
     const runs = withSlips(paragraph(text)).runs;
     const struck = runs.filter((run) => run.struck !== undefined);
     expect(struck.length).toBeGreaterThan(0);
-    const kinds = new Set(struck.map((run) => run.struck));
-    expect(kinds.size).toBeGreaterThan(1);
+    // rare: about one word in SLIP_EVERY_WORDS
+    expect(struck.length).toBeLessThan(
+      (text.split(' ').length * 3) / SLIP_EVERY_WORDS,
+    );
+    expect(new Set(struck.map((run) => run.struck)).size).toBeGreaterThan(2);
     for (const run of struck) {
       if (run.struck === 'scribble') {
         // the whole word with two letters swapped
@@ -52,17 +55,19 @@ describe('slips of the pen', () => {
         expect([...run.text].sort().join('')).toBe(
           [...'проверка'].sort().join(''),
         );
-      } else expect('проверка'.startsWith(run.text)).toBe(true);
+      } else if (run.struck === 'insert') {
+        // a missed letter written in above the word
+        expect(run.text).toHaveLength(1);
+        expect(run.verticalAlign).toBe('superscript');
+      } else expect('проверкаь'.includes(run.text)).toBe(true);
     }
-    // without the slips the text is the same
+    // what is struck out goes, what is written in stays: the text is the same
     expect(
       runs
-        .map((run, index) =>
-          run.struck !== undefined || runs[index - 1]?.struck !== undefined
-            ? ''
-            : run.text,
-        )
-        .join(''),
+        .filter((run) => run.struck === undefined || run.struck === 'insert')
+        .map((run) => run.text)
+        .join('')
+        .replace(/ {2,}/g, ' '),
     ).toBe(text);
   });
 

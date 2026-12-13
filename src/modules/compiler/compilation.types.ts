@@ -87,9 +87,10 @@ export interface PageMarginsMm {
 
 /**
  * How a slip of the pen is put right: a line through it, a scribble over
- * the whole word, or a blot of tight loops.
+ * the whole word, a blot of tight loops, or (a letter left out and written
+ * in above) a caret under the letter.
  */
-export type SlipKind = 'line' | 'scribble' | 'blot';
+export type SlipKind = 'line' | 'scribble' | 'blot' | 'insert';
 
 export interface NormalizedTextRun {
   text: string;

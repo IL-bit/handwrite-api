@@ -41,11 +41,21 @@ export function handCase(block: NormalizedParagraph): NormalizedParagraph {
 }
 
 /** On average one slip of the pen in this many long words of body text. */
-export const SLIP_EVERY_WORDS = 35;
-/** Share of slips scribbled over as a whole word written wrong. */
-export const SLIP_SCRIBBLE_SHARE = 0.35;
-/** Share of slips covered with a blot. */
-export const SLIP_BLOT_SHARE = 0.2;
+export const SLIP_EVERY_WORDS = 90;
+/**
+ * Kinds of slips and how often each comes (shares add up to 1): a false
+ * start struck through, a word written twice and the second copy struck,
+ * a wrong word scribbled over, a blot, an extra letter struck, a missed
+ * letter written in above the word with a caret.
+ */
+export const SLIP_SHARES = [
+  ['start', 0.18],
+  ['repeat', 0.2],
+  ['scribble', 0.14],
+  ['blot', 0.1],
+  ['extra', 0.16],
+  ['missed', 0.22],
+] as const;
 /** Paragraphs shorter than this (characters) never get a slip. */
 export const SLIP_MIN_PARAGRAPH_CHARACTERS = 60;
 /** Words at least this long can be started wrong and crossed out. */
@@ -59,6 +69,66 @@ function share(text: string): number {
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return hash / 0x100000000;
+}
+
+const VOWELS = 'аеёиоуыэюяАЕЁИОУЫЭЮЯ';
+
+/** The runs that write `word` with a slip of the pen of a kind chosen by `key`. */
+function slip(
+  run: NormalizedParagraph['runs'][number],
+  word: string,
+  key: string,
+): NormalizedParagraph['runs'] {
+  let pick = share(`${key}:kind`);
+  let kind: (typeof SLIP_SHARES)[number][0] = 'start';
+  for (const [name, part] of SLIP_SHARES) {
+    kind = name;
+    if (pick < part) break;
+    pick -= part;
+  }
+  const text = (value: string, struck?: SlipKind) =>
+    struck === undefined
+      ? { ...run, text: value }
+      : { ...run, text: value, struck };
+  const n = share(`${key}:n`);
+  switch (kind) {
+    case 'repeat':
+      return [text(word), text(' '), text(word, 'line')];
+    case 'scribble': {
+      // the whole word, two letters swapped, hidden under a scribble
+      const at = 1 + Math.floor(n * (word.length - 3));
+      const wrong =
+        word.slice(0, at) + word[at + 1]! + word[at]! + word.slice(at + 2);
+      return [text(wrong, 'scribble'), text(' '), text(word)];
+    }
+    case 'blot':
+      return [
+        text(word.slice(0, 1 + Math.floor(n * 2)), 'blot'),
+        text(' '),
+        text(word),
+      ];
+    case 'extra': {
+      // «ь» after a consonant at the end, or a letter doubled, struck out
+      const last = word.at(-1)!;
+      const extra = VOWELS.includes(last) || last === 'ь' ? last : 'ь';
+      return [text(word), text(extra, 'line')];
+    }
+    case 'missed': {
+      // a letter left out and written in above, with a caret under it
+      const at = 1 + Math.floor(n * (word.length - 2));
+      return [
+        text(word.slice(0, at)),
+        { ...text(word[at]!, 'insert'), verticalAlign: 'superscript' },
+        text(word.slice(at + 1)),
+      ];
+    }
+    default:
+      return [
+        text(word.slice(0, 2 + Math.floor(n * 2)), 'line'),
+        text(' '),
+        text(word),
+      ];
+  }
 }
 
 /**
@@ -88,34 +158,19 @@ export function withSlips(block: NormalizedParagraph): NormalizedParagraph {
     while ((match = words.exec(run.text)) !== null) {
       const word = match[0];
       const key = `${run.sourceReference}:${match.index}:${word}`;
-      if (word.length < SLIP_MIN_LETTERS || share(key) >= 1 / SLIP_EVERY_WORDS)
+      if (
+        word.length < SLIP_MIN_LETTERS ||
+        share(key) >= 1 / SLIP_EVERY_WORDS ||
+        // a word run on into digits or Latin (a name, a version) is left be
+        /[\p{L}\p{N}]/u.test(run.text[match.index + word.length] ?? '')
+      )
         continue;
-      const pick = share(`${key}:kind`);
-      const kind: SlipKind =
-        pick < SLIP_SCRIBBLE_SHARE
-          ? 'scribble'
-          : pick < SLIP_SCRIBBLE_SHARE + SLIP_BLOT_SHARE
-            ? 'blot'
-            : 'line';
-      // a word written wrong in full (two letters swapped) is scribbled
-      // over; a blot covers a letter or two; a line strikes a false start
-      const swap = 1 + Math.floor(share(`${key}:swap`) * (word.length - 3));
-      const begun =
-        kind === 'scribble'
-          ? word.slice(0, swap) +
-            word[swap + 1]! +
-            word[swap]! +
-            word.slice(swap + 2)
-          : word.slice(
-              0,
-              (kind === 'blot' ? 1 : 2) + Math.floor(share(`${key}:n`) * 2),
-            );
       const at = match.index - offset;
       if (at > 0) runs.push({ ...run, text: rest.slice(0, at) });
-      runs.push({ ...run, text: begun, struck: kind });
-      runs.push({ ...run, text: ' ' });
-      rest = rest.slice(at);
-      offset = match.index;
+      runs.push(...slip(run, word, key));
+      // the word is written by the slip
+      rest = rest.slice(at + word.length);
+      offset = match.index + word.length;
     }
     if (rest.length > 0) runs.push({ ...run, text: rest });
   }
