@@ -1,4 +1,4 @@
-import type { NormalizedParagraph } from '../compilation.types.js';
+import type { NormalizedParagraph, SlipKind } from '../compilation.types.js';
 
 /** Fewest Cyrillic letters for a line to count as typed in capitals. */
 export const CAPS_LINE_MIN_LETTERS = 6;
@@ -42,6 +42,10 @@ export function handCase(block: NormalizedParagraph): NormalizedParagraph {
 
 /** On average one slip of the pen in this many long words of body text. */
 export const SLIP_EVERY_WORDS = 35;
+/** Share of slips scribbled over as a whole word written wrong. */
+export const SLIP_SCRIBBLE_SHARE = 0.35;
+/** Share of slips covered with a blot. */
+export const SLIP_BLOT_SHARE = 0.2;
 /** Paragraphs shorter than this (characters) never get a slip. */
 export const SLIP_MIN_PARAGRAPH_CHARACTERS = 60;
 /** Words at least this long can be started wrong and crossed out. */
@@ -73,7 +77,7 @@ export function withSlips(block: NormalizedParagraph): NormalizedParagraph {
   const runs: NormalizedParagraph['runs'] = [];
   for (const run of block.runs) {
     // titles (bold) are written with care: no slips there
-    if (run.category !== 'MAIN_TEXT' || run.bold || run.struck === true) {
+    if (run.category !== 'MAIN_TEXT' || run.bold || run.struck !== undefined) {
       runs.push(run);
       continue;
     }
@@ -86,10 +90,29 @@ export function withSlips(block: NormalizedParagraph): NormalizedParagraph {
       const key = `${run.sourceReference}:${match.index}:${word}`;
       if (word.length < SLIP_MIN_LETTERS || share(key) >= 1 / SLIP_EVERY_WORDS)
         continue;
-      const begun = word.slice(0, 2 + Math.floor(share(`${key}:n`) * 2));
+      const pick = share(`${key}:kind`);
+      const kind: SlipKind =
+        pick < SLIP_SCRIBBLE_SHARE
+          ? 'scribble'
+          : pick < SLIP_SCRIBBLE_SHARE + SLIP_BLOT_SHARE
+            ? 'blot'
+            : 'line';
+      // a word written wrong in full (two letters swapped) is scribbled
+      // over; a blot covers a letter or two; a line strikes a false start
+      const swap = 1 + Math.floor(share(`${key}:swap`) * (word.length - 3));
+      const begun =
+        kind === 'scribble'
+          ? word.slice(0, swap) +
+            word[swap + 1]! +
+            word[swap]! +
+            word.slice(swap + 2)
+          : word.slice(
+              0,
+              (kind === 'blot' ? 1 : 2) + Math.floor(share(`${key}:n`) * 2),
+            );
       const at = match.index - offset;
       if (at > 0) runs.push({ ...run, text: rest.slice(0, at) });
-      runs.push({ ...run, text: begun, struck: true });
+      runs.push({ ...run, text: begun, struck: kind });
       runs.push({ ...run, text: ' ' });
       rest = rest.slice(at);
       offset = match.index;

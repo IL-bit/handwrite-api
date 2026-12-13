@@ -864,6 +864,8 @@ function variantFor(glyph: HandwritingGlyph, seed: string, sourceId: string) {
 
 /** A cross-out runs this far (share of the letter size) past the slip. */
 export const STRIKE_OVERSHOOT_EM = 0.12;
+/** Width of one zig of a scribble (share of the letter size). */
+export const SCRIBBLE_STEP_EM = 0.09;
 /** Share of cross-outs that go back over the slip a second time. */
 export const STRIKE_BACK_SHARE = 0.45;
 
@@ -881,11 +883,12 @@ function strikeSlips(
 ): void {
   const glyphs = page.glyphs;
   for (let start = 0; start < glyphs.length; start += 1) {
-    if (glyphs[start]!.struck !== true) continue;
+    const kind = glyphs[start]!.struck;
+    if (kind === undefined) continue;
     let end = start;
     while (
       end + 1 < glyphs.length &&
-      glyphs[end + 1]!.struck === true &&
+      glyphs[end + 1]!.struck === kind &&
       glyphs[end + 1]!.baselineYMm === glyphs[start]!.baselineYMm
     )
       end += 1;
@@ -918,26 +921,77 @@ function strikeSlips(
     const [wave = 0, tilt = 0, back = 0] = naturalVariation
       ? spread(`${seed}:strike:${first.id}`, 3)
       : [0, 0, 1];
-    // through the body of the letters, a little above their middle
-    const middle = minY + (maxY - minY) * 0.5;
-    const from = minX - STRIKE_OVERSHOOT_EM * size * 0.5;
-    const to = maxX + STRIKE_OVERSHOOT_EM * size;
-    const line = (x0: number, x1: number, y: number, rise: number) =>
-      Array.from({ length: 9 }, (_, index) => {
-        const t = index / 8;
-        return {
-          xMm: x0 + (x1 - x0) * t,
-          yMm:
-            y -
-            rise * t +
-            0.04 * size * wave * Math.sin(t * Math.PI * 2 + tilt * 3),
-        };
-      });
-    const points = line(from, to, middle, 0.06 * size * tilt);
-    if ((back + 1) / 2 < STRIKE_BACK_SHARE)
-      points.push(
-        ...line(to, from, middle + 0.12 * size, -0.04 * size).slice(1),
-      );
+    const height = Math.max(maxY - minY, 0.3 * size);
+    let points: Point[];
+    if (kind === 'line') {
+      // through the body of the letters, a little above their middle
+      const middle = minY + (maxY - minY) * 0.5;
+      const from = minX - STRIKE_OVERSHOOT_EM * size * 0.5;
+      const to = maxX + STRIKE_OVERSHOOT_EM * size;
+      const line = (x0: number, x1: number, y: number, rise: number) =>
+        Array.from({ length: 9 }, (_, index) => {
+          const t = index / 8;
+          return {
+            xMm: x0 + (x1 - x0) * t,
+            yMm:
+              y -
+              rise * t +
+              0.04 * size * wave * Math.sin(t * Math.PI * 2 + tilt * 3),
+          };
+        });
+      points = line(from, to, middle, 0.06 * size * tilt);
+      if ((back + 1) / 2 < STRIKE_BACK_SHARE)
+        points.push(
+          ...line(to, from, middle + 0.12 * size, -0.04 * size).slice(1),
+        );
+    } else if (kind === 'scribble') {
+      // the whole word hidden under a dense zigzag, there and back
+      const top = minY - 0.05 * height;
+      const bottom = maxY + 0.05 * height;
+      const from = minX - 0.08 * size;
+      const to = maxX + 0.08 * size;
+      const step = SCRIBBLE_STEP_EM * size;
+      const zigs = Math.max(4, Math.ceil((to - from) / step));
+      points = [];
+      for (const pass of [0, 1]) {
+        for (let index = 0; index <= zigs; index += 1) {
+          const t = index / zigs;
+          const x = pass === 0 ? from + (to - from) * t : to - (to - from) * t;
+          const [jx = 0, jy = 0] = naturalVariation
+            ? spread(`${seed}:scribble:${first.id}:${pass}:${index}`, 2)
+            : [0, 0];
+          // a hand's zigzag: uneven steps, leant strokes, short and long
+          const low = index % 2 === 1;
+          points.push({
+            xMm:
+              x +
+              jx * step * 0.6 +
+              (low ? step * 0.35 : 0) +
+              (pass === 1 ? step * 0.5 : 0),
+            yMm: (low ? bottom : top) + jy * 0.22 * height,
+          });
+        }
+      }
+    } else {
+      // a blot: tight loops wound over the letters until they are dark
+      const middle = (minY + maxY) / 2;
+      const radius = 0.5 * height;
+      const turns = Math.max(5, Math.ceil((maxX - minX) / (0.22 * size)));
+      const count = turns * 10;
+      points = [];
+      for (const pass of [0, 1]) {
+        for (let index = 0; index <= count; index += 1) {
+          const t = index / count;
+          const angle = t * turns * 2 * Math.PI + pass * 1.3 + wave;
+          const x =
+            pass === 0 ? minX + (maxX - minX) * t : maxX - (maxX - minX) * t;
+          points.push({
+            xMm: x + radius * 0.6 * Math.cos(angle),
+            yMm: middle + radius * (0.85 - 0.25 * pass) * Math.sin(angle),
+          });
+        }
+      }
+    }
     group.strokes.splice(last + 1, 0, {
       sourceId: `${first.id}:strike`,
       sourceReference: first.sourceReference,

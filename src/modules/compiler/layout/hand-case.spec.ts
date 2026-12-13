@@ -39,17 +39,26 @@ describe('slips of the pen', () => {
     (_, index) => `проверка${index}`,
   ).join(' ');
 
-  it('begins some long words, crosses the start out and writes them again', () => {
+  it('writes some long words wrong, covers the slip and writes them again', () => {
     const runs = withSlips(paragraph(text)).runs;
-    const struck = runs.filter((run) => run.struck === true);
+    const struck = runs.filter((run) => run.struck !== undefined);
     expect(struck.length).toBeGreaterThan(0);
-    for (const run of struck)
-      expect('проверка'.startsWith(run.text)).toBe(true);
+    const kinds = new Set(struck.map((run) => run.struck));
+    expect(kinds.size).toBeGreaterThan(1);
+    for (const run of struck) {
+      if (run.struck === 'scribble') {
+        // the whole word with two letters swapped
+        expect(run.text).not.toBe('проверка');
+        expect([...run.text].sort().join('')).toBe(
+          [...'проверка'].sort().join(''),
+        );
+      } else expect('проверка'.startsWith(run.text)).toBe(true);
+    }
     // without the slips the text is the same
     expect(
       runs
         .map((run, index) =>
-          run.struck === true || runs[index - 1]?.struck === true
+          run.struck !== undefined || runs[index - 1]?.struck !== undefined
             ? ''
             : run.text,
         )
@@ -59,7 +68,9 @@ describe('slips of the pen', () => {
 
   it('never slips in a title or a short line', () => {
     expect(
-      withSlips(paragraph(text, true)).runs.some((run) => run.struck),
+      withSlips(paragraph(text, true)).runs.some(
+        (run) => run.struck !== undefined,
+      ),
     ).toBe(false);
     const short = paragraph('Проверка документации');
     expect(withSlips(short)).toBe(short);
