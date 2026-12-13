@@ -20,6 +20,7 @@ export class GCodeGenerator {
   generate(
     commands: ToolpathCommand[],
     profile: PlotterProfileConfiguration,
+    home?: Point,
   ): Buffer {
     const precision = profile.gcode.decimalPlaces;
     const number = (value: number) => formatNumber(value, precision);
@@ -108,6 +109,9 @@ export class GCodeGenerator {
     }
     if (penDown) throw new Error('INVALID_TOOLPATH_STATE');
     lines.push(`G1 Z${number(profile.penControl.upPositionMm)} F${penFeed}`);
+    // the job ends with the pen up, back home, ready for the next sheet
+    if (home !== undefined)
+      lines.push(`G0 X${number(home.xMm)} Y${number(home.yMm)}`);
     return Buffer.from(`${lines.join('\n')}\n`, 'ascii');
   }
 }
