@@ -45,6 +45,14 @@ export const SINGLE_SAMPLE_SHAPE_BOOST = 2;
 /** Middle of the letter moved up or down, foot and top kept (share of the height). */
 export const LETTER_WAIST_SPREAD = 0.1;
 /**
+ * Letters written apart (print, Latin, code) are each put down by hand:
+ * the gap before a letter wanders by up to this share of the letter size,
+ * so the letters are not set at even steps like type.
+ */
+export const PRINT_GAP_SPREAD_EM = 0.015;
+/** ...and each sits a little higher or lower on the line (share of the size). */
+export const PRINT_BOUNCE_EM = 0.025;
+/**
  * A letter of several strokes (the bar of «t», the dot of «i», the second
  * stroke of «к») never puts them in the same place twice: each further
  * stroke moves by up to this much (em) on its own.
