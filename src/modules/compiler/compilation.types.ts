@@ -97,6 +97,8 @@ export interface NormalizedTextRun {
   fontSizePt?: number;
   /** Powers and indices: written smaller, above or below the line. */
   verticalAlign?: 'superscript' | 'subscript';
+  /** A slip of the pen: written, then crossed out. */
+  struck?: true;
 }
 
 /**
@@ -365,6 +367,8 @@ export interface LayoutGlyph {
   joinPrevious?: boolean;
   /** Place of the glyph in its word (0-based) and the word's length. */
   word?: { index: number; length: number };
+  /** A slip of the pen: written, then crossed out with the letters next to it. */
+  struck?: true;
 }
 
 /** A picture placed on the page: its pen lines in sheet mm. */
