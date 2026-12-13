@@ -29,6 +29,8 @@ import {
   lineDriftMm,
   lineShiftMm,
   penLifted,
+  PRINT_BOUNCE_EM,
+  PRINT_GAP_SPREAD_EM,
   shiftStrokes,
   SINGLE_SAMPLE_SHAPE_BOOST,
   smoothTrace,
@@ -1070,6 +1072,15 @@ export class HandwritingEngine {
                 : undefined,
             blended ? 1 : SINGLE_SAMPLE_SHAPE_BOOST,
           );
+          // a letter written apart (print, Latin, code) is set down by hand:
+          // its gap to the last letter and its height on the line differ
+          const [apartX = 0, apartY = 0] = joined
+            ? [0, 0]
+            : spread(`${seed}:apart:${placement.id}`, 2);
+          const apart = {
+            xMm: PRINT_GAP_SPREAD_EM * placement.heightMm * apartX,
+            yMm: PRINT_BOUNCE_EM * placement.heightMm * apartY,
+          };
           const varied = (point: { x: number; y: number }): Point => {
             const sheet = plainSheet(vary(point));
             const shift = lineShiftMm(
@@ -1080,10 +1091,11 @@ export class HandwritingEngine {
               page.printableBounds.minX,
             );
             return {
-              xMm: sheet.xMm + shift.xMm,
+              xMm: sheet.xMm + shift.xMm + apart.xMm,
               yMm:
                 sheet.yMm +
                 shift.yMm +
+                apart.yMm +
                 lineDriftMm(
                   seed,
                   page.pageNumber,
