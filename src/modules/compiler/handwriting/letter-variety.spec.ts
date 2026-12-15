@@ -6,11 +6,14 @@ import {
   isTracedHand,
   letterContext,
   varyLoops,
+  WORD_RISE_SPREAD,
 } from './letter-variety.js';
+import { edgeNudge } from './handwriting-engine.js';
 import {
   BASELINE_RIPPLE_MM,
   BASELINE_SWELL_MM,
   LINE_TILT,
+  letterVariation,
   lineDriftMm,
   penLifted,
   smoothNoise,
@@ -169,5 +172,66 @@ describe('letter variety', () => {
     expect(share(8)).toBeGreaterThan(0.1);
     expect(share(8)).toBeLessThan(0.16);
     expect(share(3)).toBeLessThan(0.05);
+  });
+});
+
+describe('a word on its line', () => {
+  it('sits a little higher or lower, the same for all its letters', () => {
+    const rises = Array.from(
+      { length: 40 },
+      (_, index) =>
+        letterContext(0, { index: 1, length: 4 }, `word-${index}`).riseBias ??
+        0,
+    );
+    expect(Math.max(...rises)).toBeGreaterThan(WORD_RISE_SPREAD / 2);
+    expect(Math.min(...rises)).toBeLessThan(-WORD_RISE_SPREAD / 2);
+    for (const rise of rises)
+      expect(Math.abs(rise)).toBeLessThanOrEqual(WORD_RISE_SPREAD);
+    // every letter of one word gets the same rise
+    expect(letterContext(0, { index: 0, length: 4 }, 'w').riseBias).toBe(
+      letterContext(0, { index: 3, length: 4 }, 'w').riseBias,
+    );
+    // and the letter moves with it
+    const up = letterVariation(
+      'k',
+      1000,
+      { x: 0, y: 0 },
+      {
+        amount: 0,
+        scaleBias: 0,
+        shearBias: 0,
+        riseBias: -0.02,
+      },
+    )({ x: 0, y: 0 });
+    expect(up.y).toBeCloseTo(-20, 6);
+  });
+});
+
+describe('a letter at the edge of the sheet', () => {
+  const bounds = { minX: 30, minY: 20, maxX: 195, maxY: 277 };
+  it('moves back inside when it sticks out a little', () => {
+    expect(
+      edgeNudge(
+        [
+          { xMm: 29.4, yMm: 100 },
+          { xMm: 33, yMm: 103 },
+        ],
+        bounds,
+      ),
+    ).toEqual({ xMm: expect.closeTo(0.6, 6), yMm: 0 });
+    expect(edgeNudge([{ xMm: 195.5, yMm: 277.2 }], bounds)).toEqual({
+      xMm: expect.closeTo(-0.5, 6),
+      yMm: expect.closeTo(-0.2, 6),
+    });
+  });
+  it('stays where it is inside the sheet or far past it', () => {
+    expect(edgeNudge([{ xMm: 40, yMm: 100 }], bounds)).toEqual({
+      xMm: 0,
+      yMm: 0,
+    });
+    expect(edgeNudge([{ xMm: 20, yMm: 100 }], bounds)).toEqual({
+      xMm: 0,
+      yMm: 0,
+    });
   });
 });
