@@ -81,3 +81,46 @@ describe('slips of the pen', () => {
     expect(withSlips(short)).toBe(short);
   });
 });
+
+describe('slips of the pen in English', () => {
+  const struckIn = (text: string) =>
+    withSlips(paragraph(text)).runs.filter((run) => run.struck !== undefined);
+
+  it('slips in English words too, and keeps the text', () => {
+    const text = Array.from(
+      { length: SLIP_EVERY_WORDS * 30 },
+      () => 'yesterday',
+    ).join(' ');
+    const runs = withSlips(paragraph(text)).runs;
+    const struck = runs.filter((run) => run.struck !== undefined);
+    expect(struck.length).toBeGreaterThan(0);
+    for (const run of struck)
+      if (run.struck === 'line')
+        // a false start or the last letter doubled, never a Russian «ь»
+        expect('yesterday'.includes(run.text)).toBe(true);
+    expect(
+      runs
+        .filter((run) => run.struck === undefined || run.struck === 'insert')
+        .map((run) => run.text)
+        .join('')
+        .replace(/ {2,}/g, ' '),
+    ).toBe(text);
+  });
+
+  it('never slips in abbreviations, code, addresses or contractions', () => {
+    for (const word of [
+      'GITHUB',
+      'getUserName',
+      'user_name',
+      'example.com',
+      'mail@domain',
+      "couldn't",
+      'path/to/folder',
+    ])
+      expect(
+        struckIn(
+          Array.from({ length: SLIP_EVERY_WORDS * 30 }, () => word).join(' '),
+        ),
+      ).toHaveLength(0);
+  });
+});

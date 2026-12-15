@@ -72,6 +72,28 @@ function share(text: string): number {
 }
 
 const VOWELS = 'аеёиоуыэюяАЕЁИОУЫЭЮЯ';
+const LATIN = /^[A-Za-z]+$/;
+/** Apostrophes of English contractions (don't, it’s). */
+const APOSTROPHES = "'’";
+
+/**
+ * Whether a Latin word in running text is an ordinary English word a hand
+ * may slip on: not an abbreviation (NASA), not code (getUserName), not part
+ * of an address (example.com, user@mail, path/to) or of a contraction
+ * (couldn't).
+ */
+function latinSlipAllowed(text: string, at: number, word: string): boolean {
+  if (!/^[A-Z]?[a-z]+$/.test(word)) return false;
+  const before = text[at - 1] ?? '';
+  const after = text[at + word.length] ?? '';
+  const afterNext = text[at + word.length + 1] ?? '';
+  if (/[\p{L}\p{N}_@/\\.#$-]/u.test(before) || APOSTROPHES.includes(before))
+    return false;
+  if (/[_@/\\(]/.test(after)) return false;
+  // «couldn't», «example.com», «v1.2»: something runs on after the mark
+  if (/['’.:-]/.test(after) && /[\p{L}\p{N}]/u.test(afterNext)) return false;
+  return true;
+}
 
 /** The runs that write `word` with a slip of the pen of a kind chosen by `key`. */
 function slip(
@@ -108,9 +130,11 @@ function slip(
         text(word),
       ];
     case 'extra': {
-      // «ь» after a consonant at the end, or a letter doubled, struck out
+      // «ь» after a consonant at the end, or a letter doubled, struck out;
+      // an English word gets its last letter doubled
       const last = word.at(-1)!;
-      const extra = VOWELS.includes(last) || last === 'ь' ? last : 'ь';
+      const extra =
+        LATIN.test(word) || VOWELS.includes(last) || last === 'ь' ? last : 'ь';
       return [text(word), text(extra, 'line')];
     }
     case 'missed': {
@@ -153,7 +177,8 @@ export function withSlips(block: NormalizedParagraph): NormalizedParagraph {
     }
     let rest = run.text;
     let offset = 0;
-    const words = /[А-ЯЁа-яё]+/g;
+    // Russian and English words; a word of mixed letters is neither
+    const words = /[А-ЯЁа-яё]+|[A-Za-z]+/g;
     let match: RegExpExecArray | null;
     while ((match = words.exec(run.text)) !== null) {
       const word = match[0];
@@ -162,7 +187,8 @@ export function withSlips(block: NormalizedParagraph): NormalizedParagraph {
         word.length < SLIP_MIN_LETTERS ||
         share(key) >= 1 / SLIP_EVERY_WORDS ||
         // a word run on into digits or Latin (a name, a version) is left be
-        /[\p{L}\p{N}]/u.test(run.text[match.index + word.length] ?? '')
+        /[\p{L}\p{N}]/u.test(run.text[match.index + word.length] ?? '') ||
+        (LATIN.test(word) && !latinSlipAllowed(run.text, match.index, word))
       )
         continue;
       const at = match.index - offset;
