@@ -95,6 +95,14 @@ export const HAND_FIT_MAX_TIGHTEN_EM = 0.05;
 export const HAND_FIT_MAX_PRINT_LETTER_EM = 0.1;
 /** The gap between words is at least this many gaps between letters. */
 export const WORD_TO_LETTER_GAP = 2.5;
+/**
+ * An apostrophe inside a word (I'm, don't, it’s) hangs above the letters: a
+ * hand writes the next letter under its tail, not a whole letter gap after
+ * it, or the word falls apart («I'  m»): the next letter starts this share
+ * of the apostrophe's ink width after its left edge, with no gap of its own.
+ */
+export const APOSTROPHE_TUCK_SHARE = 0.4;
+const APOSTROPHES = new Set([...`'’`]);
 /** The fitted space between words is never narrower than this (em). */
 export const HAND_FIT_MIN_WORD_EM = 0.05;
 
@@ -935,7 +943,19 @@ export class PageLayoutEngine {
               );
               placements.push({ character, placed });
               if (character !== ' ') right = Math.max(right, placed.right);
-              cursor = placed.nextCursor;
+              const tucked =
+                APOSTROPHES.has(character) &&
+                placed.join === null &&
+                index > 0 &&
+                /\p{L}/u.test(pieceCharacters[index - 1]!) &&
+                next !== undefined &&
+                /\p{L}/u.test(next);
+              cursor = tucked
+                ? Math.min(
+                    placed.nextCursor,
+                    cursor + APOSTROPHE_TUCK_SHARE * (placed.right - cursor),
+                  )
+                : placed.nextCursor;
               previous = placed.join;
             }
             return { placements, right, nextCursor: cursor };
