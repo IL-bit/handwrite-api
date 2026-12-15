@@ -58,7 +58,7 @@ function docx(text: string): ValidatedDocx {
   };
 }
 
-function lines(text: string): string[] {
+function layoutOf(text: string) {
   const input: CompilationInput = {
     schemaVersion: 1,
     compilationId: 'compilation-1',
@@ -80,13 +80,17 @@ function lines(text: string): string[] {
     compilerConfiguration: { id: 'config-1', version: 1, checksum: 'c' },
     createdAt: '2026-11-19T00:00:00.000Z',
   };
-  const layout = new PageLayoutEngine().layout(
+  return new PageLayoutEngine().layout(
     new DocumentNormalizer().normalize(docx(text), 'a'.repeat(64)),
     createPrototypeHandwritingAsset(),
     DEFAULT_COMPILER_CONFIGURATION,
     input,
     false,
   );
+}
+
+function lines(text: string): string[] {
+  const layout = layoutOf(text);
   const byLine = new Map<string, LayoutGlyph[]>();
   for (const page of layout.pages)
     for (const glyph of page.glyphs) {
@@ -142,5 +146,30 @@ describe('line breaking', () => {
     expect(result.length).toBeGreaterThan(1);
     expect(result.some((line) => line.includes('-'))).toBe(false);
     for (const line of result) expect(line.length % 12).toBe(0);
+  });
+});
+
+describe('English contractions', () => {
+  it('writes the letter after an apostrophe under its tail', () => {
+    const asset = createPrototypeHandwritingAsset();
+    const box = (character: string) =>
+      asset.glyphs.find((glyph) => glyph.unicodeSequence === character)!
+        .boundingBox;
+    const ink = (glyph: LayoutGlyph) => {
+      const scale = glyph.heightMm / asset.unitsPerEm;
+      const { minX, maxX } = box(glyph.character);
+      return {
+        left: glyph.xMm + minX * scale,
+        right: glyph.xMm + maxX * scale,
+      };
+    };
+    const [i, plainM, , apostrophe, tuckedM] =
+      layoutOf("Im I'm").pages[0]!.glyphs;
+    expect(apostrophe!.character).toBe("'");
+    // letters apart keep their gap; after an apostrophe the next letter
+    // starts under it, not a whole letter gap after it («I'  m»)
+    expect(ink(plainM!).left - ink(i!).right).toBeGreaterThan(0);
+    expect(ink(tuckedM!).left).toBeLessThan(ink(apostrophe!).right);
+    expect(ink(tuckedM!).left).toBeGreaterThan(ink(apostrophe!).left);
   });
 });
