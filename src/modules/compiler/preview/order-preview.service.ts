@@ -21,6 +21,7 @@ import { STORAGE_PORT, type StoragePort } from '../../storage/storage.port.js';
 import { DocxValidatorService } from '../../document-processing/docx-validator.service.js';
 import {
   mediaFormatOf,
+  type MediaFormat,
   pageGeometryForMedia,
 } from '../../document-processing/paper-size.js';
 import { plotterMarginsFor } from '../compilation-application.service.js';
@@ -60,11 +61,24 @@ export interface OrderPagePreview {
   png: Buffer;
   /** Name of the handwriting the picture is written with. */
   handwritingName: string;
-  /** The order has no handwriting yet: a catalog one was used. */
+  /** The order's handwriting is absent or not ready: a catalog one was used. */
   defaultHandwriting: boolean;
+  /** Sheet the page is drawn on, for the client. */
+  pageFormat: string;
   pageCount: number;
   /** What the pen writes differently from Word, for the client. */
   notes: string[];
+}
+
+/** The sheet of the picture in the client's words. */
+export function previewPageFormat(
+  mediaFormat: MediaFormat,
+  sizeMm: { width: number; height: number },
+): string {
+  if (mediaFormat === 'A5') {
+    return `A5, в клетку (показана область письма ${sizeMm.width} × ${sizeMm.height} мм, поля листа — за её краем)`;
+  }
+  return Math.max(sizeMm.width, sizeMm.height) > 300 ? 'A3' : 'A4';
 }
 
 function warningCount(warnings: CompilationWarning[], code: string): number {
@@ -176,6 +190,7 @@ export class OrderPreviewService {
       where: { id: orderId },
       include: {
         selectedMediaType: { select: { code: true, metadata: true } },
+        handwritingProfile: { select: { status: true } },
       },
     });
     if (order === null) return null;
@@ -198,7 +213,16 @@ export class OrderPreviewService {
     });
     if (analysis === null || analysis.pageCount === null) return null;
 
-    const font = await this.handwritingFor(order.handwritingProfileId);
+    const ownFont =
+      order.handwritingProfileId === null
+        ? null
+        : await this.handwritingFor(order.handwritingProfileId);
+    // a custom handwriting still being prepared has no letters to draw yet
+    const useDefault =
+      ownFont === null &&
+      (order.handwritingProfile === null ||
+        order.handwritingProfile.status === HandwritingProfileStatus.DRAFT);
+    const font = useDefault ? await this.handwritingFor(null) : ownFont;
     if (font === null) return null;
     const configurationRecord =
       await this.prisma.compilerConfigurationVersion.findFirst({
@@ -303,7 +327,11 @@ export class OrderPreviewService {
       return {
         png,
         handwritingName: font.name,
-        defaultHandwriting: order.handwritingProfileId === null,
+        defaultHandwriting: useDefault,
+        pageFormat: previewPageFormat(
+          mediaFormatOf(mediaMetadata),
+          firstPage.sizeMm,
+        ),
         pageCount: layout.pages.length,
         notes: previewNotes(layout.warnings),
       };

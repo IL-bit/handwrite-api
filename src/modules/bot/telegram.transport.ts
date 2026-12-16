@@ -307,6 +307,25 @@ export class TelegramTransport
 
     try {
       const responseSourceMessageId = getSourceMessageId(update);
+      // A picture that comes with a new screen goes above it, so the buttons
+      // stay at the bottom of the chat. The screen must appear regardless.
+      const photoFirst =
+        response?.photo !== undefined &&
+        response.text !== undefined &&
+        response.presentation === 'new-screen';
+      if (photoFirst && response?.photo !== undefined) {
+        try {
+          await this.sendResponsePhoto(response.chatId, response.photo);
+        } catch {
+          this.logger.warn(
+            {
+              ...getSafeUpdateMetadata(update),
+              errorCode: 'TELEGRAM_PHOTO_SEND_FAILED',
+            },
+            'Telegram photo delivery failed',
+          );
+        }
+      }
       if (response?.text !== undefined) {
         const options = {
           ...(response.parseMode === undefined
@@ -400,19 +419,8 @@ export class TelegramTransport
               ),
         );
       }
-      if (response?.photo !== undefined) {
-        await this.bot.telegram.sendPhoto(
-          response.chatId,
-          Buffer.isBuffer(response.photo.body)
-            ? Input.fromBuffer(response.photo.body, response.photo.filename)
-            : Input.fromReadableStream(
-                response.photo.body,
-                response.photo.filename,
-              ),
-          response.photo.caption === undefined
-            ? undefined
-            : { caption: response.photo.caption },
-        );
+      if (response?.photo !== undefined && !photoFirst) {
+        await this.sendResponsePhoto(response.chatId, response.photo);
       }
       // A typed answer to a step (a date, a hash, a DOCX, a payment
       // screenshot) has done its job once the next screen replaced the
@@ -448,6 +456,20 @@ export class TelegramTransport
         'Telegram response delivery failed',
       );
     }
+  }
+
+  private async sendResponsePhoto(
+    chatId: string,
+    photo: NonNullable<BotResponse['photo']>,
+  ): Promise<void> {
+    if (this.bot === undefined) return;
+    await this.bot.telegram.sendPhoto(
+      chatId,
+      Buffer.isBuffer(photo.body)
+        ? Input.fromBuffer(photo.body, photo.filename)
+        : Input.fromReadableStream(photo.body, photo.filename),
+      photo.caption === undefined ? undefined : { caption: photo.caption },
+    );
   }
 
   private async deactivateKeyboard(

@@ -386,7 +386,6 @@ interface OrderFlowData {
   analysisId?: string;
   categories?: ContentCategory[];
   categoryIndex?: number;
-  handwritingPending?: boolean;
 }
 
 class InvalidTelegramUpdateError extends Error {}
@@ -11715,34 +11714,48 @@ export class BotService {
       media.id,
       `tg:${update.updateId.toString()}:media`,
     );
-    await this.setSession(
-      user.id,
-      BotSessionState.AWAITING_DOCUMENT,
-      session.orderId,
-      undefined,
-      {},
-    );
-    return this.screen(
+    return this.continueAfterChoice(
       update,
-      `<b>Оформление · документ</b>\n\n${media.kind === OrderMediaType.CLIENT_NOTEBOOK ? 'Для этого варианта потребуется передать носитель до запуска производства. Бот отдельно согласует время и место.\n\n' : ''}${BOT_MESSAGES.ORDER_DOCUMENT}\n\nПроверь оформление, поля и размер страницы. После загрузки бот проверит структуру и количество страниц.`,
-      navigationKeyboard(
-        [
-          [
-            {
-              text: '📝 Как оформить Word',
-              callback_data: BOT_CALLBACKS.WORD_GUIDE,
-            },
-          ],
-          [
-            {
-              text: '✖️ Отменить',
-              callback_data: BOT_CALLBACKS.ORDER_CANCEL,
-            },
-          ],
-        ],
-        BOT_CALLBACKS.ORDER_BACK_MEDIA,
-      ),
+      user,
+      session.orderId,
+      media.kind === OrderMediaType.CLIENT_NOTEBOOK
+        ? 'Для этого варианта потребуется передать носитель до запуска производства. Бот отдельно согласует время и место.'
+        : null,
     );
+  }
+
+  /**
+   * The next step after the media or the handwriting was chosen. With an
+   * analysed document the preview is sent again: the same file now looks
+   * different (another format or another hand).
+   */
+  private async continueAfterChoice(
+    update: ParsedBotUpdate,
+    user: User,
+    orderId: string,
+    notice: string | null,
+  ): Promise<BotResponse> {
+    const summary = await this.orders?.getSummary(user, orderId);
+    const response = await this.resolveOrderStep(
+      update,
+      user,
+      orderId,
+      summary,
+    );
+    const screen =
+      notice === null || response.text === undefined
+        ? response
+        : { ...response, text: `${notice}\n\n${response.text}` };
+    if (
+      summary?.analysisStatus !== 'COMPLETED' ||
+      summary.handwritingProfileId === null
+    ) {
+      return screen;
+    }
+    const photo = await this.orderPreviewPhoto(orderId);
+    return photo === null
+      ? screen
+      : { ...screen, photo, presentation: 'new-screen' };
   }
 
   private async showHandwritingSelection(
@@ -11776,10 +11789,8 @@ export class BotService {
       orderBy: { createdAt: 'desc' },
       select: { id: true, contentSummary: true },
     });
-    if (analysis === null) {
-      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
-    }
-    const summary = this.record(analysis.contentSummary);
+    // the handwriting is chosen before the document: no analysis yet
+    const summary = this.record(analysis?.contentSummary);
     const categories = Array.isArray(summary?.contentCategories)
       ? summary.contentCategories.filter(
           (category): category is ContentCategory =>
@@ -11790,9 +11801,9 @@ export class BotService {
       : [];
     const nextFlow: OrderFlowData = {
       ...flow,
-      analysisId: analysis.id,
-      categories,
-      categoryIndex: 0,
+      ...(analysis === null
+        ? {}
+        : { analysisId: analysis.id, categories, categoryIndex: 0 }),
     };
     await this.setSession(
       user.id,
@@ -11808,21 +11819,28 @@ export class BotService {
         '',
         '<b>Системные шрифты</b> — Inter, затем Montserrat.',
         '<b>Мои шрифты</b> — готовые и уже отправленные на ручную подготовку.',
+        '',
+        analysis === null
+          ? 'Дальше пришлёшь DOCX — и увидишь свою работу этим почерком на выбранном листе.'
+          : 'После выбора пришлём предпросмотр твоей работы этим почерком.',
       ].join('\n'),
-      navigationKeyboard([
-        ...profiles.map((profile) => [
-          {
-            text: `${profile.ownerId === null ? '✍️' : '👤'} ${profile.name}${profile.status === HandwritingProfileStatus.ACTIVE ? '' : ' · готовится'} · ×${profile.coefficient.replace('.', ',')}${profile.setupPriceKgs === undefined ? '' : profile.setupAlreadyPaid ? ' · подготовка оплачена' : ` · подготовка ${surchargeLabel(profile.setupPriceKgs)}`}`,
-            callback_data: `order:h:${profile.id}`,
-          },
-        ]),
+      navigationKeyboard(
         [
-          {
-            text: '✖️ Отменить',
-            callback_data: BOT_CALLBACKS.ORDER_CANCEL,
-          },
+          ...profiles.map((profile) => [
+            {
+              text: `${profile.ownerId === null ? '✍️' : '👤'} ${profile.name}${profile.status === HandwritingProfileStatus.ACTIVE ? '' : ' · готовится'} · ×${profile.coefficient.replace('.', ',')}${profile.setupPriceKgs === undefined ? '' : profile.setupAlreadyPaid ? ' · подготовка оплачена' : ` · подготовка ${surchargeLabel(profile.setupPriceKgs)}`}`,
+              callback_data: `order:h:${profile.id}`,
+            },
+          ]),
+          [
+            {
+              text: '✖️ Отменить',
+              callback_data: BOT_CALLBACKS.ORDER_CANCEL,
+            },
+          ],
         ],
-      ]),
+        BOT_CALLBACKS.ORDER_BACK_MEDIA,
+      ),
     );
   }
 
@@ -11839,10 +11857,6 @@ export class BotService {
     ) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
-    const flow = this.orderFlowData(session.flowData);
-    if (flow.analysisId === undefined) {
-      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
-    }
     await this.orders.selectHandwriting(
       user,
       session.orderId,
@@ -11854,22 +11868,18 @@ export class BotService {
     const selected = profiles.find(
       (profile) => profile.id === handwritingProfileId,
     );
-    const nextFlow = {
-      ...flow,
-      handwritingProfileId,
-      handwritingPending:
-        selected?.type === HandwritingProfileType.CUSTOM &&
-        selected.status !== HandwritingProfileStatus.ACTIVE,
-    };
     // the style follows the handwriting: joined letters always write «пропись»
-    await this.setSession(
-      user.id,
-      BotSessionState.AWAITING_TOOL,
+    const pending =
+      selected?.type === HandwritingProfileType.CUSTOM &&
+      selected.status !== HandwritingProfileStatus.ACTIVE;
+    return this.continueAfterChoice(
+      update,
+      user,
       session.orderId,
-      undefined,
-      nextFlow,
+      pending
+        ? '<b>⏳ Сначала подготовим ваш шрифт</b>\nЗаказ можно оформить и оплатить, но производство начнётся только после проверки шрифта. Окончательный срок подтверждается после готовности.'
+        : null,
     );
-    return this.showToolSelection(update, user, session.orderId, nextFlow);
   }
 
   private async chooseWritingStyle(
@@ -11885,21 +11895,10 @@ export class BotService {
     ) {
       return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
     }
-    const flow = this.orderFlowData(session.flowData);
-    if (flow.analysisId === undefined) {
-      return this.acknowledge(update, BOT_MESSAGES.STALE_SCREEN);
-    }
     // the buttons are no longer shown: the style follows the handwriting, so a
-    // tap on an old screen only moves the order on to the tool
+    // tap on an old screen only moves the order on to the next step
     void writingStyle;
-    await this.setSession(
-      user.id,
-      BotSessionState.AWAITING_TOOL,
-      session.orderId,
-      undefined,
-      flow,
-    );
-    return this.showToolSelection(update, user, session.orderId, flow);
+    return this.resolveOrderStep(update, user, session.orderId);
   }
 
   private async showToolSelection(
@@ -11948,7 +11947,7 @@ export class BotService {
     }
     return this.screen(
       update,
-      `<b>Оформление · инструменты ${index + 1}/${categories.length}</b>\n\n${flow.handwritingPending === true ? '<b>⏳ Сначала подготовим ваш шрифт</b>\nЗаказ можно оформить и оплатить, но производство начнётся только после проверки шрифта. Окончательный срок подтверждается после готовности.\n\n' : ''}<b>${TOOL_CATEGORY_LABELS[category!]}</b>\nВыбери доступный инструмент. Доплата применяется только к категориям, реально найденным в DOCX.`,
+      `<b>Оформление · инструменты ${index + 1}/${categories.length}</b>\n\n<b>${TOOL_CATEGORY_LABELS[category!]}</b>\nВыбери доступный инструмент. Доплата применяется только к категориям, реально найденным в DOCX.`,
       navigationKeyboard([
         ...tools.map((tool) => [
           {
@@ -12367,7 +12366,7 @@ export class BotService {
   /**
    * Single "next step" resolver (D4). The step is derived from DB facts only;
    * the session (state + flowData) is rebuilt here and old flowData is never
-   * trusted. Order: tariff -> media -> DOCX -> analysis gates -> handwriting
+   * trusted. Order: tariff -> media -> handwriting -> DOCX -> analysis gates
    * -> tools -> deadline -> urgency -> offered quote -> reserve + quote.
    */
   private async resolveOrderStep(
@@ -12412,6 +12411,10 @@ export class BotService {
         {},
       );
       return this.mediaResponse(update);
+    }
+    if (summary.handwritingProfileId === null) {
+      // before the document: its preview is written with this handwriting
+      return this.showHandwritingSelection(update, user, orderId, {});
     }
     if (
       summary.fileName === null ||
@@ -12610,15 +12613,6 @@ export class BotService {
         ),
       };
       if (flow.categoryIndex === -1) flow.categoryIndex = categories.length;
-      if (summary.handwritingProfileId === null) {
-        const selection = await this.showHandwritingSelection(
-          update,
-          user,
-          orderId,
-          flow,
-        );
-        return { ...selection, text: `${text}\n\n${selection.text ?? ''}` };
-      }
       await this.setSession(
         user.id,
         BotSessionState.AWAITING_TOOL,
@@ -12626,7 +12620,36 @@ export class BotService {
         undefined,
         flow,
       );
-      return this.showToolSelection(update, user, orderId, flow);
+      const next = await this.showToolSelection(update, user, orderId, flow);
+      // the first screen after the analysis: its summary and the way to look
+      // at the work again or write it with another hand
+      return categories.length === 0 || analysis.toolSelections.length > 0
+        ? next
+        : {
+            ...next,
+            text: `${text}\n\n${next.text ?? ''}`,
+            keyboard: {
+              inline_keyboard: [
+                ...(this.orderPreview === undefined
+                  ? []
+                  : [
+                      [
+                        {
+                          text: '👁 Пример страницы',
+                          callback_data: `order:preview:${orderId}`,
+                        },
+                      ],
+                    ]),
+                [
+                  {
+                    text: '✍️ Другой почерк',
+                    callback_data: BOT_CALLBACKS.ORDER_CHANGE_HANDWRITING,
+                  },
+                ],
+                ...(next.keyboard?.inline_keyboard ?? []),
+              ],
+            },
+          };
     }
     return this.reply(update, BOT_MESSAGES.ORDER_DOCUMENT);
   }
@@ -12634,7 +12657,7 @@ export class BotService {
   private documentUploadScreen(update: ParsedBotUpdate): BotResponse {
     return this.screen(
       update,
-      `<b>Оформление · документ</b>\n\n${BOT_MESSAGES.ORDER_DOCUMENT}\n\nПроверь оформление, поля и размер страницы. После загрузки бот проверит структуру и количество страниц.`,
+      `<b>Оформление · документ</b>\n\n${BOT_MESSAGES.ORDER_DOCUMENT}\n\nПроверь оформление, поля и размер страницы. После загрузки бот проверит документ и пришлёт предпросмотр первой страницы выбранным почерком.`,
       navigationKeyboard(
         [
           [
@@ -12650,7 +12673,7 @@ export class BotService {
             },
           ],
         ],
-        BOT_CALLBACKS.ORDER_BACK_MEDIA,
+        BOT_CALLBACKS.ORDER_CHANGE_HANDWRITING,
       ),
     );
   }
@@ -12692,6 +12715,9 @@ export class BotService {
     ) {
       return this.recoverOrderFlow(update, user);
     }
+    if (kind === 'handwriting') {
+      return this.showHandwritingSelection(update, user, draft.id, {});
+    }
     const analysis = await this.prisma.documentAnalysis.findFirst({
       where: {
         orderId: draft.id,
@@ -12716,7 +12742,7 @@ export class BotService {
       categories,
       categoryIndex: 0,
     };
-    if (kind === 'handwriting' || draft.handwritingProfileId === null) {
+    if (draft.handwritingProfileId === null) {
       return this.showHandwritingSelection(update, user, draft.id, flow);
     }
     await this.setSession(
@@ -13134,12 +13160,14 @@ export class BotService {
   private previewCaption(preview: {
     handwritingName: string;
     defaultHandwriting: boolean;
+    pageFormat: string;
     pageCount: number;
     notes: string[];
   }): string {
     return [
       '👁 Так будет выглядеть первая страница твоей работы.',
-      `Почерк: ${preview.handwritingName}${preview.defaultHandwriting ? ' (пример — свой почерк выберешь дальше)' : ''}.`,
+      `Почерк: ${preview.handwritingName}${preview.defaultHandwriting ? ' (пример: твой почерк ещё не готов или не выбран)' : ''}.`,
+      `Формат: ${preview.pageFormat}.`,
       `Всего страниц после переноса: ${preview.pageCount}.`,
       ...preview.notes,
       'Плоттер пишет настоящей синей ручкой; живой почерк немного отличается от строки к строке.',
@@ -15482,9 +15510,6 @@ export class BotService {
       ...(typeof data.categoryIndex === 'number' &&
       Number.isSafeInteger(data.categoryIndex)
         ? { categoryIndex: data.categoryIndex }
-        : {}),
-      ...(typeof data.handwritingPending === 'boolean'
-        ? { handwritingPending: data.handwritingPending }
         : {}),
     };
   }

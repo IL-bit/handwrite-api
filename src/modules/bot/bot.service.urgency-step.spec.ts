@@ -112,6 +112,9 @@ function createHarness(
     toolsSelected?: boolean;
     createQuote?: () => Promise<unknown>;
     reserve?: () => Promise<unknown>;
+    /** No DOCX yet: the order is still before the document step. */
+    noDocument?: boolean;
+    preview?: () => Promise<unknown>;
   } = {},
 ) {
   const deadline = futureDeadline();
@@ -238,14 +241,21 @@ function createHarness(
       ),
     },
     documentAnalysis: {
-      findFirst: asyncFn(() => ({
-        id: 'analysis-1',
-        contentSummary: { contentCategories: ['MAIN_TEXT'], embeddedImages: 0 },
-        paperSizes: [{ name: 'A4' }],
-        warnings: [],
-        drawingAssessments: [],
-        toolSelections: state.toolSelections,
-      })),
+      findFirst: asyncFn(() =>
+        options.noDocument === true
+          ? null
+          : {
+              id: 'analysis-1',
+              contentSummary: {
+                contentCategories: ['MAIN_TEXT'],
+                embeddedImages: 0,
+              },
+              paperSizes: [{ name: 'A4' }],
+              warnings: [],
+              drawingAssessments: [],
+              toolSelections: state.toolSelections,
+            },
+      ),
     },
     invoice: { findFirst: asyncFn(() => null) },
   };
@@ -285,8 +295,8 @@ function createHarness(
       mediaTypeId: state.order.mediaTypeId,
       tariffVersionId: state.order.tariffVersionId,
       handwritingProfileId: state.order.handwritingProfileId,
-      fileName: 'notes.docx',
-      analysisStatus: 'COMPLETED',
+      fileName: options.noDocument === true ? null : 'notes.docx',
+      analysisStatus: options.noDocument === true ? null : 'COMPLETED',
       pageCount: 2,
       hasA3: false,
       a3Accepted: false,
@@ -307,6 +317,13 @@ function createHarness(
         invalidate();
       },
     ),
+    selectMedia: asyncFn(
+      (_user: unknown, _orderId: string, mediaTypeId: string) => {
+        state.order.mediaTypeId = mediaTypeId;
+        state.order.version += 1;
+        invalidate();
+      },
+    ),
     selectTool: asyncFn(
       (_user: unknown, _orderId: string, input: { category: string }) => {
         state.toolSelections.push({ category: input.category });
@@ -321,6 +338,20 @@ function createHarness(
     getPricingRulesSnapshot: asyncFn(() => ({
       published: { rules: { urgencyCoefficients: { STANDARD: '1' } } },
     })),
+    listPricedMediaTypes: asyncFn(() => [
+      {
+        id: 'media-a4',
+        kind: 'SEPARATE_SHEETS',
+        displayName: 'Листы A4',
+        priceKgs: '0',
+      },
+      {
+        id: 'media-a5',
+        kind: 'CLIENT_NOTEBOOK',
+        displayName: 'Тетрадь A5',
+        priceKgs: '0',
+      },
+    ]),
     listPricedHandwritingProfiles: asyncFn(() => [
       {
         id: 'hw-inter',
@@ -392,6 +423,8 @@ function createHarness(
     ),
   };
 
+  const renderFirstPage = asyncFn(options.preview ?? (() => null));
+
   const service = new BotService(
     prisma as never,
     users as never,
@@ -414,10 +447,24 @@ function createHarness(
     undefined,
     pricingApplication as never,
     capacity as never,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (options.preview === undefined ? undefined : { renderFirstPage }) as never,
   );
 
   return {
     service,
+    renderFirstPage,
     state,
     deadline,
     orders,
@@ -432,6 +479,89 @@ function keyboardText(response: { keyboard?: unknown } | null): string {
 }
 
 describe('BotService order urgency step', () => {
+  const previewOf = (pageFormat: string) => () =>
+    Promise.resolve({
+      png: Buffer.from('png'),
+      handwritingName: 'Inter',
+      defaultHandwriting: false,
+      pageFormat,
+      pageCount: 3,
+      notes: [],
+    });
+
+  it('asks for the font after the media and before the DOCX', async () => {
+    const harness = createHarness({
+      session: { state: 'AWAITING_MEDIA' },
+      order: { mediaTypeId: null, handwritingProfileId: null },
+      toolsSelected: false,
+      noDocument: true,
+      preview: previewOf('A5, в клетку'),
+    });
+
+    const font = await harness.service.process(
+      callback('order:media:media-a5'),
+    );
+    expect(font?.text).toContain('передать носитель');
+    expect(font?.text).toContain('выбор шрифта');
+    expect(harness.state.session?.state).toBe('AWAITING_HANDWRITING');
+
+    const document = await harness.service.process(
+      callback('order:h:hw-inter'),
+    );
+    expect(document?.text).toContain('Оформление · документ');
+    expect(document?.photo).toBeUndefined();
+    expect(harness.renderFirstPage).not.toHaveBeenCalled();
+    expect(harness.state.session?.state).toBe('AWAITING_DOCUMENT');
+
+    // back from the document: another font can be chosen
+    const back = await harness.service.process(
+      callback(BOT_CALLBACKS.ORDER_CHANGE_HANDWRITING),
+    );
+    expect(back?.text).toContain('выбор шрифта');
+  });
+
+  it('sends the preview again when the font or the media of an analysed DOCX changes', async () => {
+    const harness = createHarness({
+      session: { state: 'AWAITING_TOOL' },
+      toolsSelected: false,
+      preview: previewOf('A5, в клетку'),
+    });
+
+    await harness.service.process(
+      callback(BOT_CALLBACKS.ORDER_CHANGE_HANDWRITING),
+    );
+    const font = await harness.service.process(callback('order:h:hw-inter'));
+    expect(font?.photo?.caption).toContain('Почерк: Inter.');
+    expect(font?.photo?.caption).toContain('Формат: A5, в клетку.');
+    expect(font?.presentation).toBe('new-screen');
+    expect(font?.text).toContain('Анализ документа');
+    expect(font?.text).toContain('инструменты 1/1');
+    expect(keyboardText(font)).toContain(`order:preview:${ORDER_ID}`);
+    expect(keyboardText(font)).toContain(
+      BOT_CALLBACKS.ORDER_CHANGE_HANDWRITING,
+    );
+
+    await harness.service.process(callback(BOT_CALLBACKS.ORDER_BACK_MEDIA));
+    const media = await harness.service.process(
+      callback('order:media:media-a5'),
+    );
+    expect(media?.photo).toBeDefined();
+    expect(harness.renderFirstPage).toHaveBeenCalledTimes(2);
+  });
+
+  it('goes on without a picture when the preview cannot be drawn', async () => {
+    const harness = createHarness({
+      session: { state: 'AWAITING_HANDWRITING' },
+      toolsSelected: false,
+      preview: () => Promise.resolve(null),
+    });
+    const response = await harness.service.process(
+      callback('order:h:hw-inter'),
+    );
+    expect(response?.photo).toBeUndefined();
+    expect(response?.text).toContain('инструменты 1/1');
+  });
+
   it('goes DOCX → font → tools → deadline → standard urgency → quote', async () => {
     const harness = createHarness({
       session: {
