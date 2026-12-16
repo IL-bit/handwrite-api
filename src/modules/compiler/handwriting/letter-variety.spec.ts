@@ -8,7 +8,14 @@ import {
   varyLoops,
   WORD_RISE_SPREAD,
 } from './letter-variety.js';
-import { edgeNudge } from './handwriting-engine.js';
+import {
+  LIFT_GAP_MIN_MM,
+  LIFT_GAP_SHARE,
+  LIFT_JOIN_MIN_MM,
+  clampOnSheet,
+  edgeNudge,
+  liftedJoin,
+} from './handwriting-engine.js';
 import {
   BASELINE_RIPPLE_MM,
   BASELINE_SWELL_MM,
@@ -165,13 +172,54 @@ describe('letter variety', () => {
     }
   });
 
-  it('lifts the pen in about one join of eight in long words', () => {
+  it('lifts the pen in about one join of three in long words', () => {
     const ids = Array.from({ length: 4000 }, (_, index) => `glyph:${index}`);
     const share = (length: number) =>
       ids.filter((id) => penLifted('seed', id, length)).length / ids.length;
-    expect(share(8)).toBeGreaterThan(0.1);
-    expect(share(8)).toBeLessThan(0.16);
-    expect(share(3)).toBeLessThan(0.05);
+    expect(share(8)).toBeGreaterThan(0.26);
+    expect(share(8)).toBeLessThan(0.34);
+    expect(share(3)).toBeGreaterThan(0.07);
+    expect(share(3)).toBeLessThan(0.13);
+  });
+});
+
+describe('a lifted join', () => {
+  const join = [
+    { xMm: 0, yMm: 0 },
+    { xMm: 1, yMm: 0 },
+    { xMm: 2, yMm: 0 },
+    { xMm: 3, yMm: 0 },
+  ];
+
+  it('leaves out the start of the join and keeps its end on the letter', () => {
+    const lifted = liftedJoin(join);
+    expect(lifted[0]!.xMm).toBeCloseTo(
+      Math.max(LIFT_GAP_MIN_MM, LIFT_GAP_SHARE * 3),
+    );
+    expect(lifted.at(-1)).toEqual({ xMm: 3, yMm: 0 });
+  });
+
+  it('is left out whole when little of it would stay', () => {
+    expect(
+      liftedJoin([
+        { xMm: 0, yMm: 0 },
+        { xMm: LIFT_GAP_MIN_MM + LIFT_JOIN_MIN_MM / 2, yMm: 0 },
+      ]),
+    ).toEqual([]);
+  });
+});
+
+describe('a join at the edge of the sheet', () => {
+  it('is drawn along the edge', () => {
+    const bounds = { minX: 30, minY: 20, maxX: 195, maxY: 277 };
+    expect(clampOnSheet(bounds)({ xMm: 195.6, yMm: 19 })).toEqual({
+      xMm: 195,
+      yMm: 20,
+    });
+    expect(clampOnSheet(bounds)({ xMm: 100, yMm: 100 })).toEqual({
+      xMm: 100,
+      yMm: 100,
+    });
   });
 });
 
