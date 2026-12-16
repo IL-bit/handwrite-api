@@ -101,6 +101,73 @@ export function edgeNudge(
     yMm: along(minY, maxY, bounds.minY, bounds.maxY),
   };
 }
+
+/**
+ * Pulls a point that lies no more than `EDGE_SNAP_MM` past `bounds` back
+ * onto the edge; a point further out is left for the bounds check.
+ */
+export function snapOnSheet(bounds: Bounds): (point: Point) => Point {
+  return (point) =>
+    point.xMm < bounds.minX - EDGE_SNAP_MM ||
+    point.xMm > bounds.maxX + EDGE_SNAP_MM ||
+    point.yMm < bounds.minY - EDGE_SNAP_MM ||
+    point.yMm > bounds.maxY + EDGE_SNAP_MM
+      ? point
+      : {
+          xMm: Math.min(bounds.maxX, Math.max(bounds.minX, point.xMm)),
+          yMm: Math.min(bounds.maxY, Math.max(bounds.minY, point.yMm)),
+        };
+}
+
+/**
+ * A join runs between the ink of two letters that are already on the
+ * sheet; where its curve (or the end of a tail moved with its letter)
+ * still reaches past the edge, it is drawn along the edge.
+ */
+export function clampOnSheet(bounds: Bounds): (point: Point) => Point {
+  return (point) => ({
+    xMm: Math.min(bounds.maxX, Math.max(bounds.minX, point.xMm)),
+    yMm: Math.min(bounds.maxY, Math.max(bounds.minY, point.yMm)),
+  });
+}
+
+/** Share of a join left out where the pen is lifted inside a word ... */
+export const LIFT_GAP_SHARE = 0.4;
+/** ... but never less than this, so the gap shows under the pen (mm). */
+export const LIFT_GAP_MIN_MM = 1;
+/** A lifted join shorter than this after the gap is left out whole (mm). */
+export const LIFT_JOIN_MIN_MM = 0.3;
+
+/**
+ * The join after a pen lift: its start is left out, so the letters stay
+ * where they were laid out (no wide gap inside the word) but the line
+ * breaks as it does where a hand lifts the pen. Empty when little is left.
+ */
+export function liftedJoin(points: readonly Point[]): Point[] {
+  const lengths = [0];
+  for (let index = 1; index < points.length; index += 1)
+    lengths.push(
+      lengths[index - 1]! +
+        Math.hypot(
+          points[index]!.xMm - points[index - 1]!.xMm,
+          points[index]!.yMm - points[index - 1]!.yMm,
+        ),
+    );
+  const total = lengths.at(-1) ?? 0;
+  const gap = Math.max(LIFT_GAP_MIN_MM, LIFT_GAP_SHARE * total);
+  if (total - gap < LIFT_JOIN_MIN_MM) return [];
+  const at = lengths.findIndex((length) => length > gap);
+  const before = points[at - 1]!;
+  const after = points[at]!;
+  const share = (gap - lengths[at - 1]!) / (lengths[at]! - lengths[at - 1]!);
+  return [
+    {
+      xMm: before.xMm + (after.xMm - before.xMm) * share,
+      yMm: before.yMm + (after.yMm - before.yMm) * share,
+    },
+    ...points.slice(at),
+  ];
+}
 /** Height of a band in which two neighbouring letters are kept apart (em). */
 export const LETTER_BAND_EM = 0.05;
 /** A join never runs further back (left) than this (em): the pen is lifted. */
@@ -1662,7 +1729,7 @@ export class HandwritingEngine {
               pageNumber: page.pageNumber,
               dependencyKey: placement.dependencyKey,
               toolId: placement.toolId,
-              points,
+              points: points.map(clampOnSheet(page.printableBounds)),
               reversible: false,
               closed: false,
               written: true,
@@ -1688,7 +1755,7 @@ export class HandwritingEngine {
           let entry =
             written?.entry === undefined ? null : toSheet(written.entry);
           // the lead-in starts at the height of the tail (as laid out)
-          if (entry !== null && !lifted) {
+          if (entry !== null) {
             const cut = cutLeadIn(
               sheetStrokes,
               entry,
@@ -1711,7 +1778,6 @@ export class HandwritingEngine {
           }
           if (
             entry !== null &&
-            !lifted &&
             Math.hypot(
               entry.xMm - previousExit.xMm,
               entry.yMm - previousExit.yMm,
@@ -1736,20 +1802,25 @@ export class HandwritingEngine {
             });
             if (!inside(points, page.printableBounds))
               points = connectorPoints(previousExit, entry);
-            const connector: Polyline = {
-              sourceId: `${placement.id}:connector`,
-              sourceReference: placement.sourceReference,
-              category: placement.category,
-              pageNumber: page.pageNumber,
-              dependencyKey: placement.dependencyKey,
-              toolId: placement.toolId,
-              points,
-              reversible: !penHand,
-              closed: false,
-              written: true,
-            };
-            this.assertInsideBounds(connector, page.printableBounds);
-            group.strokes.push(connector);
+            // a lifted pen comes down again on the way to the letter: the
+            // start of the join is left out, the letters keep their places
+            if (lifted) points = liftedJoin(points);
+            if (points.length > 1) {
+              const connector: Polyline = {
+                sourceId: `${placement.id}:connector`,
+                sourceReference: placement.sourceReference,
+                category: placement.category,
+                pageNumber: page.pageNumber,
+                dependencyKey: placement.dependencyKey,
+                toolId: placement.toolId,
+                points: points.map(clampOnSheet(page.printableBounds)),
+                reversible: !penHand,
+                closed: false,
+                written: true,
+              };
+              this.assertInsideBounds(connector, page.printableBounds);
+              group.strokes.push(connector);
+            }
           }
         }
         previousExit =
@@ -1840,16 +1911,7 @@ export class HandwritingEngine {
     // A letter at the very edge of the sheet may come out a hair past it
     // (smoothing, a blend of two samples wider than the laid-out one): it
     // is pulled back onto the edge. Anything further out is a real error.
-    const onSheet = (point: Point): Point =>
-      point.xMm < bounds.minX - EDGE_SNAP_MM ||
-      point.xMm > bounds.maxX + EDGE_SNAP_MM ||
-      point.yMm < bounds.minY - EDGE_SNAP_MM ||
-      point.yMm > bounds.maxY + EDGE_SNAP_MM
-        ? point
-        : {
-            xMm: Math.min(bounds.maxX, Math.max(bounds.minX, point.xMm)),
-            yMm: Math.min(bounds.maxY, Math.max(bounds.minY, point.yMm)),
-          };
+    const onSheet = snapOnSheet(bounds);
     const points = simplifyPoints(
       (traced && !closed ? smoothTrace(sheet) : sheet).map(onSheet),
       GLYPH_SIMPLIFY_MM,
