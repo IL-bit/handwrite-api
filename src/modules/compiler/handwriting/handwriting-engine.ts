@@ -101,6 +101,35 @@ export function edgeNudge(
     yMm: along(minY, maxY, bounds.minY, bounds.maxY),
   };
 }
+
+/**
+ * Pulls a point that lies no more than `EDGE_SNAP_MM` past `bounds` back
+ * onto the edge; a point further out is left for the bounds check.
+ */
+export function snapOnSheet(bounds: Bounds): (point: Point) => Point {
+  return (point) =>
+    point.xMm < bounds.minX - EDGE_SNAP_MM ||
+    point.xMm > bounds.maxX + EDGE_SNAP_MM ||
+    point.yMm < bounds.minY - EDGE_SNAP_MM ||
+    point.yMm > bounds.maxY + EDGE_SNAP_MM
+      ? point
+      : {
+          xMm: Math.min(bounds.maxX, Math.max(bounds.minX, point.xMm)),
+          yMm: Math.min(bounds.maxY, Math.max(bounds.minY, point.yMm)),
+        };
+}
+
+/**
+ * A join runs between the ink of two letters that are already on the
+ * sheet; where its curve (or the end of a tail moved with its letter)
+ * still reaches past the edge, it is drawn along the edge.
+ */
+export function clampOnSheet(bounds: Bounds): (point: Point) => Point {
+  return (point) => ({
+    xMm: Math.min(bounds.maxX, Math.max(bounds.minX, point.xMm)),
+    yMm: Math.min(bounds.maxY, Math.max(bounds.minY, point.yMm)),
+  });
+}
 /** Height of a band in which two neighbouring letters are kept apart (em). */
 export const LETTER_BAND_EM = 0.05;
 /** A join never runs further back (left) than this (em): the pen is lifted. */
@@ -1662,7 +1691,7 @@ export class HandwritingEngine {
               pageNumber: page.pageNumber,
               dependencyKey: placement.dependencyKey,
               toolId: placement.toolId,
-              points,
+              points: points.map(clampOnSheet(page.printableBounds)),
               reversible: false,
               closed: false,
               written: true,
@@ -1743,7 +1772,7 @@ export class HandwritingEngine {
               pageNumber: page.pageNumber,
               dependencyKey: placement.dependencyKey,
               toolId: placement.toolId,
-              points,
+              points: points.map(clampOnSheet(page.printableBounds)),
               reversible: !penHand,
               closed: false,
               written: true,
@@ -1840,16 +1869,7 @@ export class HandwritingEngine {
     // A letter at the very edge of the sheet may come out a hair past it
     // (smoothing, a blend of two samples wider than the laid-out one): it
     // is pulled back onto the edge. Anything further out is a real error.
-    const onSheet = (point: Point): Point =>
-      point.xMm < bounds.minX - EDGE_SNAP_MM ||
-      point.xMm > bounds.maxX + EDGE_SNAP_MM ||
-      point.yMm < bounds.minY - EDGE_SNAP_MM ||
-      point.yMm > bounds.maxY + EDGE_SNAP_MM
-        ? point
-        : {
-            xMm: Math.min(bounds.maxX, Math.max(bounds.minX, point.xMm)),
-            yMm: Math.min(bounds.maxY, Math.max(bounds.minY, point.yMm)),
-          };
+    const onSheet = snapOnSheet(bounds);
     const points = simplifyPoints(
       (traced && !closed ? smoothTrace(sheet) : sheet).map(onSheet),
       GLYPH_SIMPLIFY_MM,
