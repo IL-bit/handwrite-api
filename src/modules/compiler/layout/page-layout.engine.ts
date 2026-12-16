@@ -102,6 +102,12 @@ export const WORD_TO_LETTER_GAP = 2.5;
  * of the apostrophe's ink width after its left edge, with no gap of its own.
  */
 export const APOSTROPHE_TUCK_SHARE = 0.4;
+/**
+ * The space between two words is this share wider or narrower than the
+ * hand's usual one, a new amount each time: on written pages the gaps
+ * between words of one line differ by about a fifth either way.
+ */
+export const WORD_GAP_SPREAD = 0.25;
 const APOSTROPHES = new Set([...`'’`]);
 /** The fitted space between words is never narrower than this (em). */
 export const HAND_FIT_MIN_WORD_EM = 0.05;
@@ -177,8 +183,12 @@ const TABLE_CELL_PADDING_Y_MM = 1;
 /** A single line in Word is about 1.15 of the font size (Times, Calibri). */
 const WORD_SINGLE_LINE_EM = 1.15;
 const MM_PER_PT = 25.4 / 72;
-/** A gap between words, in lowercase letter heights (about one «о»). */
-export const WORD_GAP_X_HEIGHTS = 1;
+/**
+ * A gap between words, in lowercase letter heights. Measured on written
+ * pages (Russian notebook pages and English lines), hands leave between
+ * words about one and a half to two letters «о»; one read as typed.
+ */
+export const WORD_GAP_X_HEIGHTS = 1.5;
 
 interface Point {
   xMm: number;
@@ -590,7 +600,19 @@ export class PageLayoutEngine {
         };
       }
       if (variant === undefined) {
-        const advance = advanceFor(character, metrics);
+        // a hand never leaves two gaps between words alike
+        const advance =
+          character === ' '
+            ? advanceFor(character, metrics) *
+              (1 +
+                WORD_GAP_SPREAD *
+                  ((samplePick(
+                    `${input.sourceSha256}:gap:${lineTopY.toFixed(2)}:${cursor.toFixed(2)}`,
+                  ) /
+                    0xffffffff) *
+                    2 -
+                    1))
+            : advanceFor(character, metrics);
         // Ink may reach past the advance (a dot written at the right of
         // its cell): the line wraps on whichever ends further right.
         const inkRight =

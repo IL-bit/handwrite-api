@@ -69,6 +69,38 @@ function inside(points: readonly Point[], bounds: Bounds): boolean {
 export const LETTER_GAP_EM = 0.015;
 /** Least gap between the ink of two print letters of a word (em). */
 export const PRINT_LETTER_GAP_EM = 0.035;
+/** How far past the printable area (mm) a letter line is pulled back onto it. */
+export const EDGE_SNAP_MM = 0.5;
+/** Farthest a letter is moved back onto the sheet (mm); past it is an error. */
+export const EDGE_NUDGE_MAX_MM = 3;
+
+/** The shift that brings points that stick out a little back inside `bounds`. */
+export function edgeNudge(
+  points: readonly Point[],
+  bounds: { minX: number; minY: number; maxX: number; maxY: number },
+): Point {
+  if (points.length === 0) return { xMm: 0, yMm: 0 };
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const point of points) {
+    minX = Math.min(minX, point.xMm);
+    maxX = Math.max(maxX, point.xMm);
+    minY = Math.min(minY, point.yMm);
+    maxY = Math.max(maxY, point.yMm);
+  }
+  const along = (low: number, high: number, from: number, to: number) => {
+    // wider than the room: left as it is, the bounds check reports it
+    if (high - low > to - from) return 0;
+    const shift = low < from ? from - low : high > to ? to - high : 0;
+    return Math.abs(shift) <= EDGE_NUDGE_MAX_MM ? shift : 0;
+  };
+  return {
+    xMm: along(minX, maxX, bounds.minX, bounds.maxX),
+    yMm: along(minY, maxY, bounds.minY, bounds.maxY),
+  };
+}
 /** Height of a band in which two neighbouring letters are kept apart (em). */
 export const LETTER_BAND_EM = 0.05;
 /** A join never runs further back (left) than this (em): the pen is lifted. */
@@ -1435,6 +1467,21 @@ export class HandwritingEngine {
                 }
               : shape;
         }
+        {
+          // A varied letter at the edge of the sheet (a stroke shifted, a
+          // loop widened, a blend of two samples) may reach a little past
+          // it even unvaried: it moves back inside as a whole.
+          const placed = toSheet;
+          const nudge = edgeNudge(
+            sourceStrokes.flatMap((stroke) => stroke.points.map(placed)),
+            page.printableBounds,
+          );
+          if (nudge.xMm !== 0 || nudge.yMm !== 0)
+            toSheet = (point) => {
+              const sheet = placed(point);
+              return { xMm: sheet.xMm + nudge.xMm, yMm: sheet.yMm + nudge.yMm };
+            };
+        }
         const sheetStrokes = sourceStrokes.map((stroke) =>
           stroke.points.map(toSheet),
         );
@@ -1790,13 +1837,21 @@ export class HandwritingEngine {
     reversible: boolean,
   ): Polyline {
     const bounds = page.printableBounds;
-    const points = simplifyPoints(
-      traced && !closed
-        ? smoothTrace(sheet).map((point) => ({
+    // A letter at the very edge of the sheet may come out a hair past it
+    // (smoothing, a blend of two samples wider than the laid-out one): it
+    // is pulled back onto the edge. Anything further out is a real error.
+    const onSheet = (point: Point): Point =>
+      point.xMm < bounds.minX - EDGE_SNAP_MM ||
+      point.xMm > bounds.maxX + EDGE_SNAP_MM ||
+      point.yMm < bounds.minY - EDGE_SNAP_MM ||
+      point.yMm > bounds.maxY + EDGE_SNAP_MM
+        ? point
+        : {
             xMm: Math.min(bounds.maxX, Math.max(bounds.minX, point.xMm)),
             yMm: Math.min(bounds.maxY, Math.max(bounds.minY, point.yMm)),
-          }))
-        : sheet,
+          };
+    const points = simplifyPoints(
+      (traced && !closed ? smoothTrace(sheet) : sheet).map(onSheet),
       GLYPH_SIMPLIFY_MM,
     );
     const polyline: Polyline = {

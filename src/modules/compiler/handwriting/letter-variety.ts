@@ -27,6 +27,8 @@ export interface LetterContext {
   scaleBias: number;
   /** Added to the letter's lean (shear, x per unit of height). */
   shearBias: number;
+  /** Moves the letter down (+) or up (-) on its line (share of the em). */
+  riseBias?: number;
 }
 
 export const NEUTRAL_CONTEXT: LetterContext = {
@@ -68,8 +70,14 @@ export function fatigue(pageNumber: number, pageShare: number): number {
  * more or less than its neighbours (share of the em / shear): `wordKey`
  * names the word, so all its letters change together.
  */
-export const WORD_SCALE_SPREAD = 0.035;
+export const WORD_SCALE_SPREAD = 0.07;
 export const WORD_LEAN_SPREAD = 0.05;
+/**
+ * ... and sits a little higher or lower than the line under it (share of
+ * the em): measured on written pages, the feet of words scatter around
+ * the line of the row about twice as much as a ruler-straight row.
+ */
+export const WORD_RISE_SPREAD = 0.035;
 
 export function letterContext(
   fatigueShare: number,
@@ -79,10 +87,12 @@ export function letterContext(
   let amount = 1 + FATIGUE_SPREAD * fatigueShare;
   let scaleBias = FATIGUE_GROWTH * fatigueShare;
   let shearBias = FATIGUE_LEAN * fatigueShare;
+  let riseBias = 0;
   if (wordKey !== undefined) {
-    const [scale = 0, lean = 0] = spread(`${wordKey}:word`, 2);
+    const [scale = 0, lean = 0, rise = 0] = spread(`${wordKey}:word`, 3);
     scaleBias += WORD_SCALE_SPREAD * scale;
     shearBias += WORD_LEAN_SPREAD * lean;
+    riseBias = WORD_RISE_SPREAD * rise;
   }
   if (word !== undefined && word.length > 1) {
     if (word.index === 0) amount *= WORD_START_CARE;
@@ -94,7 +104,9 @@ export function letterContext(
       scaleBias -= WORD_END_SHRINK;
     }
   }
-  return { amount, scaleBias, shearBias };
+  return riseBias === 0
+    ? { amount, scaleBias, shearBias }
+    : { amount, scaleBias, shearBias, riseBias };
 }
 
 /** Largest change of a loop's size (share of the loop). */

@@ -91,12 +91,12 @@ export const BASELINE_SWELL_LENGTH_MM = 55;
 export const BASELINE_RIPPLE_MM = 0.12;
 export const BASELINE_RIPPLE_LENGTH_MM = 14;
 /** Largest tilt of a whole line (rise per mm of run). */
-export const LINE_TILT = 0.006;
+export const LINE_TILT = 0.01;
 /**
  * A hand never starts every line on one vertical: the start of a line
  * wanders by up to this much (mm) to the right or left of the margin.
  */
-export const LINE_START_SPREAD_MM = 1.6;
+export const LINE_START_SPREAD_MM = 2.4;
 /** Over this run from the margin (mm) the start shift fades out. */
 export const LINE_START_FADE_MM = 50;
 /** Up/down shift of a whole line, so line gaps differ (mm). */
@@ -316,7 +316,8 @@ export function letterVariation(
   const amount = context.amount;
   const k = 1 + LETTER_SCALE_SPREAD * amount * scale + context.scaleBias;
   const s = LETTER_SHEAR_SPREAD * amount * shear + context.shearBias;
-  const dy = LETTER_RISE_SPREAD * amount * rise * unitsPerEm;
+  const dy =
+    (LETTER_RISE_SPREAD * amount * rise + (context.riseBias ?? 0)) * unitsPerEm;
   const bend = SHAPE_BEND_EM * amount * unitsPerEm;
   // a wave about one letter long, along a direction of its own
   const bendFrequencyY = (2 * Math.PI) / (unitsPerEm * (0.9 + 0.3 * by));

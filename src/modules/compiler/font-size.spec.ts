@@ -22,6 +22,7 @@ import {
 } from './layout/notebook-grid.js';
 import {
   PageLayoutEngine,
+  WORD_GAP_SPREAD,
   WORD_GAP_X_HEIGHTS,
 } from './layout/page-layout.engine.js';
 
@@ -205,13 +206,16 @@ describe('text size from DOCX (w:sz)', () => {
 });
 
 describe('layout by text size', () => {
-  it('leaves about one lowercase letter between words', () => {
+  it('leaves about one and a half lowercase letters between words', () => {
     const second = (text: string) =>
       layout(document(`<w:p>${sized(28, text)}</w:p>`)).pages[0]!.glyphs.filter(
         (glyph) => glyph.character === 'а',
       )[1]!.xMm;
     const gapMm = second('а а') - second('аа');
-    expect(gapMm).toBeCloseTo(WORD_GAP_X_HEIGHTS * fit('а', 10).xHeightMm, 6);
+    // each gap is the hand's usual one, a share wider or narrower
+    const usualMm = WORD_GAP_X_HEIGHTS * fit('а', 10).xHeightMm;
+    expect(gapMm).toBeGreaterThanOrEqual(usualMm * (1 - WORD_GAP_SPREAD));
+    expect(gapMm).toBeLessThanOrEqual(usualMm * (1 + WORD_GAP_SPREAD));
   });
   it('sizes the hand by its ink: lowercase letters in Word proportion to the line', () => {
     const glyphs = layout(document(`<w:p>${sized(28, 'аа')}</w:p>`)).pages[0]!
@@ -298,5 +302,29 @@ describe('layout by text size', () => {
       }
     }
     expect(pages.every((page) => page.glyphs.length > 0)).toBe(true);
+  });
+});
+
+describe('gaps between words', () => {
+  it('are never two alike, and keep near the usual gap', () => {
+    const glyphs = layout(
+      document(
+        `<w:p>${sized(28, Array.from({ length: 12 }, () => 'а').join(' '))}</w:p>`,
+      ),
+    ).pages[0]!.glyphs;
+    const line = glyphs.filter(
+      (glyph) => glyph.baselineYMm === glyphs[0]!.baselineYMm,
+    );
+    const gaps = line
+      .slice(1)
+      .map((glyph, index) => glyph.xMm - line[index]!.xMm);
+    expect(new Set(gaps.map((gap) => gap.toFixed(3))).size).toBeGreaterThan(
+      gaps.length / 2,
+    );
+    const mean = gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length;
+    for (const gap of gaps) {
+      expect(gap).toBeGreaterThan(mean * (1 - 2 * WORD_GAP_SPREAD));
+      expect(gap).toBeLessThan(mean * (1 + 2 * WORD_GAP_SPREAD));
+    }
   });
 });
