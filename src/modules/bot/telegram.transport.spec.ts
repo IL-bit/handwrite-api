@@ -245,6 +245,33 @@ describe('TelegramTransport', () => {
     expect(telegram.deleteMessage).not.toHaveBeenCalled();
   });
 
+  it('sends the picture above its new screen, and the screen even without it', async () => {
+    const { transport, telegram } = createTransport({
+      process: jest.fn().mockResolvedValue({
+        chatId: '42',
+        text: 'Следующий шаг',
+        presentation: 'new-screen',
+        photo: { body: Buffer.from('png'), filename: 'p.png', caption: 'A5' },
+      }),
+    });
+    const sent: string[] = [];
+    telegram.sendPhoto = jest.fn().mockImplementation(() => {
+      sent.push('photo');
+      return Promise.resolve({});
+    });
+    telegram.sendMessage = jest.fn().mockImplementation(() => {
+      sent.push('screen');
+      return Promise.resolve({ message_id: 91 });
+    });
+
+    await transport.handleWebhookUpdate(urgencyCallback);
+    expect(sent).toEqual(['photo', 'screen']);
+
+    telegram.sendPhoto = jest.fn().mockRejectedValue(new Error('too big'));
+    await transport.handleWebhookUpdate({ ...urgencyCallback, update_id: 14 });
+    expect(sent).toEqual(['photo', 'screen', 'screen']);
+  });
+
   it('delivers a toast-only acknowledgement instead of swallowing it', async () => {
     const { transport, telegram } = createTransport({
       process: jest.fn().mockResolvedValue({
