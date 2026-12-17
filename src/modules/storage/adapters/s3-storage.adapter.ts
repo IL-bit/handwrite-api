@@ -30,8 +30,7 @@ export class S3StorageAdapter implements StoragePort {
     this.client = new S3Client({
       region: region ?? 'us-east-1',
       endpoint: config.get('STORAGE_ENDPOINT', { infer: true }),
-      forcePathStyle:
-        config.get('STORAGE_ENDPOINT', { infer: true }) !== undefined,
+      forcePathStyle: config.get('STORAGE_FORCE_PATH_STYLE', { infer: true }),
       ...(accessKeyId !== undefined && secretAccessKey !== undefined
         ? { credentials: { accessKeyId, secretAccessKey } }
         : {}),

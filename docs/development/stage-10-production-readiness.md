@@ -281,6 +281,7 @@ STORAGE_REGION=<provider-region>
 STORAGE_ENDPOINT=<https-endpoint-if-required>
 STORAGE_ACCESS_KEY_ID=<scoped-access-key>
 STORAGE_SECRET_ACCESS_KEY=<scoped-secret>
+STORAGE_FORCE_PATH_STYLE=false
 ```
 
 Владелец создаёт private bucket и credentials с минимальными правами только на необходимый bucket/prefix. Если provider использует workload identity/credential chain, static key variables удаляются.

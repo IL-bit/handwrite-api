@@ -33,6 +33,7 @@
 | `STORAGE_ENDPOINT`                       |                 нет | AWS endpoint          | Endpoint альтернативного provider                                                                 |
 | `STORAGE_ACCESS_KEY_ID`                  |                 нет | credential chain      | Static access key; только вместе с secret                                                         |
 | `STORAGE_SECRET_ACCESS_KEY`              |                 нет | credential chain      | Static secret; скрывается в логах                                                                 |
+| `STORAGE_FORCE_PATH_STYLE`               |                 нет | `false`               | `true` только для MinIO и других path-style S3; Railway buckets требуют `false`                   |
 | `LIBREOFFICE_PATH`                       |                 нет | `soffice`             | Путь к LibreOffice CLI                                                                            |
 | `LIBREOFFICE_TIMEOUT_MS`                 |                 нет | `90000`               | Timeout renderer process                                                                          |
 | `COMPILER_WORKER_ENABLED`                |                 нет | `true`                | Включает PostgreSQL-backed compilation worker                                                     |
@@ -82,7 +83,7 @@
 
 Для локальной разработки задать `TELEGRAM_ENABLED=true`, token, admin ID и `TELEGRAM_TRANSPORT=polling`. Запускать только один polling process на один token. Nest lifecycle останавливает polling при штатном завершении.
 
-Production допускает только `webhook`. `TELEGRAM_WEBHOOK_URL` должен вести на `https://<host>/telegram/webhook`, а Railway secret `TELEGRAM_WEBHOOK_SECRET` — совпадать с `secret_token`, переданным Telegram API `setWebhook`. Приложение проверяет заголовок `X-Telegram-Bot-Api-Secret-Token`. Webhook регистрируется отдельным ручным или deployment step после deploy; приложение не вызывает `setWebhook` при старте, поэтому несколько instances не перезаписывают настройку. Token и secret следует передавать в этот step из secret manager, не сохранять в файле или shell history.
+Production допускает только `webhook`. `TELEGRAM_WEBHOOK_URL` должен вести на `https://<host>/telegram/webhook`, а Railway secret `TELEGRAM_WEBHOOK_SECRET` — совпадать с `secret_token`, переданным Telegram API `setWebhook`. Приложение проверяет заголовок `X-Telegram-Bot-Api-Secret-Token`. Приложение само вызывает `setWebhook` при старте с этими URL и secret; ошибка регистрации пишется в лог и не останавливает запуск. Все instances с одним token должны иметь одинаковые URL и secret, иначе они перезапишут настройку друг друга.
 
 `TELEGRAM_ENABLED=false` используется для migrations и тестов без внешнего Telegram API. В production включённый bot с polling, HTTP webhook URL или коротким/недопустимым secret останавливает запуск. JSON body ограничен 256 KiB; webhook дополнительно ограничен 600 принятыми запросами в минуту на instance, а команды пользователя — 10 updates за 10 секунд. Эти in-memory limits защищают от случайного спама, но не являются распределённой гарантией; при горизонтальном масштабировании лимит настраивается также на Railway proxy или переносится в общее хранилище.
 

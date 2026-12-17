@@ -65,9 +65,9 @@ Invoke-RestMethod 'https://<public-domain>/health/ready'
 
 ### 2. Зарегистрировать webhook
 
-Приложение намеренно не вызывает `setWebhook` при старте. Регистрация выполняется отдельным административным шагом после успешного deploy.
+При `TELEGRAM_TRANSPORT=webhook` приложение само вызывает `setWebhook` при каждом старте. В логах должно появиться `Telegram webhook registered`.
 
-Запустите локально в PowerShell. Ввод через secure prompt не оставляет token и secret в истории команд:
+Если вместо этого записан `TELEGRAM_WEBHOOK_REGISTRATION_FAILED`, проверьте token и URL и перезапустите сервис либо зарегистрируйте webhook вручную: запустите локально в PowerShell. Ввод через secure prompt не оставляет token и secret в истории команд:
 
 ```powershell
 $secureToken = Read-Host 'Telegram bot token' -AsSecureString
@@ -322,7 +322,7 @@ Remove-Variable secureToken, botToken, body
 3. Сохранить безопасные логи, deployment ID, время инцидента и затронутые публичные ID.
 4. Следовать [incident-response.md](incident-response.md).
 
-Для восстановления исправьте причину, выполните deploy, дождитесь успешного `/health/ready`, повторно зарегистрируйте webhook и проведите smoke-проверку. Не используйте `drop_pending_updates=true` без отдельного решения владельца: это удаляет необработанные сообщения на стороне Telegram.
+Для восстановления исправьте причину, выполните deploy, дождитесь успешного `/health/ready` и записи `Telegram webhook registered` в логах и проведите smoke-проверку. Не используйте `drop_pending_updates=true` без отдельного решения владельца: это удаляет необработанные сообщения на стороне Telegram.
 
 ## Ротация секретов
 
@@ -330,11 +330,11 @@ Remove-Variable secureToken, botToken, body
 
 1. Сгенерировать новый secret длиной 32–256 символов из `A-Z`, `a-z`, `0-9`, `_`, `-`.
 2. Обновить `TELEGRAM_WEBHOOK_SECRET` в Railway и выполнить redeploy.
-3. Сразу вызвать `setWebhook` с тем же новым `secret_token`.
+3. Убедиться, что в логах есть `Telegram webhook registered`: приложение регистрирует новый secret при старте.
 4. Проверить `/start`, административный guard и `getWebhookInfo`.
 5. Удалить старое значение из утверждённого secret manager, если оно хранилось отдельно.
 
-Между шагами 2 и 3 возможна короткая пауза доставки с `401`; проводите ротацию в maintenance window.
+Во время redeploy возможна короткая пауза доставки с `401`; проводите ротацию в maintenance window.
 
 ### Bot token
 

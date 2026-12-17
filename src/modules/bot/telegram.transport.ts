@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
-import { Input, Telegraf } from 'telegraf';
+import { Input, Telegraf, TelegramError } from 'telegraf';
 import type { InlineKeyboardMarkup } from 'telegraf/types';
 import type { EnvironmentVariables } from '../../config/app.config.js';
 import {
@@ -181,6 +181,8 @@ export class TelegramTransport
 {
   private readonly enabled: boolean;
   private readonly transport: 'polling' | 'webhook';
+  private readonly webhookUrl?: string;
+  private readonly webhookSecret?: string;
   private readonly bot?: Telegraf;
   private pollingStarted = false;
   private notificationTimer?: NodeJS.Timeout;
@@ -195,6 +197,8 @@ export class TelegramTransport
   ) {
     this.enabled = config.get('TELEGRAM_ENABLED', { infer: true });
     this.transport = config.get('TELEGRAM_TRANSPORT', { infer: true });
+    this.webhookUrl = config.get('TELEGRAM_WEBHOOK_URL', { infer: true });
+    this.webhookSecret = config.get('TELEGRAM_WEBHOOK_SECRET', { infer: true });
     const token = config.get('TELEGRAM_BOT_TOKEN', { infer: true });
     this.adminTelegramId = config.get('TELEGRAM_ADMIN_ID', { infer: true });
 
@@ -224,6 +228,9 @@ export class TelegramTransport
       });
       this.pollingStarted = true;
       this.logger.info({ transport: 'polling' }, 'Telegram transport started');
+    } else {
+      // Not awaited: a slow Telegram API must not hold back the HTTP server.
+      void this.registerWebhook();
     }
     this.notificationTimer = setInterval(
       () => void this.runNotificationDelivery(),
@@ -240,6 +247,35 @@ export class TelegramTransport
     if (this.pollingStarted && this.bot !== undefined) {
       this.bot.stop(signal ?? 'application shutdown');
       this.pollingStarted = false;
+    }
+  }
+
+  private async registerWebhook(): Promise<void> {
+    if (
+      this.bot === undefined ||
+      this.webhookUrl === undefined ||
+      this.webhookSecret === undefined
+    ) {
+      return;
+    }
+    try {
+      await this.bot.telegram.setWebhook(this.webhookUrl, {
+        secret_token: this.webhookSecret,
+        allowed_updates: ['message', 'callback_query'],
+        drop_pending_updates: false,
+      });
+      this.logger.info({ transport: 'webhook' }, 'Telegram webhook registered');
+    } catch (error) {
+      // The error itself may carry the API URL with the bot token.
+      this.logger.error(
+        {
+          errorCode: 'TELEGRAM_WEBHOOK_REGISTRATION_FAILED',
+          ...(error instanceof TelegramError
+            ? { telegramErrorCode: error.code }
+            : {}),
+        },
+        'Telegram webhook registration failed',
+      );
     }
   }
 

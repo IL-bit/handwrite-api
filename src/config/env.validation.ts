@@ -46,6 +46,7 @@ export const ENVIRONMENT_VARIABLE_NAMES = [
   'STORAGE_ENDPOINT',
   'STORAGE_ACCESS_KEY_ID',
   'STORAGE_SECRET_ACCESS_KEY',
+  'STORAGE_FORCE_PATH_STYLE',
   'LIBREOFFICE_PATH',
   'LIBREOFFICE_TIMEOUT_MS',
   'PAYMENT_CARD_NUMBER',
@@ -585,6 +586,11 @@ export function validateEnvironment(
     STORAGE_ENDPOINT: storageEndpoint,
     STORAGE_ACCESS_KEY_ID: storageAccessKeyId,
     STORAGE_SECRET_ACCESS_KEY: storageSecretAccessKey,
+    STORAGE_FORCE_PATH_STYLE: readBoolean(
+      'STORAGE_FORCE_PATH_STYLE',
+      emptyAsUndefined(values.STORAGE_FORCE_PATH_STYLE),
+      false,
+    ),
     LIBREOFFICE_PATH: readOptionalString(values.LIBREOFFICE_PATH) ?? 'soffice',
     LIBREOFFICE_TIMEOUT_MS: readInteger(
       'LIBREOFFICE_TIMEOUT_MS',

@@ -51,6 +51,7 @@ export interface EnvironmentVariables {
   STORAGE_ENDPOINT?: string;
   STORAGE_ACCESS_KEY_ID?: string;
   STORAGE_SECRET_ACCESS_KEY?: string;
+  STORAGE_FORCE_PATH_STYLE: boolean;
   LIBREOFFICE_PATH: string;
   LIBREOFFICE_TIMEOUT_MS: number;
   PAYMENT_CARD_NUMBER?: string;

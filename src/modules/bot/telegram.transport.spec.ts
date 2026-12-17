@@ -1,4 +1,5 @@
 import { jest } from '@jest/globals';
+import type { Telegraf } from 'telegraf';
 import { BOT_MESSAGES } from './bot.constants.js';
 import { TelegramTransport } from './telegram.transport.js';
 
@@ -287,5 +288,78 @@ describe('TelegramTransport', () => {
       'callback-12',
       'Этот носитель сейчас недоступен.',
     );
+  });
+
+  describe('webhook registration on startup', () => {
+    const webhookUrl = 'https://example.com/telegram/webhook';
+    const webhookSecret = 'a_secure_random_webhook_secret_1234';
+
+    async function bootstrap(
+      transportMode: 'polling' | 'webhook',
+      setWebhook: () => Promise<true>,
+    ) {
+      const values: Record<string, unknown> = {
+        TELEGRAM_ENABLED: true,
+        TELEGRAM_TRANSPORT: transportMode,
+        TELEGRAM_BOT_TOKEN: 'placeholder',
+        TELEGRAM_WEBHOOK_URL: webhookUrl,
+        TELEGRAM_WEBHOOK_SECRET: webhookSecret,
+      };
+      const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+      const transport = new TelegramTransport(
+        { get: (key: string) => values[key] } as never,
+        {} as never,
+        logger as never,
+      );
+      const { bot } = transport as unknown as { bot: Telegraf };
+      const register = jest
+        .spyOn(bot.telegram, 'setWebhook')
+        .mockImplementation(setWebhook);
+      const launch = jest.spyOn(bot, 'launch').mockResolvedValue(undefined);
+      jest.spyOn(bot, 'stop').mockReturnValue(undefined);
+      await transport.onApplicationBootstrap();
+      await new Promise((resolve) => setImmediate(resolve));
+      transport.onApplicationShutdown();
+      return { register, launch, logger };
+    }
+
+    it('registers the URL with the secret the controller checks', async () => {
+      const { register, launch, logger } = await bootstrap('webhook', () =>
+        Promise.resolve(true),
+      );
+
+      expect(launch).not.toHaveBeenCalled();
+      expect(register).toHaveBeenCalledTimes(1);
+      expect(register).toHaveBeenCalledWith(webhookUrl, {
+        secret_token: webhookSecret,
+        allowed_updates: ['message', 'callback_query'],
+        drop_pending_updates: false,
+      });
+      expect(logger.info).toHaveBeenCalledWith(
+        { transport: 'webhook' },
+        'Telegram webhook registered',
+      );
+    });
+
+    it('does not register a webhook in polling mode', async () => {
+      const { register, launch } = await bootstrap('polling', () =>
+        Promise.resolve(true),
+      );
+
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect(register).not.toHaveBeenCalled();
+    });
+
+    it('keeps the app running and logs only a safe code on failure', async () => {
+      const { logger } = await bootstrap('webhook', () =>
+        Promise.reject(new Error('https://api.telegram.org/botTOKEN failed')),
+      );
+
+      expect(logger.error).toHaveBeenCalledWith(
+        { errorCode: 'TELEGRAM_WEBHOOK_REGISTRATION_FAILED' },
+        'Telegram webhook registration failed',
+      );
+      expect(logger.info).not.toHaveBeenCalled();
+    });
   });
 });

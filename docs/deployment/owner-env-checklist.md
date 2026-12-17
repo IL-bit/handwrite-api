@@ -41,6 +41,7 @@ Status means repository readiness, not that a Railway value already exists: `REA
 | `STORAGE_ENDPOINT`                         | non-AWS S3                 |       no | storage provider                    | MISSING  |
 | `STORAGE_ACCESS_KEY_ID`                    | static S3 credentials      |      yes | storage provider                    | MISSING  |
 | `STORAGE_SECRET_ACCESS_KEY`                | static S3 credentials      |      yes | storage provider                    | MISSING  |
+| `STORAGE_FORCE_PATH_STYLE`                 | path-style S3 (MinIO)      |       no | owner; `false` for Railway buckets  | OPTIONAL |
 | `LIBREOFFICE_PATH`                         | document analysis          |       no | Railway runtime image               | MISSING  |
 | `LIBREOFFICE_TIMEOUT_MS`                   | document analysis          |       no | owner after load test               | MISSING  |
 | `PAYMENT_CARD_NUMBER`                      | bootstrap only (v1 card)   |      yes | owner; then ⚙️ Способы оплаты       | OPTIONAL |

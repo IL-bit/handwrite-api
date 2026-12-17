@@ -15,5 +15,5 @@ Backend использует NestJS 12 и TypeScript 6. На момент реа
 
 - Нет зависимости от decorator/scene abstraction и нет in-memory session storage.
 - Polling корректно останавливается через Nest lifecycle.
-- Webhook принимается существующим HTTP server и защищён secret header; `setWebhook` выполняется отдельным deployment step.
+- Webhook принимается существующим HTTP server и защищён secret header; приложение вызывает `setWebhook` при старте (изменено 2026-12-17; раньше это был отдельный deployment step).
 - Совместимость `nestjs-telegraf` можно пересмотреть после официальной поддержки NestJS 12 и TypeScript 6, только если интеграция реально упростит код.

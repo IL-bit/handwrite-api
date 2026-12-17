@@ -29,6 +29,7 @@ describe('validateEnvironment', () => {
       STORAGE_ENDPOINT: undefined,
       STORAGE_ACCESS_KEY_ID: undefined,
       STORAGE_SECRET_ACCESS_KEY: undefined,
+      STORAGE_FORCE_PATH_STYLE: false,
       LIBREOFFICE_PATH: 'soffice',
       LIBREOFFICE_TIMEOUT_MS: 90_000,
       PAYMENT_CARD_NUMBER: undefined,
@@ -115,6 +116,18 @@ describe('validateEnvironment', () => {
         TELEGRAM_TRANSPORT: 'webhook',
       }),
     );
+  });
+
+  it('uses virtual-hosted S3 URLs unless path style is requested', () => {
+    expect(validateEnvironment(VALID_ENVIRONMENT)).toEqual(
+      expect.objectContaining({ STORAGE_FORCE_PATH_STYLE: false }),
+    );
+    expect(
+      validateEnvironment({
+        ...VALID_ENVIRONMENT,
+        STORAGE_FORCE_PATH_STYLE: 'true',
+      }),
+    ).toEqual(expect.objectContaining({ STORAGE_FORCE_PATH_STYLE: true }));
   });
 
   it('rejects polling in production when Telegram is enabled', () => {
