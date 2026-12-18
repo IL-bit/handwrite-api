@@ -77,13 +77,27 @@ export class S3StorageAdapter implements StoragePort {
     expectedSize?: number,
   ): Promise<void> {
     const bucket = this.requireBucket();
+    // S3 rejects a stream body without a known length («Stream of unknown
+    // length»). Streams built on the fly (the order ZIP) are buffered first.
+    let body: Readable | Buffer = stream;
+    let contentLength = expectedSize;
+    if (contentLength === undefined) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) {
+        chunks.push(
+          Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array),
+        );
+      }
+      body = Buffer.concat(chunks);
+      contentLength = body.length;
+    }
     await this.client.send(
       new PutObjectCommand({
         Bucket: bucket,
         Key: key,
-        Body: stream,
+        Body: body,
         ContentType: contentType,
-        ContentLength: expectedSize,
+        ContentLength: contentLength,
       }),
     );
   }

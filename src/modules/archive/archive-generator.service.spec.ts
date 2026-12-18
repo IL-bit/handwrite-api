@@ -42,8 +42,6 @@ describe('ArchiveGeneratorService', () => {
     generatorVersion: '1.0.0',
     orderId: 'order-id',
     orderPublicId: '00000000-0000-0000-0000-000000000001',
-    orderVersion: 5,
-    orderStatus: 'COMPLETED',
     compilationId: 'compilation-id',
     compilerVersion: 'compiler-1',
     productionJobIds: ['production-id'],
@@ -79,7 +77,6 @@ describe('ArchiveGeneratorService', () => {
         toolCode: null,
       },
     ],
-    events: [],
     warnings: [],
   };
 

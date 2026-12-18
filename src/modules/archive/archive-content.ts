@@ -64,8 +64,6 @@ export function buildArchiveReport(snapshot: ArchiveSourceSnapshot): string {
     '# Production archive report',
     '',
     `- Order: ${escapeMarkdown(snapshot.orderPublicId)}`,
-    `- Order version: ${snapshot.orderVersion}`,
-    `- Order status: ${snapshot.orderStatus}`,
     `- Compiler: ${escapeMarkdown(snapshot.compilerVersion)}`,
     `- Payment confirmed: ${snapshot.paymentConfirmed ? 'yes' : 'no'}`,
     `- Receipt included: no`,
@@ -74,13 +72,6 @@ export function buildArchiveReport(snapshot: ArchiveSourceSnapshot): string {
     '',
     `- Jobs: ${snapshot.productionJobIds.length}`,
     `- NC artifacts: ${snapshot.entries.filter((entry) => entry.kind === 'NC').length}`,
-    '',
-    '## Significant events',
-    '',
-    ...snapshot.events.map(
-      (event) =>
-        `- ${event.createdAt} — ${escapeMarkdown(event.type)} (${escapeMarkdown(event.actorKind)})`,
-    ),
   ];
   if (snapshot.warnings.length > 0) {
     lines.push(
@@ -119,8 +110,6 @@ export function buildArchiveManifest(input: {
       left.path.localeCompare(right.path),
     ),
     orderSummary: {
-      version: input.snapshot.orderVersion,
-      status: input.snapshot.orderStatus,
       paymentConfirmed: input.snapshot.paymentConfirmed,
     },
     productionSummary: {
@@ -153,7 +142,7 @@ export function parseArchiveManifest(value: unknown): ArchiveManifest {
     Number.isNaN(Date.parse(manifest.generatedAt)) ||
     !/^[a-f0-9]{64}$/.test(manifest.sourceSnapshotChecksum) ||
     !Array.isArray(manifest.entries) ||
-    manifest.orderSummary?.status !== 'COMPLETED' ||
+    typeof manifest.orderSummary?.paymentConfirmed !== 'boolean' ||
     manifest.receiptPolicy?.included !== false ||
     manifest.retentionPolicy?.startsAfterConfirmedDownload !== true ||
     manifest.retentionPolicy.hours !== 48
@@ -186,7 +175,6 @@ export function parseArchiveSnapshot(value: unknown): ArchiveSourceSnapshot {
     !Number.isSafeInteger(snapshot.schemaVersion) ||
     typeof snapshot.orderId !== 'string' ||
     typeof snapshot.orderPublicId !== 'string' ||
-    snapshot.orderStatus !== 'COMPLETED' ||
     typeof snapshot.compilerVersion !== 'string' ||
     !Array.isArray(snapshot.entries) ||
     snapshot.receiptIncluded !== false

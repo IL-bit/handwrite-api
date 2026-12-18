@@ -16,8 +16,6 @@ function snapshot(): ArchiveSourceSnapshot {
     generatorVersion: '1.0.0',
     orderId: 'order-id',
     orderPublicId: '00000000-0000-0000-0000-000000000001',
-    orderVersion: 4,
-    orderStatus: 'COMPLETED',
     compilationId: 'compilation-id',
     compilerVersion: 'compiler-1',
     productionJobIds: ['job-id'],
@@ -33,13 +31,6 @@ function snapshot(): ArchiveSourceSnapshot {
         sizeBytes: 4,
         pageNumber: null,
         toolCode: null,
-      },
-    ],
-    events: [
-      {
-        type: 'SAFE_*_EVENT',
-        actorKind: 'SYSTEM',
-        createdAt: '2026-11-10T00:00:00.000Z',
       },
     ],
     warnings: ['manual_[review]'],
@@ -90,7 +81,6 @@ describe('archive content', () => {
 
   it('escapes Markdown and excludes receipt/storage/payment details', () => {
     const report = buildArchiveReport(snapshot());
-    expect(report).toContain('SAFE\\_\\*\\_EVENT');
     expect(report).toContain('manual\\_\\[review\\]');
     expect(report).toContain('Receipt included: no');
     expect(report).not.toMatch(

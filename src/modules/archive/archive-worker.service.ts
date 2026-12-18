@@ -16,7 +16,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { ArchiveApplicationService } from './archive-application.service.js';
 import { ArchiveGeneratorService } from './archive-generator.service.js';
 import { STORAGE_PORT, type StoragePort } from '../storage/storage.port.js';
-import { Inject } from '@nestjs/common';
+import { ConflictException, Inject } from '@nestjs/common';
 
 const POLL_INTERVAL_MS = 2_000;
 
@@ -59,7 +59,7 @@ export class ArchiveWorkerService
     this.running = true;
     try {
       if (await this.processDeliveryEvent()) return;
-      if (await this.reconcileCompletedOrder()) return;
+      if (await this.archiveOrdersWithNewNc()) return;
       const staleBefore = new Date(Date.now() - 15 * 60_000);
       await this.prisma.archiveJob.updateMany({
         where: {
@@ -332,12 +332,11 @@ export class ArchiveWorkerService
         : null;
     if (orderId === null) throw new Error('INVALID_DELIVERY_EVENT');
     try {
-      const order = await this.prisma.order.findUnique({
-        where: { id: orderId },
-        select: { status: true },
+      // The archive is already built when NC files are generated; this only
+      // makes sure nothing was missed. An order without NC is skipped.
+      await this.archives.ensureFinalArchive(orderId).catch((error) => {
+        if (!(error instanceof ConflictException)) throw error;
       });
-      if (order?.status === 'COMPLETED')
-        await this.archives.ensureFinalArchive(orderId);
       await this.prisma.outboxMessage.updateMany({
         where: { id: message.id, processedAt: null },
         data: {
@@ -360,34 +359,64 @@ export class ArchiveWorkerService
     return true;
   }
 
-  private async reconcileCompletedOrder(): Promise<boolean> {
+  /**
+   * Finds orders whose NC files were generated after their latest archive
+   * (or that have no archive yet) and queues one ZIP with the DOCX, every NC
+   * file and the production manifest. Orders whose jobs are not all
+   * generated yet are skipped until the last job gets its NC files.
+   */
+  private async archiveOrdersWithNewNc(): Promise<boolean> {
     const orders = await this.prisma.order.findMany({
-      where: { status: 'COMPLETED' },
-      orderBy: { updatedAt: 'asc' },
-      take: 20,
+      where: {
+        status: { notIn: ['CANCELLED', 'EXPIRED'] },
+        productionJobs: {
+          some: {
+            isMandatory: true,
+            status: { not: 'CANCELLED' },
+            artifacts: { some: { kind: 'MANIFEST' } },
+          },
+        },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 50,
       select: {
         id: true,
-        version: true,
         archives: {
           orderBy: { version: 'desc' },
           take: 1,
-          select: { sourceSnapshot: true },
+          select: { createdAt: true },
+        },
+        productionJobs: {
+          where: { isMandatory: true, status: { not: 'CANCELLED' } },
+          select: {
+            artifacts: {
+              where: { kind: 'MANIFEST' },
+              orderBy: { createdAt: 'desc' },
+              take: 1,
+              select: { createdAt: true },
+            },
+          },
         },
       },
     });
-    const order = orders.find((candidate) => {
-      const snapshot = candidate.archives[0]?.sourceSnapshot;
-      return (
-        typeof snapshot !== 'object' ||
-        snapshot === null ||
-        Array.isArray(snapshot) ||
-        snapshot.orderStatus !== 'COMPLETED' ||
-        snapshot.orderVersion !== candidate.version
+    for (const order of orders) {
+      const latestArchiveAt = order.archives[0]?.createdAt.getTime() ?? 0;
+      const latestNcAt = Math.max(
+        0,
+        ...order.productionJobs.flatMap((job) =>
+          job.artifacts.map((artifact) => artifact.createdAt.getTime()),
+        ),
       );
-    });
-    if (order === undefined) return false;
-    await this.archives.ensureFinalArchive(order.id);
-    return true;
+      if (latestNcAt <= latestArchiveAt) continue;
+      try {
+        const archive = await this.archives.ensureFinalArchive(order.id);
+        // An identical older archive is reused; it still counts as handled.
+        if (archive.createdAt.getTime() >= latestNcAt) return true;
+      } catch (error) {
+        if (!(error instanceof ConflictException)) throw error;
+      }
+    }
+    return false;
   }
 
   private async runSafely(): Promise<void> {

@@ -1,5 +1,5 @@
-export const ARCHIVE_SCHEMA_VERSION = 2;
-export const ARCHIVE_GENERATOR_VERSION = '1.1.0';
+export const ARCHIVE_SCHEMA_VERSION = 3;
+export const ARCHIVE_GENERATOR_VERSION = '1.2.0';
 
 export type ArchiveEntryKind = 'SOURCE_DOCX' | 'NC' | 'PRODUCTION_MANIFEST';
 
@@ -18,8 +18,6 @@ export interface ArchiveSourceSnapshot {
   generatorVersion: string;
   orderId: string;
   orderPublicId: string;
-  orderVersion: number;
-  orderStatus: 'COMPLETED';
   compilationId: string;
   compilerVersion: string;
   productionJobIds: string[];
@@ -27,11 +25,6 @@ export interface ArchiveSourceSnapshot {
   paymentConfirmed: boolean;
   receiptIncluded: false;
   entries: ArchiveSourceEntry[];
-  events: Array<{
-    type: string;
-    actorKind: string;
-    createdAt: string;
-  }>;
   warnings: string[];
 }
 
@@ -58,8 +51,6 @@ export interface ArchiveManifest {
   };
   entries: ArchiveManifestEntry[];
   orderSummary: {
-    version: number;
-    status: 'COMPLETED';
     paymentConfirmed: boolean;
   };
   productionSummary: { jobCount: number; ncEntryCount: number };

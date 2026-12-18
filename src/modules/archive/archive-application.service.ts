@@ -364,6 +364,13 @@ export class ArchiveApplicationService {
     });
   }
 
+  /**
+   * The archive is built as soon as NC files exist for every mandatory
+   * production job of the order: source DOCX + all NC files + production
+   * manifest are zipped together. Only content goes into the snapshot (no
+   * order status/version), so later order transitions (printing, delivery,
+   * completion) do not produce a second, identical archive.
+   */
   private async buildSnapshot(orderId: string): Promise<ArchiveSourceSnapshot> {
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },
@@ -377,10 +384,6 @@ export class ArchiveApplicationService {
           take: 1,
         },
         invoices: { select: { status: true } },
-        events: {
-          orderBy: { createdAt: 'asc' },
-          select: { type: true, actorKind: true, createdAt: true },
-        },
         compilations: {
           where: { status: 'COMPLETED' },
           orderBy: { completedAt: 'desc' },
@@ -389,9 +392,9 @@ export class ArchiveApplicationService {
         productionJobs: {
           where: {
             isMandatory: true,
-            status: ProductionJobStatus.FINISHED,
+            status: { not: ProductionJobStatus.CANCELLED },
           },
-          orderBy: { completedAt: 'asc' },
+          orderBy: { createdAt: 'asc' },
           include: {
             artifacts: {
               include: { tool: { select: { code: true } } },
@@ -405,19 +408,32 @@ export class ArchiveApplicationService {
     const compilation = order?.compilations[0];
     if (
       order === null ||
-      order.status !== OrderStatus.COMPLETED ||
+      order.status === OrderStatus.CANCELLED ||
+      order.status === OrderStatus.EXPIRED ||
+      order.paymentHold ||
       source === undefined ||
       compilation === undefined ||
-      compilation.sourceFileId !== source.id ||
-      order.productionJobs.length === 0 ||
-      order.productionJobs.some(
-        (job) => job.compilationId !== compilation.id,
-      ) ||
-      order.invoices.some((invoice) => invoice.status === 'ISSUED') ||
-      !order.invoices.some((invoice) => invoice.status === 'PAID')
+      compilation.sourceFileId !== source.id
     ) {
       throw new ConflictException(
-        'Completed and fully paid production is required',
+        'Paid order with a compiled DOCX is required',
+      );
+    }
+    if (
+      order.productionJobs.length === 0 ||
+      order.productionJobs.some(
+        (job) =>
+          job.compilationId !== compilation.id ||
+          !job.artifacts.some(
+            (artifact) => artifact.kind === ProductionArtifactKind.NC,
+          ) ||
+          !job.artifacts.some(
+            (artifact) => artifact.kind === ProductionArtifactKind.MANIFEST,
+          ),
+      )
+    ) {
+      throw new ConflictException(
+        'NC files are required for every production job',
       );
     }
     const root = `ORDER-${order.publicId}`;
@@ -489,22 +505,17 @@ export class ArchiveApplicationService {
       generatorVersion: ARCHIVE_GENERATOR_VERSION,
       orderId: order.id,
       orderPublicId: order.publicId,
-      orderVersion: order.version,
-      orderStatus: 'COMPLETED',
       compilationId: compilation.id,
       compilerVersion: compilation.compilerVersion,
       productionJobIds: order.productionJobs.map((job) => job.id),
       plotterProfileVersions: order.productionJobs.flatMap((job) =>
         job.plotterProfileVersion === null ? [] : [job.plotterProfileVersion],
       ),
-      paymentConfirmed: true,
+      paymentConfirmed: order.invoices.some(
+        (invoice) => invoice.status === 'PAID',
+      ),
       receiptIncluded: false,
       entries,
-      events: order.events.map((event) => ({
-        type: event.type,
-        actorKind: event.actorKind,
-        createdAt: event.createdAt.toISOString(),
-      })),
       warnings: [],
     };
   }
