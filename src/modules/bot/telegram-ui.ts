@@ -42,6 +42,19 @@ export function formatKgs(value: { toString(): string } | string): string {
   return `${amount.endsWith('.00') ? amount.slice(0, -3) : amount.replace('.', ',')} сом`;
 }
 
+/** "Включены первые 5 графических объектов" with the correct Russian case. */
+export function formatIncludedDrawings(count: number): string {
+  if (count === 1) return 'Включён первый графический объект';
+  const form = new Intl.PluralRules('ru-RU').select(count);
+  const noun =
+    form === 'one'
+      ? 'графический объект'
+      : form === 'few'
+        ? 'графических объекта'
+        : 'графических объектов';
+  return `Включены первые ${count} ${noun}`;
+}
+
 export function formatBishkekDate(value: Date): string {
   return new Intl.DateTimeFormat('ru-RU', {
     timeZone: 'Asia/Bishkek',

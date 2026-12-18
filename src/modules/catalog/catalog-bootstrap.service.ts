@@ -356,6 +356,19 @@ export class CatalogBootstrapService {
       });
     }
 
+    if (
+      rules !== null &&
+      !this.decimalEquals(
+        rules.minimumOrderKgs,
+        CATALOG_BOOTSTRAP_MANIFEST.minimumOrderKgs,
+      )
+    ) {
+      changes.push({
+        code: 'PRICING_MINIMUM_ORDER_INVALID',
+        summary: `Опубликовать минимальный заказ: ${CATALOG_BOOTSTRAP_MANIFEST.minimumOrderKgs} KGS`,
+      });
+    }
+
     for (const definition of CATALOG_BOOTSTRAP_MANIFEST.tariffs) {
       const tariff = inventory.tariffs.find(
         ({ code }) => code === definition.code,
@@ -813,6 +826,7 @@ export class CatalogBootstrapService {
             .customDefaultSetupPriceKgs,
       },
       urgencyCoefficients: CATALOG_BOOTSTRAP_MANIFEST.urgencyCoefficients,
+      minimumOrderKgs: CATALOG_BOOTSTRAP_MANIFEST.minimumOrderKgs,
       roundingPolicy: CATALOG_BOOTSTRAP_MANIFEST.defaultRoundingPolicy,
     });
     await this.pricingConfiguration.validateCatalogReferences(

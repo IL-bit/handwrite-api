@@ -31,6 +31,7 @@ function freeA4ReleaseRules() {
     },
     customHandwritingSetupPrices: { [CUSTOM_HANDWRITING_PRICING_KEY]: '0' },
     urgencyCoefficients: CATALOG_BOOTSTRAP_MANIFEST.urgencyCoefficients,
+    minimumOrderKgs: CATALOG_BOOTSTRAP_MANIFEST.minimumOrderKgs,
     roundingPolicy: CATALOG_BOOTSTRAP_MANIFEST.defaultRoundingPolicy,
   };
 }
@@ -171,7 +172,14 @@ describe('PricingApplicationService', () => {
     };
 
     expect(create).toHaveBeenCalledTimes(1);
-    expect(Number(quote.totalKgs.toString())).toBeGreaterThan(0);
+    // Two BASIC pages cost 36 KGS, so the approved minimum applies.
+    expect(Number(quote.totalKgs.toString())).toBe(150);
+    expect(quote.breakdown.lineItems).toContainEqual(
+      expect.objectContaining({
+        kind: 'MINIMUM_ORDER_ADJUSTMENT',
+        amountAfterKgs: '114.00',
+      }),
+    );
     expect(
       quote.breakdown.lineItems.find((item) => item.kind === 'MEDIA'),
     ).toMatchObject({ amountAfterKgs: '0.00' });

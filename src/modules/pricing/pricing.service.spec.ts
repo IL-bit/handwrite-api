@@ -238,6 +238,31 @@ describe('PricingService', () => {
     expect(result.lineItems.at(-1)?.kind).toBe('MINIMUM_ORDER_ADJUSTMENT');
   });
 
+  it.each([
+    // pages, BASIC price, custom coefficient, total
+    [2, '18', '1', '150.00', true],
+    [9, '18', '1', '162.00', false],
+    [7, '18', '1.2', '152.00', false],
+  ])(
+    'applies the 150 KGS minimum before rounding up: %s pages × %s × %s',
+    (pageCount, price, coefficient, total, minimumApplied) => {
+      const result = service.calculate(input({ pageCount }), {
+        ...TEST_RULES,
+        tariffPricesByVersion: { 'tariff-v1': price },
+        handwritingCoefficients: { 'handwriting-1': coefficient },
+        minimumOrderKgs: '150',
+        roundingPolicy: { mode: 'UP', scale: 0 },
+      });
+
+      expect(result.totalKgs).toBe(total);
+      expect(
+        result.lineItems.some(
+          ({ kind }) => kind === 'MINIMUM_ORDER_ADJUSTMENT',
+        ),
+      ).toBe(minimumApplied);
+    },
+  );
+
   it('uses the published rounding policy and never returns a negative total', () => {
     const result = service.calculate(
       input({
@@ -335,7 +360,7 @@ describe('PricingService', () => {
   });
 
   it('keeps the breakdown equal to the total when coefficients leave sub-cent amounts', () => {
-    // Approved catalog: BASIC 15 KGS/page, system font ×1.1. An Express
+    // Catalog of 2026-11-15: BASIC 15 KGS/page, system font ×1.1. An Express
     // coefficient with four decimals makes the urgency line end in a
     // half-cent, so each displayed line rounds up independently.
     const rules: PricingRules = {

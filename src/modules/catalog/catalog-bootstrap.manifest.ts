@@ -9,13 +9,13 @@ import { SYSTEM_HANDWRITING_RELEASES } from '../compiler/handwriting/system-hand
 import { checksum } from '../pricing/pricing-rules.js';
 
 export const CATALOG_BOOTSTRAP_MANIFEST = {
-  release: '2026-11-19.1',
+  release: '2026-12-17.1',
   tariffs: [
     {
       code: TariffCode.BASIC,
       displayName: 'Базовый',
       description: 'Для текстовых конспектов без включённых рисунков.',
-      pricePerPageKgs: '15',
+      pricePerPageKgs: '18',
       includedDrawingType: null,
       includedDrawingCount: 0,
       drawingPricePerExtraKgs: '12',
@@ -80,21 +80,30 @@ export const CATALOG_BOOTSTRAP_MANIFEST = {
       metadata: { format: 'A5', sheets: 48, providedByService: true },
     },
     {
+      code: 'NOTEBOOK_12',
+      displayName: 'Тетрадь 12 листов',
+      kind: OrderMediaType.SEPARATE_SHEETS,
+      requiresMeeting: false,
+      priceKgs: '20',
+      metadata: { format: 'A5', sheets: 12, providedByService: true },
+    },
+    {
       code: 'CLIENT_MEDIA',
       displayName: 'Носитель клиента',
       kind: OrderMediaType.CLIENT_NOTEBOOK,
       requiresMeeting: true,
-      priceKgs: '10',
+      priceKgs: '80',
       metadata: { format: 'A5', providedByClient: true },
     },
   ],
   handwritingPricing: {
-    systemCoefficient: '1.1',
-    customDefaultCoefficient: '1.0',
-    customDefaultSetupPriceKgs: '0',
+    systemCoefficient: '1.0',
+    customDefaultCoefficient: '1.2',
+    customDefaultSetupPriceKgs: '150',
   },
   defaultQuoteValidityMinutes: 60,
-  defaultRoundingPolicy: { mode: 'HALF_UP', scale: 2 } as const,
+  defaultRoundingPolicy: { mode: 'UP', scale: 0 } as const,
+  minimumOrderKgs: '150',
   urgencyCoefficients: { STANDARD: '1' } as const,
   systemFontAssets: SYSTEM_HANDWRITING_RELEASES.map(
     ({ code, release, sourceSha256 }) => ({ code, release, sourceSha256 }),

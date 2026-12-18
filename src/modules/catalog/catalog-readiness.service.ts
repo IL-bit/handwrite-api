@@ -339,6 +339,20 @@ export class CatalogReadinessService
       );
     }
 
+    if (
+      rules !== null &&
+      !this.decimalEquals(
+        rules.minimumOrderKgs,
+        CATALOG_BOOTSTRAP_MANIFEST.minimumOrderKgs,
+      )
+    ) {
+      addCanonicalIssue(
+        'CANONICAL_MINIMUM_ORDER_INVALID',
+        `Минимальный заказ должен быть ${CATALOG_BOOTSTRAP_MANIFEST.minimumOrderKgs} сом`,
+        published?.id,
+      );
+    }
+
     const systemByCode = new Map(
       profiles.map((profile) => [profile.systemCode, profile]),
     );
@@ -437,7 +451,7 @@ export class CatalogReadinessService
         add({
           code: 'SYSTEM_HANDWRITING_PRICING_INVALID',
           severity: CatalogIssueSeverity.BLOCKING,
-          title: `Коэффициент ${expected.name} должен быть ×1,1`,
+          title: `Коэффициент ${expected.name} должен быть ×${CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.systemCoefficient.replace('.', ',')}`,
           explanation:
             'Системный шрифт должен применять утверждённый коэффициент.',
           affectedClientFlow: 'Выбор шрифта и расчёт',
@@ -495,8 +509,7 @@ export class CatalogReadinessService
         code: 'CUSTOM_HANDWRITING_PRICING_INVALID',
         severity: CatalogIssueSeverity.BLOCKING,
         title: 'Общие правила своего почерка отличаются от утверждённых',
-        explanation:
-          'Ожидаются коэффициент ×1,0 и бесплатная подготовка 0 сом.',
+        explanation: `Ожидаются коэффициент ×${CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.customDefaultCoefficient.replace('.', ',')} и подготовка ${CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.customDefaultSetupPriceKgs} сом.`,
         affectedClientFlow: 'Создание и выбор своего шрифта',
         repairAction: 'admin:pricing:rules:handwriting',
         repairLabel: '💰 Исправить свои шрифты',

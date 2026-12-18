@@ -188,6 +188,7 @@ import {
   copyButton,
   escapeHtml,
   formatBishkekDate,
+  formatIncludedDrawings,
   formatKgs,
   navigationKeyboard,
 } from './telegram-ui.js';
@@ -3252,12 +3253,16 @@ export class BotService {
       '<b>💳 Действующие тарифы</b>',
       '',
       ...tariffs.flatMap((version) => {
+        const included = formatIncludedDrawings(version.includedDrawingCount);
         return [
           `<b>${escapeHtml(version.displayName)}</b> · ${formatKgs(version.pricePerPageKgs)}/страница`,
           escapeHtml(version.description),
-          version.includedDrawingCount > 0
-            ? `Включены первые ${version.includedDrawingCount} графических объекта любого типа.`
-            : 'Графические объекты оплачиваются отдельно.',
+          ...(version.includedDrawingCount === 0
+            ? ['Графические объекты оплачиваются отдельно.']
+            : // The approved descriptions already state the allowance.
+              version.description.includes(included)
+              ? []
+              : [`${included} любого типа.`]),
           version.drawingPricePerExtraKgs === undefined
             ? ''
             : `Сверх лимита: +${version.drawingPricePerExtraKgs} сом за объект независимо от сложности.`,
@@ -6809,7 +6814,7 @@ export class BotService {
             '✅ Тарифы: 3 из 3',
             '✅ Доплаты за графику: 6 из 6',
             '✅ Системные шрифты: Inter, Montserrat',
-            '✅ Коэффициенты: Inter ×1,1; Montserrat ×1,1; свой ×1,0',
+            `✅ Коэффициенты: Inter и Montserrat ×${CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.systemCoefficient.replace('.', ',')}; свой ×${CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.customDefaultCoefficient.replace('.', ',')}`,
           ]
         : []),
       ...(report.issues.length > pageSize
@@ -7007,7 +7012,8 @@ export class BotService {
           ? [`• …ещё ${preview.changes.length - changeLines.length}`]
           : []),
         '',
-        'A4 и A5 будут бесплатными; Тетрадь 48 — +55 сом; Носитель клиента — +10 сом; Синяя ручка — без доплаты.',
+        `${CATALOG_BOOTSTRAP_MANIFEST.media.map(({ displayName, priceKgs }) => `${displayName} — ${priceKgs === '0' ? 'без доплаты' : `+${priceKgs} сом`}`).join('; ')}; Синяя ручка — без доплаты.`,
+        `Минимальный заказ — ${CATALOG_BOOTSTRAP_MANIFEST.minimumOrderKgs} сом.`,
         `Черновик прайса: ${preview.draftVersion === null ? 'нет' : preview.retiresDraft ? `v${preview.draftVersion} будет заменён release; его снимок сохранится в журнале аудита` : `v${preview.draftVersion} не затрагивается`}.`,
         'Исторические заказы, расчёты и счета не изменятся.',
       ].join('\n'),

@@ -91,13 +91,21 @@ function fixture() {
       ]),
     ),
     handwritingCoefficients: {
-      inter: '1.1',
-      montserrat: '1.1',
-      CUSTOM_DEFAULT: '1',
+      inter: CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.systemCoefficient,
+      montserrat:
+        CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.systemCoefficient,
+      CUSTOM_DEFAULT:
+        CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.customDefaultCoefficient,
     },
-    customHandwritingSetupPrices: { CUSTOM_DEFAULT: '0' },
+    customHandwritingSetupPrices: {
+      CUSTOM_DEFAULT:
+        CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing
+          .customDefaultSetupPriceKgs,
+    },
     urgencyCoefficients: { STANDARD: '1' },
-    roundingPolicy: { mode: 'HALF_UP', scale: 2 },
+    minimumOrderKgs: CATALOG_BOOTSTRAP_MANIFEST.minimumOrderKgs as
+      string | undefined,
+    roundingPolicy: CATALOG_BOOTSTRAP_MANIFEST.defaultRoundingPolicy,
   };
   return {
     published: { id: 'pricing', version: 1, rules },
@@ -161,6 +169,25 @@ describe('CatalogReadinessService', () => {
     );
   });
 
+  it.each([undefined, '100'])(
+    'blocks a published minimum order of %s',
+    async (minimum) => {
+      const data = fixture();
+      data.published.rules.minimumOrderKgs = minimum;
+
+      const report = await service(data).check(now);
+
+      expect(report.ready).toBe(false);
+      expect(report.issues).toEqual([
+        expect.objectContaining({
+          code: 'CANONICAL_MINIMUM_ORDER_INVALID',
+          title: 'Минимальный заказ должен быть 150 сом',
+          severity: CatalogIssueSeverity.BLOCKING,
+        }),
+      ]);
+    },
+  );
+
   it('blocks orders when published pricing is missing', async () => {
     const data = fixture();
     data.published = null as never;
@@ -195,7 +222,7 @@ describe('CatalogReadinessService', () => {
     );
   });
 
-  it('blocks when one of the four canonical media is missing', async () => {
+  it('blocks when one of the canonical media is missing', async () => {
     const data = fixture();
     data.media = data.media.filter(({ code }) => code !== 'CLIENT_MEDIA');
     delete data.published.rules.mediaPrices.client_media;

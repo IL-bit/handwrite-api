@@ -86,13 +86,21 @@ function fixture() {
       ]),
     ),
     handwritingCoefficients: {
-      inter: '1.1',
-      montserrat: '1.1',
-      CUSTOM_DEFAULT: '1',
+      inter: CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.systemCoefficient,
+      montserrat:
+        CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.systemCoefficient,
+      CUSTOM_DEFAULT:
+        CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing.customDefaultCoefficient,
     },
-    customHandwritingSetupPrices: { CUSTOM_DEFAULT: '0' },
+    customHandwritingSetupPrices: {
+      CUSTOM_DEFAULT:
+        CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing
+          .customDefaultSetupPriceKgs,
+    },
     urgencyCoefficients: { STANDARD: '1' },
-    roundingPolicy: { mode: 'HALF_UP', scale: 2 },
+    minimumOrderKgs: CATALOG_BOOTSTRAP_MANIFEST.minimumOrderKgs as
+      string | undefined,
+    roundingPolicy: CATALOG_BOOTSTRAP_MANIFEST.defaultRoundingPolicy,
   };
   return {
     marker: {
@@ -154,7 +162,7 @@ describe('CatalogBootstrapService', () => {
       release: CATALOG_BOOTSTRAP_MANIFEST.release,
       manifestChecksum: expect.stringMatching(/^[a-f0-9]{64}$/u),
     });
-    expect(CATALOG_BOOTSTRAP_MANIFEST.media).toHaveLength(4);
+    expect(CATALOG_BOOTSTRAP_MANIFEST.media).toHaveLength(5);
     expect(
       CATALOG_BOOTSTRAP_MANIFEST.media.find(({ code }) => code === 'A4_SHEETS')
         ?.priceKgs,
@@ -185,6 +193,170 @@ describe('CatalogBootstrapService', () => {
     });
     await expect(bootstrap.reconcile(1n)).rejects.toThrow(
       'CATALOG_RELEASE_DRIFTED',
+    );
+  });
+
+  it('pins the prices approved on 2026-12-17', () => {
+    expect(CATALOG_BOOTSTRAP_MANIFEST).toMatchObject({
+      release: '2026-12-17.1',
+      handwritingPricing: {
+        systemCoefficient: '1.0',
+        customDefaultCoefficient: '1.2',
+        customDefaultSetupPriceKgs: '150',
+      },
+      defaultRoundingPolicy: { mode: 'UP', scale: 0 },
+      minimumOrderKgs: '150',
+    });
+    expect(
+      CATALOG_BOOTSTRAP_MANIFEST.tariffs.map(({ code, pricePerPageKgs }) => [
+        code,
+        pricePerPageKgs,
+      ]),
+    ).toEqual([
+      ['BASIC', '18'],
+      ['MEDICAL', '20'],
+      ['DRAFTING', '25'],
+    ]);
+    expect(
+      CATALOG_BOOTSTRAP_MANIFEST.media.map(({ code, priceKgs }) => [
+        code,
+        priceKgs,
+      ]),
+    ).toEqual([
+      ['A4_SHEETS', '0'],
+      ['A5_SHEETS', '0'],
+      ['NOTEBOOK_48', '55'],
+      ['NOTEBOOK_12', '20'],
+      ['CLIENT_MEDIA', '80'],
+    ]);
+  });
+
+  it.each([undefined, '100'])(
+    'detects a published minimum order of %s as drift',
+    async (minimum) => {
+      const data = fixture();
+      data.published.rules.minimumOrderKgs = minimum;
+      const { bootstrap } = createService(data);
+
+      await expect(bootstrap.preview()).resolves.toMatchObject({
+        state: 'DRIFTED',
+        changes: [
+          expect.objectContaining({ code: 'PRICING_MINIMUM_ORDER_INVALID' }),
+        ],
+      });
+      await expect(bootstrap.verify()).rejects.toThrow(
+        'CATALOG_VERIFY_PRICING_SCHEMA_FAILED',
+      );
+    },
+  );
+
+  it('releases new prices as new versions and only closes the old ones', async () => {
+    const data = fixture();
+    (data as { marker: unknown }).marker = null;
+    data.tariffs[0]!.versions[0]!.pricePerPageKgs = new Prisma.Decimal('15');
+    data.published.rules.minimumOrderKgs = undefined;
+    data.published.checksum = checksum(data.published.rules);
+    const previousRules = structuredClone(data.published.rules);
+    const tariffVersion = {
+      findFirst: jest.fn(({ where }: { where: { tariffId: string } }) =>
+        Promise.resolve(
+          data.tariffs.find(({ id }) => id === where.tariffId)!.versions[0],
+        ),
+      ),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      aggregate: jest.fn().mockResolvedValue({ _max: { version: 1 } }),
+      create: jest.fn(({ data: row }: { data: Record<string, unknown> }) => {
+        const created = { ...data.tariffs[0]!.versions[0]!, ...row };
+        created.id = 'tariff-version-new';
+        created.pricePerPageKgs = new Prisma.Decimal(
+          row.pricePerPageKgs as string,
+        );
+        data.tariffs[0]!.versions = [created];
+        return Promise.resolve(created);
+      }),
+    };
+    const pricing = {
+      findFirst: jest.fn(({ where }: { where: { status: string } }) =>
+        Promise.resolve(where.status === 'PUBLISHED' ? data.published : null),
+      ),
+      findMany: jest.fn().mockResolvedValue([]),
+      aggregate: jest.fn().mockResolvedValue({ _max: { version: 4 } }),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      create: jest.fn(({ data: row }: { data: Record<string, unknown> }) => {
+        data.published = { id: 'pricing-new', ...row } as never;
+        return Promise.resolve(data.published);
+      }),
+    };
+    const { bootstrap, prisma } = createService(data);
+    Object.assign(prisma.systemMetadata, {
+      findUnique: jest.fn(() => Promise.resolve(data.marker)),
+      upsert: jest.fn(({ create }: { create: { value: never } }) => {
+        data.marker = { value: create.value };
+        return Promise.resolve(create);
+      }),
+    });
+    Object.assign(prisma.tariff, {
+      upsert: jest.fn(({ where }: { where: { code: string } }) =>
+        Promise.resolve(data.tariffs.find(({ code }) => code === where.code)),
+      ),
+    });
+    Object.assign(prisma.tool, {
+      upsert: jest.fn().mockResolvedValue(data.tools[0] as never),
+    });
+    Object.assign(prisma.mediaType, {
+      upsert: jest.fn(({ where }: { where: { code: string } }) =>
+        Promise.resolve(data.media.find(({ code }) => code === where.code)),
+      ),
+    });
+    Object.assign(prisma.pricingConfigurationVersion, pricing);
+    const transaction = {
+      ...prisma,
+      tariffVersion,
+      user: { upsert: jest.fn().mockResolvedValue({ id: 'admin-id' }) },
+      adminAuditEvent: { create: jest.fn().mockResolvedValue({}) },
+    };
+    prisma.$transaction.mockImplementation(((
+      callback: (client: unknown) => Promise<unknown>,
+    ) => callback(transaction)) as never);
+    (
+      bootstrap as unknown as { pricingConfiguration: unknown }
+    ).pricingConfiguration = {
+      validateCatalogReferences: jest.fn().mockResolvedValue(undefined),
+    };
+
+    await expect(bootstrap.reconcile(1n)).resolves.toMatchObject({
+      changed: true,
+      pricingPublished: true,
+      pricingVersion: 5,
+    });
+
+    // BASIC gets one new version; the old row only receives validTo.
+    expect(tariffVersion.create).toHaveBeenCalledTimes(1);
+    expect(tariffVersion.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ version: 2, pricePerPageKgs: '18' }),
+    });
+    expect(tariffVersion.updateMany).toHaveBeenCalledTimes(1);
+    expect(tariffVersion.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { validTo: expect.any(Date) } }),
+    );
+    expect(pricing.updateMany).toHaveBeenCalledWith({
+      where: { status: 'PUBLISHED' },
+      data: { status: 'RETIRED' },
+    });
+    expect(pricing.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        version: 5,
+        rules: expect.objectContaining({
+          minimumOrderKgs: '150',
+          roundingPolicy: { mode: 'UP', scale: 0 },
+          tariffPricesByVersion: expect.objectContaining({
+            'tariff-version-new': '18',
+          }),
+        }),
+      }),
+    });
+    expect(previousRules.tariffPricesByVersion).not.toHaveProperty(
+      'tariff-version-new',
     );
   });
 

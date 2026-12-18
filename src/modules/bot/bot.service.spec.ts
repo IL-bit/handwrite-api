@@ -3,6 +3,7 @@ import { UserRole } from '../../generated/prisma/enums.js';
 import { jest } from '@jest/globals';
 import { BOT_CALLBACKS, BOT_MESSAGES } from './bot.constants.js';
 import { BotService } from './bot.service.js';
+import { CATALOG_BOOTSTRAP_MANIFEST } from '../catalog/catalog-bootstrap.manifest.js';
 
 const TELEGRAM_ID = 9_007_199_254_740_991;
 
@@ -262,6 +263,61 @@ describe('BotService', () => {
 
     expect(response?.text).toContain('нет опубликованных тарифов');
     expect(response?.text).not.toContain('оплат');
+  });
+
+  it('states the drawing allowance once and in the correct case', async () => {
+    const tariff = (
+      displayName: string,
+      description: string,
+      includedDrawingCount: number,
+    ) => ({
+      id: displayName,
+      displayName,
+      description,
+      pricePerPageKgs: '20',
+      includedDrawingCount,
+      drawingPricePerExtraKgs: '7',
+    });
+    const { service } = createService(UserRole.CLIENT);
+    (service as unknown as { catalogQuery: unknown }).catalogQuery = {
+      listPublishedTariffs: jest
+        .fn()
+        .mockResolvedValue([
+          ...CATALOG_BOOTSTRAP_MANIFEST.tariffs.map((item) =>
+            tariff(
+              item.displayName,
+              item.description,
+              item.includedDrawingCount,
+            ),
+          ),
+          tariff('Свой', 'Описание владельца.', 5),
+        ]),
+    };
+
+    const response = await service.process(
+      callbackUpdate(40, BOT_CALLBACKS.PRICING),
+    );
+    const text = response?.text ?? '';
+
+    expect(text.match(/Включены первые 3 графических объекта/gu)).toHaveLength(
+      1,
+    );
+    expect(text.match(/Включены первые 5 графических объектов/gu)).toHaveLength(
+      2,
+    );
+    expect(text).toContain(
+      'Включены первые 5 графических объектов любого типа.',
+    );
+    expect(text).not.toMatch(/5 графических объекта/u);
+  });
+
+  it('advertises the current lowest page price in the greeting', () => {
+    const lowest = Math.min(
+      ...CATALOG_BOOTSTRAP_MANIFEST.tariffs.map(({ pricePerPageKgs }) =>
+        Number(pricePerPageKgs),
+      ),
+    );
+    expect(BOT_MESSAGES.START).toContain(`От ${lowest} сом за страницу`);
   });
 
   it('adds the admin entry point only for a server-side admin role', async () => {
