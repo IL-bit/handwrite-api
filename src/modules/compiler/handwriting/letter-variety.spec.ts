@@ -172,14 +172,14 @@ describe('letter variety', () => {
     }
   });
 
-  it('lifts the pen in about one join of three in long words', () => {
+  it('lifts the pen in about one join of eight in long words', () => {
     const ids = Array.from({ length: 4000 }, (_, index) => `glyph:${index}`);
     const share = (length: number) =>
       ids.filter((id) => penLifted('seed', id, length)).length / ids.length;
-    expect(share(8)).toBeGreaterThan(0.26);
-    expect(share(8)).toBeLessThan(0.34);
-    expect(share(3)).toBeGreaterThan(0.07);
-    expect(share(3)).toBeLessThan(0.13);
+    expect(share(8)).toBeGreaterThan(0.1);
+    expect(share(8)).toBeLessThan(0.16);
+    expect(share(3)).toBeGreaterThan(0.01);
+    expect(share(3)).toBeLessThan(0.05);
   });
 });
 

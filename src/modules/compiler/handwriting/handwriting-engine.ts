@@ -50,6 +50,7 @@ import {
 import { GLYPH_SIMPLIFY_MM, simplifyPoints } from './simplify-points.js';
 import { printBody, punctuationShift } from './punctuation.js';
 import { chainStrokes } from './stroke-chain.js';
+import { penPath } from './pen-path.js';
 import { evenScripts } from './script-height.js';
 import { clearLineTails } from './line-clearance.js';
 
@@ -135,6 +136,10 @@ export function clampOnSheet(bounds: Bounds): (point: Point) => Point {
 export const LIFT_GAP_SHARE = 0.4;
 /** ... but never less than this, so the gap shows under the pen (mm). */
 export const LIFT_GAP_MIN_MM = 1;
+/** Ends of a letter's pieces closer than this are one point (em). */
+export const PEN_PATH_SNAP_EM = 0.03;
+/** Most of a letter written twice so the pen stays down (em). */
+export const PEN_PATH_MAX_RETRACE_EM = 1;
 /** A lifted join shorter than this after the gap is left out whole (mm). */
 export const LIFT_JOIN_MIN_MM = 0.3;
 
@@ -1830,18 +1835,64 @@ export class HandwritingEngine {
           previousExit === null || !naturalVariation
             ? undefined
             : anchorDirection(sheetStrokes, previousExit, 'exit', reachMm);
-        for (const [strokeIndex, stroke] of sourceStrokes.entries())
+        // a joined traced letter is written in one movement, from where its
+        // join comes in to where the next one leaves
+        const landing =
+          group.strokes.at(-1)?.sourceId === `${placement.id}:connector`
+            ? (group.strokes.at(-1)!.points.at(-1) ?? null)
+            : null;
+        const whole =
+          joined && traced && !penHand
+            ? penPath(
+                sourceStrokes.map((stroke, strokeIndex) => ({
+                  points: sheetStrokes[strokeIndex]!,
+                  closed: stroke.closed,
+                })),
+                landing,
+                previousExit,
+                {
+                  snapMm: PEN_PATH_SNAP_EM * placement.heightMm,
+                  maxRetraceMm: PEN_PATH_MAX_RETRACE_EM * placement.heightMm,
+                },
+              )
+            : null;
+        if (whole !== null) {
           group.strokes.push(
             this.letterLine(
               placement,
               page,
-              sheetStrokes[strokeIndex]!,
-              `${placement.id}:stroke:${strokeIndex + 1}`,
-              stroke.closed,
+              whole.path,
+              `${placement.id}:stroke:1`,
+              false,
               traced,
-              !stroke.closed,
+              false,
             ),
           );
+          for (const [index, piece] of whole.apart.entries())
+            group.strokes.push(
+              this.letterLine(
+                placement,
+                page,
+                piece.points,
+                `${placement.id}:stroke:${index + 2}`,
+                piece.closed,
+                traced,
+                !piece.closed,
+              ),
+            );
+        } else
+          for (const [strokeIndex, stroke] of sourceStrokes.entries())
+            group.strokes.push(
+              this.letterLine(
+                placement,
+                page,
+                sheetStrokes[strokeIndex]!,
+                `${placement.id}:stroke:${strokeIndex + 1}`,
+                stroke.closed,
+                traced,
+                !stroke.closed,
+              ),
+            );
         groupMap.set(key, group);
       }
       flushMarks();

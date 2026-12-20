@@ -102,9 +102,9 @@ export const LINE_START_FADE_MM = 50;
 /** Up/down shift of a whole line, so line gaps differ (mm). */
 export const LINE_GAP_SPREAD_MM = 0.45;
 /** Share of joins where the pen is lifted inside a long word ... */
-export const PEN_LIFT_SHARE = 0.3;
+export const PEN_LIFT_SHARE = 0.13;
 /** ... and inside a short one (a hand rarely breaks «и», «что»). */
-export const SHORT_WORD_PEN_LIFT_SHARE = 0.1;
+export const SHORT_WORD_PEN_LIFT_SHARE = 0.03;
 /** A word with this many letters or more is a long one. */
 export const PEN_LIFT_WORD_LETTERS = 5;
 
