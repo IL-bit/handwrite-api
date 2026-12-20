@@ -1264,7 +1264,11 @@ export class HandwritingEngine {
         // a letter with one sample (most capitals) is not blended: its
         // shape changes more on its own, so its copies do not repeat
         let blended = false;
-        if (varies) {
+        // A traced hand is not blended: its two samples of a letter are
+        // traced in different pieces, and a shape between them comes out
+        // as another letter («и» as «а», «и» as «ı»). It takes one sample
+        // or the other as it is.
+        if (varies && penHand) {
           // a shape between two samples of the letter
           const partners = blendPartners(
             variant,

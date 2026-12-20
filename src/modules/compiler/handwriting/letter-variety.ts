@@ -70,8 +70,8 @@ export function fatigue(pageNumber: number, pageShare: number): number {
  * more or less than its neighbours (share of the em / shear): `wordKey`
  * names the word, so all its letters change together.
  */
-export const WORD_SCALE_SPREAD = 0.1;
-export const WORD_LEAN_SPREAD = 0.05;
+export const WORD_SCALE_SPREAD = 0.05;
+export const WORD_LEAN_SPREAD = 0.03;
 /**
  * ... and sits a little higher or lower than the line under it (share of
  * the em): measured on written pages, the feet of words scatter around
@@ -79,12 +79,20 @@ export const WORD_LEAN_SPREAD = 0.05;
  */
 export const WORD_RISE_SPREAD = 0.035;
 
+/**
+ * How far the hand strays from its samples, against the measured spreads
+ * above (1 = as much as written pages do). Printed on the plotter, the full
+ * spread reads as careless: letters crowd into each other and lose their
+ * shape. Clients want their hand neat and readable, so it is kept at half.
+ */
+export const HAND_VARIATION = 0.5;
+
 export function letterContext(
   fatigueShare: number,
   word: { index: number; length: number } | undefined,
   wordKey?: string,
 ): LetterContext {
-  let amount = 1 + FATIGUE_SPREAD * fatigueShare;
+  let amount = HAND_VARIATION * (1 + FATIGUE_SPREAD * fatigueShare);
   let scaleBias = FATIGUE_GROWTH * fatigueShare;
   let shearBias = FATIGUE_LEAN * fatigueShare;
   let riseBias = 0;

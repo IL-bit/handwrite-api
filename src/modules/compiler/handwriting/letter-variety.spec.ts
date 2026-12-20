@@ -4,6 +4,7 @@ import {
   blendVariants,
   fatigue,
   isTracedHand,
+  HAND_VARIATION,
   letterContext,
   varyLoops,
   WORD_RISE_SPREAD,
@@ -141,7 +142,9 @@ describe('letter variety', () => {
     expect(end.amount).toBeGreaterThan(fresh.amount);
     expect(end.scaleBias).toBeLessThan(0);
     // a short word has no loose end
-    expect(letterContext(0, { index: 2, length: 3 }).amount).toBe(1);
+    expect(letterContext(0, { index: 2, length: 3 }).amount).toBe(
+      HAND_VARIATION,
+    );
   });
 
   it('tells a traced hand from an outline font', () => {

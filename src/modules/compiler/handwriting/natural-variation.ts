@@ -41,7 +41,7 @@ export const LETTER_TAPER_SPREAD = 0.18;
  * A letter with one sample in the font (most capitals) has no second
  * shape to blend with: its proportions change this many times more.
  */
-export const SINGLE_SAMPLE_SHAPE_BOOST = 2;
+export const SINGLE_SAMPLE_SHAPE_BOOST = 1;
 /** Middle of the letter moved up or down, foot and top kept (share of the height). */
 export const LETTER_WAIST_SPREAD = 0.1;
 /**
@@ -96,7 +96,7 @@ export const LINE_TILT = 0.01;
  * A hand never starts every line on one vertical: the start of a line
  * wanders by up to this much (mm) to the right or left of the margin.
  */
-export const LINE_START_SPREAD_MM = 4;
+export const LINE_START_SPREAD_MM = 2.4;
 /** Over this run from the margin (mm) the start shift fades out. */
 export const LINE_START_FADE_MM = 50;
 /** Up/down shift of a whole line, so line gaps differ (mm). */
