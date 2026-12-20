@@ -53,8 +53,49 @@ import {
 
 const JOB_INTERVAL_MS = 2_000;
 const STUCK_ITERATION_WARNING_MS = 10 * 60 * 1000;
-const JOB_LEASE_MS = 5 * 60 * 1000;
+/**
+ * A job whose heartbeat is older than this is treated as abandoned (its
+ * process was killed, e.g. by a redeploy) and is picked up again.
+ */
+export const JOB_LEASE_MS = 2 * 60 * 1000;
+export const JOB_HEARTBEAT_INTERVAL_MS = 15_000;
 const MAX_JOB_ATTEMPTS = 3;
+/** Never wait longer than this for a running job on shutdown. */
+const MAX_SHUTDOWN_WAIT_MS = 60_000;
+/** Time kept in reserve to hand the job back before the platform kills us. */
+const SHUTDOWN_RELEASE_RESERVE_MS = 5_000;
+
+/**
+ * How long to let the current job finish on shutdown: Railway sends SIGKILL
+ * RAILWAY_DEPLOYMENT_DRAINING_SECONDS after SIGTERM (0 when unset).
+ */
+export function shutdownWaitMs(
+  drainingSeconds: string | undefined = process.env
+    .RAILWAY_DEPLOYMENT_DRAINING_SECONDS,
+): number {
+  const seconds = Number(drainingSeconds);
+  if (!Number.isFinite(seconds) || seconds <= 0) return 0;
+  return Math.min(
+    MAX_SHUTDOWN_WAIT_MS,
+    Math.max(0, seconds * 1000 - SHUTDOWN_RELEASE_RESERVE_MS),
+  );
+}
+
+/** The job this process holds; ownership is the exact lockedAt it set. */
+interface JobLease {
+  jobId: string;
+  compilationId: string;
+  lockedAt: Date;
+  /** Set when the lease is gone: shutdown handed it back or another worker took it. */
+  interrupted: 'shutdown' | 'lease-lost' | null;
+}
+
+class CompilationInterruptedError extends Error {
+  constructor(readonly reason: 'shutdown' | 'lease-lost') {
+    super(`Compilation interrupted: ${reason}`);
+    this.name = 'CompilationInterruptedError';
+  }
+}
 
 interface PendingArtifact {
   descriptor: ArtifactDescriptor;
@@ -192,12 +233,27 @@ function parseInput(value: Prisma.JsonValue): CompilationInput {
   return input;
 }
 
+/** A PROCESSING job whose process stopped beating (killed mid-run). */
+export function staleLeaseFilter(
+  staleBefore: Date,
+): Prisma.CompilationJobWhereInput {
+  return {
+    status: CompilationJobStatus.PROCESSING,
+    OR: [
+      { heartbeatAt: { lt: staleBefore } },
+      { heartbeatAt: null, lockedAt: { lt: staleBefore } },
+    ],
+  };
+}
+
 @Injectable()
 export class CompilationWorkerService
   implements OnApplicationBootstrap, OnApplicationShutdown
 {
   private timer?: NodeJS.Timeout;
   private running = false;
+  private stopping = false;
+  private lease: JobLease | null = null;
   private runningSince = 0;
   private readonly failureThrottle = new WorkerFailureThrottle();
   private readonly stuckThrottle = new WorkerFailureThrottle(
@@ -252,16 +308,61 @@ export class CompilationWorkerService
       { intervalMs: JOB_INTERVAL_MS, timeoutMs: this.timeoutMs },
       'Compiler worker started',
     );
+    // Prisma disconnects in its own onModuleDestroy, which Nest may call
+    // before ours: drain from there so the job is handed back while the
+    // database is still reachable.
+    this.prisma.registerBeforeDisconnect(() => this.drain());
     this.timer = setInterval(() => void this.runSafely(), JOB_INTERVAL_MS);
     this.timer.unref();
     void this.runSafely();
   }
 
   onApplicationShutdown(): void {
+    this.stopping = true;
     if (this.timer !== undefined) clearInterval(this.timer);
   }
 
+  /**
+   * Called on SIGTERM (redeploy). Stops taking new jobs, lets the current one
+   * finish while the platform allows it, otherwise hands it back to the
+   * queue without spending an attempt, so the next process starts it at once.
+   * If the process is killed before this runs, the stale heartbeat brings the
+   * job back after JOB_LEASE_MS instead.
+   */
+  async drain(waitMs = shutdownWaitMs()): Promise<void> {
+    this.stopping = true;
+    if (this.timer !== undefined) clearInterval(this.timer);
+    const deadline = Date.now() + waitMs;
+    while (this.running && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    const lease = this.lease;
+    if (lease === null || lease.interrupted !== null) return;
+    lease.interrupted = 'shutdown';
+    try {
+      const released = await this.release(lease);
+      this.logger.warn(
+        {
+          errorCode: 'COMPILATION_INTERRUPTED_BY_SHUTDOWN',
+          compilationId: lease.compilationId,
+          released,
+        },
+        'Compilation handed back to the queue on shutdown',
+      );
+    } catch (error) {
+      this.logger.warn(
+        {
+          errorCode: 'COMPILATION_RELEASE_FAILED',
+          compilationId: lease.compilationId,
+          ...describeWorkerError(error),
+        },
+        'Could not hand the compilation back on shutdown; it is recovered after the lease expires',
+      );
+    }
+  }
+
   async runOnce(): Promise<void> {
+    if (this.stopping) return;
     if (this.running) {
       this.warnIfStuck();
       return;
@@ -307,30 +408,13 @@ export class CompilationWorkerService
 
   private async processOne(): Promise<void> {
     const staleBefore = new Date(Date.now() - JOB_LEASE_MS);
-    await this.prisma.compilationJob.updateMany({
-      where: {
-        status: CompilationJobStatus.PROCESSING,
-        attempts: { gte: MAX_JOB_ATTEMPTS },
-        lockedAt: { lt: staleBefore },
-      },
-      data: {
-        status: CompilationJobStatus.FAILED,
-        lockedAt: null,
-        heartbeatAt: null,
-        lastErrorCode: 'COMPILATION_JOB_LEASE_EXHAUSTED',
-      },
-    });
+    const abandoned = staleLeaseFilter(staleBefore);
+    await this.failExhaustedJobs(abandoned);
     const candidate = await this.prisma.compilationJob.findFirst({
       where: {
         attempts: { lt: MAX_JOB_ATTEMPTS },
         availableAt: { lte: new Date() },
-        OR: [
-          { status: CompilationJobStatus.PENDING },
-          {
-            status: CompilationJobStatus.PROCESSING,
-            lockedAt: { lt: staleBefore },
-          },
-        ],
+        OR: [{ status: CompilationJobStatus.PENDING }, abandoned],
         compilation: {
           status: { in: [CompilationStatus.QUEUED, CompilationStatus.RUNNING] },
         },
@@ -344,13 +428,7 @@ export class CompilationWorkerService
         where: {
           id: candidate.id,
           attempts: candidate.attempts,
-          OR: [
-            { status: CompilationJobStatus.PENDING },
-            {
-              status: CompilationJobStatus.PROCESSING,
-              lockedAt: { lt: staleBefore },
-            },
-          ],
+          OR: [{ status: CompilationJobStatus.PENDING }, abandoned],
         },
         data: {
           status: CompilationJobStatus.PROCESSING,
@@ -376,7 +454,29 @@ export class CompilationWorkerService
       return compilation.count === 1;
     });
     if (!claimed) return;
+    if (candidate.status === CompilationJobStatus.PROCESSING) {
+      this.logger.warn(
+        {
+          errorCode: 'COMPILATION_RECOVERED',
+          compilationId: candidate.compilationId,
+          attempt: candidate.attempts + 1,
+        },
+        'Picked up a compilation abandoned by a stopped process',
+      );
+    }
 
+    const lease: JobLease = {
+      jobId: candidate.id,
+      compilationId: candidate.compilationId,
+      lockedAt: now,
+      interrupted: null,
+    };
+    this.lease = lease;
+    const heartbeat = setInterval(
+      () => void this.beat(lease),
+      JOB_HEARTBEAT_INTERVAL_MS,
+    );
+    heartbeat.unref();
     const storedKeys: string[] = [];
     const startedAt = Date.now();
     await mkdir(this.tempRoot || tmpdir(), { recursive: true });
@@ -572,6 +672,7 @@ export class CompilationWorkerService
         );
       }
       for (const artifact of artifacts) {
+        this.assertLeaseHeld();
         if (artifact.body.length > this.maxArtifactSize) {
           throw new CompilationError('ARTIFACT_SIZE_LIMIT_EXCEEDED');
         }
@@ -629,7 +730,20 @@ export class CompilationWorkerService
       );
       storedKeys.push(manifestArtifact.descriptor.storageKey);
       await this.verifyStoredArtifact(manifestArtifact.descriptor);
+      this.assertLeaseHeld();
       await this.prisma.$transaction(async (transaction) => {
+        // Still ours? A redeploy may have handed the job to another process.
+        const owned = await transaction.compilationJob.updateMany({
+          where: {
+            id: candidate.id,
+            status: CompilationJobStatus.PROCESSING,
+            lockedAt: lease.lockedAt,
+          },
+          data: { heartbeatAt: new Date() },
+        });
+        if (owned.count !== 1) {
+          throw new CompilationInterruptedError('lease-lost');
+        }
         const stillRunning = await transaction.compilation.findUnique({
           where: { id: compilation.id },
           select: { status: true },
@@ -719,6 +833,24 @@ export class CompilationWorkerService
         });
       });
     } catch (error) {
+      const interrupted =
+        error instanceof CompilationInterruptedError
+          ? error.reason
+          : lease.interrupted;
+      if (interrupted !== null) {
+        // Not a failure of the document: the job is (or will be) run again,
+        // by this or another process. Its artifacts live under the same keys
+        // the next run writes, so they are left in place.
+        lease.interrupted ??= interrupted;
+        this.logger.info(
+          {
+            compilationId: candidate.compilationId,
+            reason: interrupted,
+          },
+          'Compilation interrupted; it will be run again',
+        );
+        return;
+      }
       this.logger.warn(
         {
           errorCode: 'COMPILATION_FAILED',
@@ -735,14 +867,103 @@ export class CompilationWorkerService
           this.storage.delete(key).catch(() => undefined),
         ),
       );
-      await this.fail(
-        candidate.id,
-        candidate.compilationId,
-        candidate.attempts + 1,
-        error,
-      );
+      await this.fail(lease, candidate.attempts + 1, error);
     } finally {
+      clearInterval(heartbeat);
+      if (this.lease === lease) this.lease = null;
       await rm(directory, { recursive: true, force: true });
+    }
+  }
+
+  private assertLeaseHeld(): void {
+    const reason = this.lease?.interrupted ?? null;
+    if (reason !== null) throw new CompilationInterruptedError(reason);
+  }
+
+  private async beat(lease: JobLease): Promise<void> {
+    if (lease.interrupted !== null) return;
+    try {
+      const updated = await this.prisma.compilationJob.updateMany({
+        where: {
+          id: lease.jobId,
+          status: CompilationJobStatus.PROCESSING,
+          lockedAt: lease.lockedAt,
+        },
+        data: { heartbeatAt: new Date() },
+      });
+      if (updated.count === 0 && lease.interrupted === null) {
+        lease.interrupted = 'lease-lost';
+      }
+    } catch {
+      // A missed beat is fine: the lease is long enough for several.
+    }
+  }
+
+  /** Hands a job back to the queue without spending an attempt. */
+  private async release(lease: JobLease): Promise<boolean> {
+    return this.prisma.$transaction(async (transaction) => {
+      const job = await transaction.compilationJob.updateMany({
+        where: {
+          id: lease.jobId,
+          status: CompilationJobStatus.PROCESSING,
+          lockedAt: lease.lockedAt,
+        },
+        data: {
+          status: CompilationJobStatus.PENDING,
+          attempts: { decrement: 1 },
+          availableAt: new Date(),
+          lockedAt: null,
+          heartbeatAt: null,
+          lastErrorCode: 'COMPILATION_INTERRUPTED_BY_SHUTDOWN',
+        },
+      });
+      if (job.count !== 1) return false;
+      await transaction.compilation.updateMany({
+        where: { id: lease.compilationId, status: CompilationStatus.RUNNING },
+        data: { status: CompilationStatus.QUEUED },
+      });
+      return true;
+    });
+  }
+
+  /**
+   * Jobs abandoned too many times are failed together with their compilation:
+   * a compilation left RUNNING would block every new one for the order
+   * (compilations_one_active_per_order).
+   */
+  private async failExhaustedJobs(
+    abandoned: Prisma.CompilationJobWhereInput,
+  ): Promise<void> {
+    const exhausted = await this.prisma.compilationJob.findMany({
+      where: { ...abandoned, attempts: { gte: MAX_JOB_ATTEMPTS } },
+      select: { id: true, compilationId: true },
+    });
+    for (const job of exhausted) {
+      await this.prisma.$transaction(async (transaction) => {
+        const failed = await transaction.compilationJob.updateMany({
+          where: { id: job.id, ...abandoned },
+          data: {
+            status: CompilationJobStatus.FAILED,
+            lockedAt: null,
+            heartbeatAt: null,
+            lastErrorCode: 'COMPILATION_JOB_LEASE_EXHAUSTED',
+          },
+        });
+        if (failed.count !== 1) return;
+        await transaction.compilation.updateMany({
+          where: {
+            id: job.compilationId,
+            status: {
+              in: [CompilationStatus.QUEUED, CompilationStatus.RUNNING],
+            },
+          },
+          data: {
+            status: CompilationStatus.FAILED,
+            failureCode: 'COMPILATION_JOB_LEASE_EXHAUSTED',
+            completedAt: new Date(),
+          },
+        });
+      });
     }
   }
 
@@ -794,8 +1015,7 @@ export class CompilationWorkerService
   }
 
   private async fail(
-    jobId: string,
-    compilationId: string,
+    lease: JobLease,
     attempts: number,
     error: unknown,
   ): Promise<void> {
@@ -805,8 +1025,34 @@ export class CompilationWorkerService
       attempts < MAX_JOB_ATTEMPTS;
     const code = compilationError?.code ?? 'COMPILATION_TRANSIENT_ERROR';
     await this.prisma.$transaction(async (transaction) => {
+      const job = await transaction.compilationJob.updateMany({
+        where: {
+          id: lease.jobId,
+          status: CompilationJobStatus.PROCESSING,
+          lockedAt: lease.lockedAt,
+        },
+        data: retry
+          ? {
+              status: CompilationJobStatus.PENDING,
+              lockedAt: null,
+              heartbeatAt: null,
+              lastErrorCode: code,
+              availableAt: new Date(Date.now() + 10_000),
+            }
+          : {
+              status: CompilationJobStatus.FAILED,
+              lockedAt: null,
+              heartbeatAt: null,
+              lastErrorCode: code,
+            },
+      });
+      // Another process owns the job now: its outcome decides the status.
+      if (job.count !== 1) return;
       await transaction.compilation.updateMany({
-        where: { id: compilationId, status: CompilationStatus.RUNNING },
+        where: {
+          id: lease.compilationId,
+          status: CompilationStatus.RUNNING,
+        },
         data: retry
           ? {
               status: CompilationStatus.QUEUED,
@@ -820,21 +1066,6 @@ export class CompilationWorkerService
                 ? { sourceReference: compilationError.sourceReference }
                 : {},
               completedAt: new Date(),
-            },
-      });
-      await transaction.compilationJob.updateMany({
-        where: { id: jobId, status: CompilationJobStatus.PROCESSING },
-        data: retry
-          ? {
-              status: CompilationJobStatus.PENDING,
-              lockedAt: null,
-              lastErrorCode: code,
-              availableAt: new Date(Date.now() + 10_000),
-            }
-          : {
-              status: CompilationJobStatus.FAILED,
-              lockedAt: null,
-              lastErrorCode: code,
             },
       });
     });
@@ -879,6 +1110,7 @@ export class CompilationWorkerService
   }
 
   private assertWithinTimeout(startedAt: number): void {
+    this.assertLeaseHeld();
     if (Date.now() - startedAt > this.timeoutMs) {
       throw new CompilationError('COMPILATION_TIMEOUT', undefined, true);
     }

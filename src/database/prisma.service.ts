@@ -20,11 +20,25 @@ export class PrismaService
     });
   }
 
+  private readonly beforeDisconnect: Array<() => Promise<void>> = [];
+
+  /**
+   * Work that must reach the database during shutdown (e.g. a worker handing
+   * its job back). Nest may destroy this service before the worker, so the
+   * worker cannot rely on its own shutdown hook.
+   */
+  registerBeforeDisconnect(callback: () => Promise<void>): void {
+    this.beforeDisconnect.push(callback);
+  }
+
   async onModuleInit(): Promise<void> {
     await this.$connect();
   }
 
   async onModuleDestroy(): Promise<void> {
+    await Promise.allSettled(
+      this.beforeDisconnect.map((callback) => callback()),
+    );
     await this.$disconnect();
   }
 }

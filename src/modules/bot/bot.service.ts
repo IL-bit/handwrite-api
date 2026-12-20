@@ -8651,7 +8651,18 @@ export class BotService {
 
     const rows: BotInlineKeyboard['inline_keyboard'] = [];
     const diagnostics: string[] = [];
-    if (compilation === null || compilation.status !== 'COMPLETED') {
+    const compilationActive =
+      compilation !== null &&
+      (compilation.status === 'QUEUED' || compilation.status === 'RUNNING');
+    if (compilationActive) {
+      // A new compilation cannot start while this one is active, so no
+      // button: one interrupted by a redeploy resumes on its own.
+      diagnostics.push(
+        compilation.status === 'RUNNING'
+          ? '⏳ Компиляция идёт. Если сервер перезапускался, она продолжится сама в течение пары минут — нажмите «Обновить».'
+          : '⏳ Компиляция в очереди и скоро начнётся — нажмите «Обновить».',
+      );
+    } else if (compilation === null || compilation.status !== 'COMPLETED') {
       if (job.failureCode !== null && job.status === 'QUEUED') {
         diagnostics.push(
           `⛔ Автокомпиляция не запущена: <code>${escapeHtml(job.failureCode)}</code>${job.failureReason === null ? '' : `\n${escapeHtml(job.failureReason)}`}`,
@@ -8813,11 +8824,19 @@ export class BotService {
       select: { orderId: true },
     });
     if (job === null) throw new NotFoundException('Production job not found');
-    await this.compilations.startCompilation(
-      user,
-      job.orderId,
-      `tg:${update.updateId.toString()}:production-compile:${jobId}`,
-    );
+    // An old screen can still show the button while a compilation is active;
+    // starting another would only hit compilations_one_active_per_order.
+    const active = await this.prisma.compilation.findFirst({
+      where: { orderId: job.orderId, status: { in: ['QUEUED', 'RUNNING'] } },
+      select: { id: true },
+    });
+    if (active === null) {
+      await this.compilations.startCompilation(
+        user,
+        job.orderId,
+        `tg:${update.updateId.toString()}:production-compile:${jobId}`,
+      );
+    }
     return this.showProductionJob(update, user, jobId);
   }
 
