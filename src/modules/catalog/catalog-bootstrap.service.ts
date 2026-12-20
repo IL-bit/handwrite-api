@@ -14,6 +14,7 @@ import { loadSystemHandwritingAsset } from '../compiler/handwriting/system-handw
 import { checksum, validatePricingRules } from '../pricing/pricing-rules.js';
 import {
   isTariffPricingSchema,
+  PRICING_EXPRESS_SCHEMA_VERSION,
   type PricingRules,
 } from '../pricing/pricing.types.js';
 import { PricingConfigurationService } from '../pricing/pricing-configuration.service.js';
@@ -810,8 +811,12 @@ export class CatalogBootstrapService {
       mediaPrices[this.requiredId(mediaIds, definition.code)] =
         definition.priceKgs;
     }
+    // The owner publishes Express from the bot (schema v4); a catalog release
+    // must not silently take it away.
+    const previousExpress = previous?.urgencyCoefficients?.EXPRESS;
     const rules = validatePricingRules({
-      schemaVersion: 3,
+      schemaVersion:
+        previousExpress === undefined ? 3 : PRICING_EXPRESS_SCHEMA_VERSION,
       quoteValidityMinutes:
         CATALOG_BOOTSTRAP_MANIFEST.defaultQuoteValidityMinutes,
       tariffPricesByVersion,
@@ -825,7 +830,10 @@ export class CatalogBootstrapService {
           CATALOG_BOOTSTRAP_MANIFEST.handwritingPricing
             .customDefaultSetupPriceKgs,
       },
-      urgencyCoefficients: CATALOG_BOOTSTRAP_MANIFEST.urgencyCoefficients,
+      urgencyCoefficients: {
+        ...CATALOG_BOOTSTRAP_MANIFEST.urgencyCoefficients,
+        ...(previousExpress === undefined ? {} : { EXPRESS: previousExpress }),
+      },
       minimumOrderKgs: CATALOG_BOOTSTRAP_MANIFEST.minimumOrderKgs,
       roundingPolicy: CATALOG_BOOTSTRAP_MANIFEST.defaultRoundingPolicy,
     });

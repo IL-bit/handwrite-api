@@ -7,6 +7,7 @@ import { PricingApplicationService } from './pricing-application.service.js';
 import { PricingConfigurationService } from './pricing-configuration.service.js';
 import { PricingService } from './pricing.service.js';
 import { DrawingAssessmentService } from './drawing-assessment.service.js';
+import { HandwritingCoefficientService } from './handwriting-coefficient.service.js';
 
 @Module({
   imports: [DatabaseModule],
@@ -15,6 +16,7 @@ import { DrawingAssessmentService } from './drawing-assessment.service.js';
     PricingApplicationService,
     PricingConfigurationService,
     DrawingAssessmentService,
+    HandwritingCoefficientService,
     DatabaseCapacityEstimator,
     CapacityService,
     { provide: CAPACITY_ESTIMATOR, useExisting: DatabaseCapacityEstimator },
@@ -24,6 +26,7 @@ import { DrawingAssessmentService } from './drawing-assessment.service.js';
     PricingApplicationService,
     PricingConfigurationService,
     DrawingAssessmentService,
+    HandwritingCoefficientService,
     CapacityService,
     CAPACITY_ESTIMATOR,
   ],

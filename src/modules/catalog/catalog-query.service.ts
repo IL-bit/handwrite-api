@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import type { User } from '../../generated/prisma/client.js';
 import {
   ContentCategory,
@@ -14,6 +14,7 @@ import {
   SYSTEM_HANDWRITING_PROFILES,
 } from './system-handwriting.js';
 import { CUSTOM_HANDWRITING_PRICING_KEY } from './system-handwriting.js';
+import { HandwritingCoefficientService } from '../pricing/handwriting-coefficient.service.js';
 import {
   HANDWRITING_ORDERABLE_PAID_STATUSES,
   HANDWRITING_ORDERABLE_UNPAID_STATUSES,
@@ -32,7 +33,11 @@ export interface TariffVersionAvailability {
 
 @Injectable()
 export class CatalogQueryService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional()
+    private readonly handwritingCoefficients?: HandwritingCoefficientService,
+  ) {}
 
   listTariffs(at = new Date()) {
     return this.prisma.tariffVersion.findMany({
@@ -347,11 +352,27 @@ export class CatalogQueryService {
       this.getPricingRuleMaps(),
       this.paidCustomHandwritingSetupProfileIds(user.id),
     ]);
+    const customDefault =
+      pricing.handwritingCoefficientValues[CUSTOM_HANDWRITING_PRICING_KEY];
+    const measured =
+      customDefault === undefined || this.handwritingCoefficients === undefined
+        ? new Map<string, string>()
+        : await this.handwritingCoefficients.forProfiles(
+            profiles
+              .filter(
+                (profile) =>
+                  profile.type === HandwritingProfileType.CUSTOM &&
+                  pricing.handwritingCoefficientValues[profile.id] ===
+                    undefined,
+              )
+              .map(({ id }) => id),
+            customDefault,
+          );
     return profiles.flatMap((profile) => {
       const coefficient =
         pricing.handwritingCoefficientValues[profile.id] ??
         (profile.type === HandwritingProfileType.CUSTOM
-          ? pricing.handwritingCoefficientValues[CUSTOM_HANDWRITING_PRICING_KEY]
+          ? (measured.get(profile.id) ?? customDefault)
           : undefined);
       const setupPriceKgs =
         profile.type === HandwritingProfileType.CUSTOM

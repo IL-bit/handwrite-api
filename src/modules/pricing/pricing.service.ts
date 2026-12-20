@@ -243,14 +243,21 @@ export class PricingService {
   ): Prisma.Decimal {
     let running = initial;
     if (rules.handwritingCoefficients !== undefined) {
-      const coefficient = requiredRule(
-        rules.handwritingCoefficients,
-        rules.handwritingCoefficients[input.handwritingProfileId] ===
-          undefined && input.isCustomHandwriting
-          ? CUSTOM_HANDWRITING_PRICING_KEY
-          : input.handwritingProfileId,
-        'handwriting coefficient',
-      );
+      const ownerSet =
+        rules.handwritingCoefficients[input.handwritingProfileId] !== undefined;
+      const measured =
+        !ownerSet &&
+        input.isCustomHandwriting &&
+        input.measuredHandwritingCoefficient !== undefined;
+      const coefficient = measured
+        ? new Prisma.Decimal(input.measuredHandwritingCoefficient!)
+        : requiredRule(
+            rules.handwritingCoefficients,
+            !ownerSet && input.isCustomHandwriting
+              ? CUSTOM_HANDWRITING_PRICING_KEY
+              : input.handwritingProfileId,
+            'handwriting coefficient',
+          );
       const before = running;
       running = running.times(coefficient);
       const adjustment = running.minus(before);
@@ -262,7 +269,7 @@ export class PricingService {
           before,
           adjustment,
           adjustment,
-          `${input.handwritingProfileName ?? 'Шрифт'} · коэффициент ×${coefficient.toString()}`,
+          `${input.handwritingProfileName ?? 'Шрифт'} · коэффициент ×${coefficient.toString()}${measured ? ' (по сложности почерка)' : ''}`,
         ),
       );
     }
@@ -449,6 +456,17 @@ export class PricingService {
   private validateInput(input: PricingInput): void {
     if (!Number.isSafeInteger(input.pageCount) || input.pageCount < 1) {
       throw new BadRequestException('pageCount must be positive');
+    }
+    if (
+      input.measuredHandwritingCoefficient !== undefined &&
+      (!/^[1-9]\d{0,7}(\.\d{1,4})?$/u.test(
+        input.measuredHandwritingCoefficient,
+      ) ||
+        !input.isCustomHandwriting)
+    ) {
+      throw new BadRequestException(
+        'measured handwriting coefficient is invalid',
+      );
     }
     if (
       !Number.isSafeInteger(input.includedDrawingCount) ||

@@ -76,6 +76,12 @@ export interface PricingInput {
   handwritingProfileId: string;
   handwritingProfileName?: string;
   isCustomHandwriting: boolean;
+  /**
+   * Coefficient measured from the client's own handwriting asset. Used when
+   * the owner set no coefficient for this profile; absent until the
+   * handwriting is ready, so the custom default applies.
+   */
+  measuredHandwritingCoefficient?: MoneyString;
   customHandwritingSetupAlreadyPaid: boolean;
   toolSelections: PricingToolSelection[];
   mediaTypeId: string;

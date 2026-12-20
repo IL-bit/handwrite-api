@@ -2,7 +2,7 @@ import { jest } from '@jest/globals';
 import { Prisma } from '../../generated/prisma/client.js';
 import { UserRole } from '../../generated/prisma/enums.js';
 import { loadSystemHandwritingAsset } from '../compiler/handwriting/system-handwriting-assets.js';
-import { checksum } from '../pricing/pricing-rules.js';
+import { checksum, validatePricingRules } from '../pricing/pricing-rules.js';
 import {
   CATALOG_BOOTSTRAP_MANIFEST,
   CATALOG_BOOTSTRAP_MANIFEST_CHECKSUM,
@@ -481,5 +481,52 @@ describe('CatalogBootstrapService', () => {
       verifyCode: 'CATALOG_VERIFY_OK',
       lastError: { code: 'CATALOG_RELEASE_DRIFTED' },
     });
+  });
+
+  it('keeps an owner-published Express when it republishes the price', async () => {
+    const data = fixture();
+    const rules = validatePricingRules({
+      ...data.published.rules,
+      schemaVersion: 4,
+      urgencyCoefficients: { STANDARD: '1', EXPRESS: '1.5' },
+    });
+    const published = { version: 5, rules, checksum: checksum(rules) };
+    const transaction = {
+      pricingConfigurationVersion: {
+        findFirst: jest.fn().mockResolvedValue(published),
+      },
+    };
+    const bootstrap = new CatalogBootstrapService(
+      {} as never,
+      {} as never,
+      { validateCatalogReferences: jest.fn() } as never,
+      { get: jest.fn().mockReturnValue('1') } as never,
+    );
+    const publish = (
+      bootstrap as unknown as {
+        publishPricing(...args: unknown[]): Promise<unknown>;
+      }
+    ).publishPricing.bind(bootstrap);
+
+    await expect(
+      publish(
+        transaction,
+        { id: 'admin' },
+        Object.fromEntries(
+          CATALOG_BOOTSTRAP_MANIFEST.tariffs.map(({ code }, index) => [
+            code,
+            `tariff-version-${index}`,
+          ]),
+        ),
+        { INTER: 'inter', MONTSERRAT: 'montserrat' },
+        { BLUE_PEN: 'blue-pen' },
+        Object.fromEntries(
+          CATALOG_BOOTSTRAP_MANIFEST.media.map(({ code }) => [
+            code,
+            code.toLowerCase(),
+          ]),
+        ),
+      ),
+    ).resolves.toEqual({ created: false, version: 5 });
   });
 });

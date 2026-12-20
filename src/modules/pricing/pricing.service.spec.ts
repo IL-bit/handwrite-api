@@ -176,6 +176,52 @@ describe('PricingService', () => {
     ).toMatchObject({ amountAfterKgs: '0.00' });
   });
 
+  it('applies the coefficient measured from the client hand unless the owner set one', () => {
+    const rules: PricingRules = {
+      schemaVersion: 3,
+      quoteValidityMinutes: 60,
+      tariffPricesByVersion: { basic: '20' },
+      drawingPricePerExtraByTariffVersion: { basic: '12' },
+      toolChargesByToolAndCategory: { 'tool-1:MAIN_TEXT': '0' },
+      handwritingCoefficients: { CUSTOM_DEFAULT: '1.2' },
+      customHandwritingSetupPrices: { CUSTOM_DEFAULT: '0' },
+      mediaPrices: { 'media-1': '0' },
+      urgencyCoefficients: { STANDARD: '1' },
+      roundingPolicy: { mode: 'HALF_UP', scale: 2 },
+    };
+    const custom = {
+      pageCount: 10,
+      tariffVersionId: 'basic',
+      handwritingProfileId: 'custom',
+      isCustomHandwriting: true,
+    };
+
+    const measured = service.calculate(
+      input({ ...custom, measuredHandwritingCoefficient: '1.35' }),
+      rules,
+    );
+    expect(measured.totalKgs).toBe('270.00');
+    expect(
+      measured.lineItems.find(
+        (item) => item.kind === 'HANDWRITING_COEFFICIENT',
+      ),
+    ).toMatchObject({
+      quantity: '1.35',
+      explanation: expect.stringContaining('по сложности почерка'),
+    });
+
+    expect(service.calculate(input(custom), rules).totalKgs).toBe('240.00');
+
+    const ownerSet = service.calculate(
+      input({ ...custom, measuredHandwritingCoefficient: '1.35' }),
+      {
+        ...rules,
+        handwritingCoefficients: { CUSTOM_DEFAULT: '1.2', custom: '1.1' },
+      },
+    );
+    expect(ownerSet.totalKgs).toBe('220.00');
+  });
+
   it('charges only detected tool categories', () => {
     const rules: PricingRules = {
       ...TEST_RULES,

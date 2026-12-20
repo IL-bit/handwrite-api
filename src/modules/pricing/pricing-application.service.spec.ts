@@ -158,6 +158,7 @@ describe('PricingApplicationService', () => {
     const service = new PricingApplicationService(
       prisma as never,
       new PricingService(),
+      { forProfile: () => Promise.resolve(undefined) } as never,
     );
 
     const quote = (await service.createQuote(
@@ -193,6 +194,7 @@ describe('PricingApplicationService', () => {
     const service = new PricingApplicationService(
       prisma as never,
       new PricingService(),
+      { forProfile: () => Promise.resolve(undefined) } as never,
     );
 
     await service.createQuote({ id: 'user-id' } as never, 'order-1', now);
@@ -217,6 +219,7 @@ describe('PricingApplicationService', () => {
     const service = new PricingApplicationService(
       prisma as never,
       new PricingService(),
+      { forProfile: () => Promise.resolve(undefined) } as never,
     );
 
     await expect(
@@ -269,6 +272,7 @@ describe('PricingApplicationService', () => {
         service: new PricingApplicationService(
           prisma as never,
           new PricingService(),
+          { forProfile: () => Promise.resolve(undefined) } as never,
         ),
         create,
         invoiceLookup: prisma.invoice.findMany,
@@ -376,6 +380,7 @@ describe('PricingApplicationService', () => {
     const service = new PricingApplicationService(
       { invoice: { findMany } } as never,
       {} as never,
+      { forProfile: () => Promise.resolve(undefined) } as never,
     );
     const lookup = service as unknown as {
       hasPaidCustomHandwritingSetup(
@@ -416,6 +421,7 @@ describe('PricingApplicationService', () => {
         },
       } as never,
       {} as never,
+      { forProfile: () => Promise.resolve(undefined) } as never,
     );
     const lookup = service as unknown as {
       hasPaidCustomHandwritingSetup(

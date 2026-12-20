@@ -30,6 +30,8 @@ import { isHandwritingOrderable } from '../handwriting/handwriting-preparation-s
 import { validatePricingRules } from './pricing-rules.js';
 import { PricingService } from './pricing.service.js';
 import type { PricingInput } from './pricing.types.js';
+import { CUSTOM_HANDWRITING_PRICING_KEY } from '../catalog/system-handwriting.js';
+import { HandwritingCoefficientService } from './handwriting-coefficient.service.js';
 
 function array(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
@@ -75,6 +77,7 @@ export class PricingApplicationService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly pricing: PricingService,
+    private readonly handwritingCoefficients: HandwritingCoefficientService,
   ) {}
 
   async createQuote(user: User, orderId: string, calculatedAt = new Date()) {
@@ -294,6 +297,18 @@ export class PricingApplicationService {
           },
         }),
       ]);
+    const customDefaultCoefficient =
+      rules.handwritingCoefficients?.[CUSTOM_HANDWRITING_PRICING_KEY];
+    const measuredHandwritingCoefficient =
+      handwriting.type === HandwritingProfileType.CUSTOM &&
+      handwriting.assets.length > 0 &&
+      customDefaultCoefficient !== undefined &&
+      rules.handwritingCoefficients?.[handwriting.id] === undefined
+        ? await this.handwritingCoefficients.forProfile(
+            handwriting.id,
+            customDefaultCoefficient,
+          )
+        : undefined;
     const input: PricingInput = {
       orderId: order.id,
       userId: user.id,
@@ -317,6 +332,9 @@ export class PricingApplicationService {
       handwritingProfileName: handwriting.name,
       isCustomHandwriting: handwriting.type === HandwritingProfileType.CUSTOM,
       customHandwritingSetupAlreadyPaid,
+      ...(measuredHandwritingCoefficient === undefined
+        ? {}
+        : { measuredHandwritingCoefficient }),
       toolSelections: analysis.toolSelections.map((selection) => ({
         category: selection.category,
         toolId: selection.toolId,
